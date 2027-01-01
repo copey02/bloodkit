@@ -1,0 +1,90 @@
+namespace quill
+
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 402.0, height: 778.0, touch: true } }
+
+test "a search opens the native editor before motion has settled" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, false)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(quillkit.Event { kind: "press", id: "search:open" }), mut fx)
+    assert(fx.cmds[0].a == "search")
+    let f = w.present(phone(), 99.0, false)
+    assert(f.moving && f.fields[0].id == "search")
+    assert(!w.present(phone(), 99.1, true).moving)
+}
+
+test "VoiceOver announces the selected tag and removal once" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(quillkit.Event { kind: "focus", id: "tags" }), mut fx)
+    on(mut data, mut w, .Input(quillkit.Event { kind: "key", id: "tags", text: "backspace" }), mut fx)
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].kind == bloodkit.UI_FX_ANNOUNCE)
+    assert(fx.cmds[0].a == "Dawn, selected, 2 of 2")
+    on(mut data, mut w, .Input(quillkit.Event { kind: "key", id: "tags", text: "backspace" }), mut fx)
+    assert(fx.cmds.len() == 2u64 && fx.cmds[1].a == "Removed Dawn")
+}
+
+test "field focus, ordered edits and Return reach the same note" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let events: Vec<quillkit.Event> = Vec.new()
+    events.push(quillkit.Event { kind: "focus", id: "tags" })
+    events.push(quillkit.Event { kind: "edit", id: "tags", text: "Owl" })
+    events.push(quillkit.Event { kind: "key", id: "tags", text: "enter" })
+    on(mut data, mut w, .Events(move events), mut fx)
+    assert(w.book.pages[0].tags.model.tags[2] == "Owl" && w.book.pages[0].tags.model.value == "")
+    assert(fx.cmds.len() == 1u64 && fx.cmds[0].a == "Added Owl")
+}
+
+test "Tab, a native editor and the next nontext control share one order" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    for id in ["search:open", "style", "title", "note", "tags", "tags:remove:0"] {
+        on(mut data, mut w, .Input(quillkit.Event { kind: "key", text: "tab" }), mut fx)
+        assert(w.book.focus == id)
+    }
+    assert(fx.cmds[2].a == "title" && fx.cmds[3].a == "note" && fx.cmds[4].a == "tags")
+}
+
+test "settings block typing and Cancel restores the previous finish" {
+    let w = Win {}
+    let _ = w.present(phone(), 0.0, true)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(quillkit.Event { kind: "press", id: "style" }), mut fx)
+    w.style.tint = 0.73
+    on(mut data, mut w, .Input(quillkit.Event { kind: "edit", id: "title", text: "Late" }), mut fx)
+    assert(w.book.pages[0].title.model.value == "Kingfisher at dawn")
+    on(mut data, mut w, .Discard, mut fx)
+    assert(!w.settings && w.style.tint == 0.18)
+}
+
+test "the keyboard and the hinge leave the selected editor in the visible pane" {
+    let env = bloodkit.PanelEnvironment { touch: true, reduced: false, rtl: false, scale: 1.0, unfolded: true,
+        screen: bloodkit.Point.new(669.0, 951.0), origin: bloodkit.Point.new(0.0, 50.0), keyboard: 389.0 }
+    let v = env.view(669.0, 880.0)
+    let l = fieldnotes.layout(v)
+    assert(v.height == 508.0 && l.panel.bottom() <= v.hinge.y)
+    env.keyboard = 0.0
+    let g = fieldnotes.layout(env.view(669.0, 880.0))
+    assert(g.panel.y >= v.hinge.bottom())
+}
+
+test "native announcements and focus point at the first failing editor" {
+    let w = Win {}
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Input(quillkit.Event { kind: "press", id: "new" }), mut fx)
+    on(mut data, mut w, .Input(quillkit.Event { kind: "press", id: "save" }), mut fx)
+    assert(w.book.focus == "title")
+    assert(fx.cmds[fx.cmds.len() - 1u64].a == "Title, Required")
+    on(mut data, mut w, .Input(quillkit.Event { kind: "edit", id: "title", text: "Willow" }), mut fx)
+    assert(w.book.pages[w.book.current].title.issue == "")
+}

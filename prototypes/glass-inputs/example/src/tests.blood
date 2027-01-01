@@ -1,0 +1,111 @@
+namespace fieldnotes
+
+priv fn view() -> contextmenu.View { contextmenu.View { width: 850.0, height: 550.0 } }
+
+priv fn press(mut b: Book, id: str) -> quillkit.Change {
+    b.handle(quillkit.Event { kind: "press", id: id.clone() })
+}
+
+test "search by text, tags or both" {
+    let b = Book.new()
+    let _ = b.frame(view(), 10.0, quillkit.Style {}, true)
+    assert(press(mut b, "search:open").focus == "search" && b.matches.len() == 4u64)
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "search", text: "RIVER Blue" })
+    assert(b.matches.len() == 1u64 && b.matches[0] == 1u64)
+    let f = b.frame(view(), 18.0, quillkit.Style {}, true)
+    assert(f.fields.len() == 1u64 && f.active == "result:0")
+    let _ = b.handle(quillkit.Event { kind: "key", id: "search", text: "enter" })
+    assert(b.current == 1u64 && !b.search.expanded && b.search.model.value == "")
+}
+
+test "draft, validate, save, switch and return" {
+    let b = Book.new()
+    let _ = press(mut b, "new")
+    assert(press(mut b, "save").action == "invalid")
+    assert(b.pages[b.current].title.issue == "Required")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "title", text: "Raven" })
+    assert(b.pages[b.current].title.issue == "")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "tags", text: "Blue" })
+    assert(press(mut b, "save").action == "save" && b.pages[4u64].tags.model.tags[0] == "Blue")
+    let _ = press(mut b, "search:open")
+    let _ = press(mut b, "result:0")
+    assert(b.current == 0u64)
+    let _ = press(mut b, "search:open")
+    let _ = press(mut b, "result:4")
+    assert(b.pages[b.current].saved && b.pages[b.current].name() == "Raven")
+}
+
+test "Tab and Shift Tab reach the whole form and the removal targets" {
+    let b = Book.new()
+    let _ = b.frame(view(), 0.0, quillkit.Style {}, true)
+    for id in ["search:open", "style", "title", "note", "tags", "tags:remove:0", "tags:remove:1", "new", "save", "search:open"] {
+        let _ = b.handle(quillkit.Event { kind: "key", text: "tab" })
+        assert(b.focus == id)
+    }
+    assert(b.handle(quillkit.Event { kind: "key", text: "backtab" }).focus == "save")
+}
+
+test "empty results do not open a stale selection" {
+    let b = Book.new()
+    let _ = press(mut b, "search:open")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "search", text: "No such bird" })
+    assert(b.matches.len() == 0u64 && b.take_announcement() == "No matching notes")
+    assert(!b.handle(quillkit.Event { kind: "key", id: "search", text: "enter" }).handled)
+    assert(b.search.expanded && b.current == 0u64)
+    assert(press(mut b, "search:clear").focus == "search" && b.matches.len() == 4u64)
+}
+
+test "a short keyboard viewport keeps the current field and validation selects the problem" {
+    let b = Book.new()
+    let _ = press(mut b, "new")
+    let v = contextmenu.View { width: 745.0, height: 169.0, touch: true }
+    let _ = press(mut b, "forward")
+    let f = b.frame(v, 0.0, quillkit.Style {}, true)
+    assert(f.fields.len() == 1u64 && f.fields[0].id == "note")
+    assert(press(mut b, "save").focus == "title")
+    let invalid = b.frame(v, 0.0, quillkit.Style {}, true)
+    assert(invalid.fields[0].issue == "Required" && invalid.fields[0].box.h >= 44.0)
+}
+
+test "Next advances from title to observation even when the keyboard leaves room for one field" {
+    let b = Book.new()
+    let v = contextmenu.View { width: 745.0, height: 169.0, touch: true }
+    let _ = press(mut b, "new")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "title", text: "Kingfisher" })
+    let _ = b.frame(v, 0.0, quillkit.Style {}, true)
+    let c = b.handle(quillkit.Event { kind: "key", id: "title", text: "enter" })
+    assert(c.focus == "note" && !b.pages[b.current].saved)
+    let f = b.frame(v, 0.0, quillkit.Style {}, true)
+    assert(f.fields.len() == 1u64 && f.fields[0].id == "note")
+    assert(!b.handle(quillkit.Event { kind: "key", id: "note", text: "enter" }).handled)
+}
+
+test "draft survives both hinge directions and editing after save marks it unsaved" {
+    let b = Book.new()
+    let _ = press(mut b, "new")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "title", text: "Coast" })
+    let portrait = contextmenu.View { width: 669.0, height: 951.0, hinge: rect(0.0, 469.5, 669.0, 12.0) }
+    let wide = contextmenu.View { width: 951.0, height: 669.0, hinge: rect(469.5, 0.0, 12.0, 669.0) }
+    let f = b.frame(portrait, 0.0, quillkit.Style {}, true)
+    assert(f.fields[0].hit.y >= 481.5 && f.fields[0].hit.x < 150.0)
+    assert(press(mut b, "save").action == "save")
+    assert(b.pages[b.current].saved)
+    let g = b.frame(wide, 0.0, quillkit.Style {}, true)
+    assert(g.fields[0].hit.x >= 481.5 && g.fields[0].text == "Coast")
+    let _ = b.handle(quillkit.Event { kind: "edit", id: "note", text: "Waves" })
+    assert(!b.pages[b.current].saved)
+}
+
+test "reopening a blank draft does not multiply it" {
+    let b = Book.new()
+    for _ in 0..8u64 { let _ = press(mut b, "new") }
+    assert(b.pages.len() == 5u64)
+}
+
+test "field padding focuses a field and a chip inside it wins the hit" {
+    let b = Book.new()
+    let f = b.frame(view(), 0.0, quillkit.Style {}, true)
+    let tags = f.fields[2].hit
+    assert(f.hit(contextmenu.Point { x: tags.x + 20.0, y: tags.y + 7.0 }) == "tags")
+    assert(f.hit(contextmenu.Point { x: tags.x + 29.0, y: tags.y + 48.0 }) == "tags:remove:0")
+}

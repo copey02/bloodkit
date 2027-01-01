@@ -1,0 +1,165 @@
+namespace quillkit
+
+const DANGER: u32 = 0xFF978Du32
+
+pub fn point_size(scale: f32) -> f32 { 17.0 * limit(scale, 1.0, 1.55, 1.0) }
+
+pub fn row_height(kind: str, scale: f32) -> f32 {
+    let extra = point_size(scale) - 17.0
+    match kind {
+        "search" => 48.0 + extra,
+        "area" => 108.0 + 3.0 * extra,
+        "tokens" => 84.0 + extra * 1.7,
+        _ => 68.0 + extra * 1.7,
+    }
+}
+
+priv fn Editor.native(e: Editor, mut f: Frame, id: str, hit: contextmenu.Box, box: contextmenu.Box, size: f32, hint: str) {
+    f.fields.push(Field { id: id.clone(), kind: e.model.kind.clone(), text: e.model.value.clone(), label: e.model.label.clone(),
+        issue: e.issue.clone(), required: e.model.required, selected: e.selected, hint: hint.clone(), hit, box, size })
+}
+
+priv fn Editor.search(e: Editor, mut f: Frame, id: str, b: contextmenu.Box, size: f32, s: Style) {
+    let h = std.num.min(b.w, b.h)
+    let w = h + (b.w - h) * e.motion.open
+    let cy = b.y + b.h * 0.5
+    let lens = rect(b.right() - w, cy - h * 0.5, w, h)
+    f.lens(id, lens, h * 0.5, false, e.motion.rim, s.accent)
+    f.icon("magnifyingglass", lens.x + h * 0.5, cy, std.num.min(21.0f32, h * 0.47))
+    if !e.expanded {
+        f.button("${id}:open", e.model.label, rect(b.right() - h, lens.y, h, h))
+        return
+    }
+    // Keep the editor mounted throughout expansion, including the first
+    // pointer event, so a phone can give it the keyboard immediately.
+    let trailing = if b.w >= 112.0 { 44.0f32 } else { 0.0f32 }
+    let edge = std.num.min(b.right() - trailing - 1.0, lens.x + h - 1.0)
+    let inner = rect(edge, lens.y, b.right() - trailing - edge, h)
+    let hint = if inner.w > 60.0 { e.model.placeholder.clone() } else { "" }
+    e.native(mut f, id, rect(b.x, lens.y, b.w - trailing, h), inner, size, hint)
+    if trailing > 0.0 && w >= 104.0 {
+        let clear = e.model.value != ""
+        let cmd = if clear { "clear" } else { "close" }
+        let x = b.right() - 44.0
+        f.icon("xmark", x + 20.0, cy, 14.0, 0.85)
+        f.button("${id}:${cmd}", if clear { "Clear search" } else { "Close search" }, rect(x, lens.y, 44.0, h))
+    }
+}
+
+priv fn chip_width(item: str, size: f32) -> f32 {
+    let w = 0.0f32
+    let pos = 0u64
+    while pos < item.len() {
+        let end = std.text.cluster_at(item, pos).end
+        let part = item[pos..end]
+        w += if part.len() > 2u64 { 1.04 } else if "il .,tI'".contains(part) { 0.34 }
+            else if "MW@wm".contains(part) { 0.88 } else { 0.59 }
+        pos = end
+    }
+    std.num.max(57.0f32, 46.0 + w * size)
+}
+
+priv fn Editor.strip(e: Editor, mut f: Frame, id: str, row: contextmenu.Box, size: f32, s: Style) -> f32 {
+    let n = e.model.tags.len()
+    if n == 0u64 || row.w < 148.0 { return row.x }
+    let font = size * 0.88
+    let room = row.w - std.num.min(81.0f32, row.w * 0.30)
+    let total = 0.0f32
+    let widths: Vec<f32> = Vec.new()
+    for item in e.model.tags.view_of() {
+        let w = std.num.min(room - 6.0, chip_width(item, font))
+        widths.push(w)
+        total += w + 6.0
+    }
+    let overflow = total > room
+    let usable = if overflow { room - 44.0 } else { room }
+    let x = row.x
+    let start = if overflow && e.first < n { e.first } else { 0u64 }
+    if overflow && (e.selected >= 0i32 || start == n - 1u64) {
+        if e.selected >= 0i32 { start = e.selected.to_u64() }
+        let used = widths[start] + 6.0
+        while start > 0u64 && used + widths[start - 1u64] + 6.0 <= usable {
+            start -= 1u64
+            used += widths[start] + 6.0
+        }
+    }
+    let next = start
+    let cy = row.y + row.h * 0.5
+    for i in start..n {
+        let w = std.num.min(usable - 6.0, widths[i])
+        if x + w + 6.0 > row.x + usable + 0.001 { break }
+        let chosen = i.to_i32() == e.selected
+        let item = e.model.tags[i]
+        let key = "${id}:remove:${i}"
+        let height = std.num.min(row.h, font + 19.0)
+        let pill = rect(x, cy - height * 0.5, w, height)
+        f.lens(key, pill, height * 0.5, true, if chosen { 1.0 } else { 0.0 }, s.accent)
+        if chosen { f.fill(inset(pill, 1.5), height * 0.5 - 1.5, s.accent, 0.22) }
+        let dot = if i % 3u64 == 0u64 { s.accent } else if i % 3u64 == 1u64 { 0xFFBA70u32 } else { 0xBCADFFu32 }
+        if w >= 67.0 { f.fill(rect(x + 11.0, cy - 3.5, 7.0, 7.0), 3.5, dot, 1.0) }
+        let lead = if w >= 67.0 { 24.0f32 } else { 8.0f32 }
+        f.label(item, rect(x + lead, row.y, w - lead - 22.0, row.h), font, 550u32)
+        f.icon("xmark", x + w - 14.0, cy, 10.0, 0.86)
+        f.button(key, "Remove ${item}", rect(x, row.y, w, row.h), chosen)
+        x += w + 6.0
+        next = i + 1u64
+    }
+    if overflow {
+        let to = if next >= n { 0u64 } else { next }
+        f.icon("ellipsis", x + 20.0, cy, 19.0)
+        f.button("${id}:more:${to}", "Show more tags", rect(x, row.y, 44.0, row.h))
+        x += 44.0
+    }
+    x
+}
+
+pub fn Editor.paint(e: Editor, mut f: Frame, id: str, b: contextmenu.Box, style: Style, scale: f32 = 1.0) {
+    if b.w < 1.0 || b.h < 1.0 { return }
+    let s = style.resolved()
+    let size = point_size(scale)
+    let kind = e.model.kind
+    if kind == "search" { e.search(mut f, id, b, size, s); return }
+    let tokens = kind == "tokens"
+    let pad = std.num.min(17.0f32, b.w * 0.065)
+    let subtitle = std.num.min(16.5f32, size * 0.76)
+    let header = std.num.min(b.h * 0.40, subtitle + 13.0)
+    let lift = if !s.floating { 1.0f32 } else { e.motion.label }
+    let issue = e.issue != ""
+    f.lens(id, b, s.radius, false, if issue { 1.0 } else { e.motion.rim }, if issue { DANGER } else { s.accent })
+    let line = std.num.min(b.h, subtitle + 4.0)
+    let natural = if kind == "area" { b.y + 21.0 } else { b.y + b.h * 0.5 }
+    let cy = natural + (b.y + header * 0.5 + 4.0 - natural) * lift
+    let inner = b.w - 2.0 * pad
+    let warning = if issue { std.num.min(inner, length(e.issue).to_f32() * subtitle * 0.57 + 6.0) } else { 0.0f32 }
+    let label_w = if issue { inner - warning - 6.0 } else { inner }
+    let color = if e.focused && s.accent != 0u32 { 0xD4FFF7u32 } else { 0xFFFFFFu32 }
+    if label_w > 22.0 {
+        f.label(e.model.label, rect(b.x + pad, cy - line * 0.5, label_w, line),
+            size + (subtitle - size) * lift, 550u32, "left", if e.focused { 1.0 } else { 0.80 }, color)
+    }
+    if issue {
+        f.label(e.issue, rect(b.right() - pad - warning, cy - line * 0.5, warning, line), subtitle,
+            620u32, "right", 1.0, 0xFFB6ADu32)
+    }
+    let left = if tokens { std.num.min(11.0f32, pad) } else { pad }
+    let bottom = if tokens { 9.0f32 } else { 8.0f32 }
+    let area = rect(b.x + left, b.y + header, b.w - left - pad, std.num.max(1.0f32, b.h - header - bottom))
+    let x = if tokens { e.strip(mut f, id, area, size, s) } else { area.x }
+    let leading = std.num.max(x, b.x + pad)
+    let hint = if lift > 0.93 { e.model.placeholder.clone() } else { "" }
+    // Keep native single-line fields at least 44 points tall without
+    // displacing their baselines or stealing the adjacent chip's target.
+    let h = std.num.min(b.h, std.num.max(44.0f32, area.h))
+    let top = std.num.clamp(area.y - (h - area.h) * 0.5, b.y, b.bottom() - h)
+    e.native(mut f, id, b, rect(leading, top, area.right() - leading, h), size, hint)
+}
+
+/// Standalone layout. A host can also call tick and paint for a field in a form.
+pub fn Editor.frame(mut e: Editor, view: contextmenu.View, ms: f32, style: Style, reduced: bool) -> Frame {
+    let f = Frame { moving: e.tick(ms, style, reduced), message: e.take_announcement() }
+    let b = if view.hinge.w > 0.0 && view.hinge.h > 0.0 { view.lane(contextmenu.Point { x: view.width, y: view.height }) }
+        else { rect(0.0, 0.0, view.width, view.height) }
+    let h = std.num.min(b.h, row_height(e.model.kind, view.scale))
+    e.paint(mut f, "input", rect(b.x, b.y + (b.h - h) * 0.5, b.w, h), style, view.scale)
+    f
+}

@@ -1,0 +1,107 @@
+namespace fieldnotes
+
+fn Book.query(mut b: Book, e: quillkit.Event) -> quillkit.Change {
+    let id = e.id
+    if e.kind == "key" {
+        if e.text == "enter" { return b.open_at(b.cursor) }
+        if e.text == "up" || e.text == "down" {
+            b.step(e.text == "down")
+            return quillkit.action("navigate", "search")
+        }
+    }
+    if e.kind == "press" {
+        if id == "next" || id == "previous" {
+            b.step(id == "next")
+            return quillkit.action("navigate", "search")
+        }
+        for i in 0..b.matches.len() { if id == "result:${i}" { return b.open_at(i) } }
+    }
+    let c = b.search.handle("search", e)
+    if c.action == "close" {
+        b.message = "Search closed"
+        return quillkit.action("close", "search:open")
+    }
+    if c.action == "open" || c.action == "edit" || c.action == "clear" { b.filter() }
+    c
+}
+
+fn Book.dispatch(mut b: Book, e: quillkit.Event) -> quillkit.Change {
+    let id = e.id
+    let key = e.text
+    if e.kind == "blur" {
+        if id == b.focus { b.focus_on("") }
+        return quillkit.action("blur")
+    }
+    if e.kind == "focus" {
+        if b.search.expanded && id != "search" && !id.starts_with("search:") && !id.starts_with("result:") &&
+            id != "next" && id != "previous" && id != "style" { return quillkit.Change {} }
+        b.focus_on(id)
+        return quillkit.action("focus")
+    }
+    if e.kind == "key" {
+        if key == "tab" || key == "backtab" { return b.tab(key == "backtab") }
+        if key == "escape" && b.search.expanded {
+            b.search.dismiss()
+            return quillkit.action("close", "search:open")
+        }
+        if (key == "enter" || key == "space") && id != "search" && id != "note" && id != "title" && id != "tags" && id != "" {
+            return b.dispatch(quillkit.Event { kind: "press", id: id.clone() })
+        }
+    }
+    if id == "style" && e.kind == "press" { return quillkit.action("style", "-") }
+    if (id == "search:open" && e.kind == "press") || b.search.expanded { return b.query(e) }
+    let i = b.current
+    if e.kind == "key" {
+        if key == "save" { return b.save() }
+        if key == "enter" && id == "title" { return quillkit.action("navigate", "note") }
+        if key == "escape" && (id != "tags" || b.pages[i].tags.selected < 0i32) { return quillkit.action("end", "-") }
+    }
+    if e.kind == "press" {
+        if id == "save" { return b.save() }
+        if id == "new" {
+            // Reuse a blank draft. Every other draft stays in the notebook.
+            for j in 0..b.pages.len() {
+                let p = b.pages[j]
+                if p.title.model.value == "" && p.note.model.value == "" && p.tags.model.tags.len() == 0u64 && p.tags.model.value == "" {
+                    b.focus_on("")
+                    b.current = j
+                    return quillkit.action("draft", "title")
+                }
+            }
+            b.focus_on("")
+            b.pages.push(entry("", "", []))
+            b.current = b.pages.len() - 1u64
+            b.message = "New note"
+            return quillkit.action("draft", "title")
+        }
+        if id == "forward" || id == "back" {
+            let p = (b.compact_page + (if id == "forward" { 1u32 } else { 2u32 })) % 3u32
+            b.compact_page = p
+            let field = if p == 0u32 { "title" } else if p == 1u32 { "note" } else { "tags" }
+            return quillkit.action("page", field)
+        }
+    }
+    let c = quillkit.Change {}
+    let m = ""
+    if id == "title" {
+        c = b.pages[i].title.handle("title", e)
+        m = b.pages[i].title.take_announcement()
+    } else if id == "note" {
+        c = b.pages[i].note.handle("note", e)
+        m = b.pages[i].note.take_announcement()
+    } else if id == "tags" || id.starts_with("tags:") {
+        let count = b.pages[i].tags.model.tags.len()
+        c = b.pages[i].tags.handle("tags", e)
+        m = b.pages[i].tags.take_announcement()
+        if count != b.pages[i].tags.model.tags.len() { b.pages[i].saved = false }
+    }
+    b.notice(move m)
+    if c.action == "edit" { b.pages[i].saved = false }
+    c
+}
+
+pub fn Book.handle(mut b: Book, e: quillkit.Event) -> quillkit.Change {
+    let c = b.dispatch(e)
+    if c.focus != "" { b.focus_on(if c.focus == "-" { "" } else { c.focus }) }
+    c
+}

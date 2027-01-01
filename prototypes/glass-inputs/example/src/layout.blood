@@ -1,0 +1,107 @@
+namespace fieldnotes
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { quillkit.rect(x, y, w, h) }
+
+@derive(Eq)
+pub struct Layout {
+    pub panel: contextmenu.Box = contextmenu.Box {}
+    pub header: contextmenu.Box = contextmenu.Box {}
+    pub title: contextmenu.Box = contextmenu.Box {}
+    pub note: contextmenu.Box = contextmenu.Box {}
+    pub tags: contextmenu.Box = contextmenu.Box {}
+    pub footer: contextmenu.Box = contextmenu.Box {}
+    pub scale: f32 = 1.0
+    pub compact: bool = false
+    pub shallow: bool = false
+}
+
+pub fn artwork(v: contextmenu.View) -> str {
+    if v.height > v.width * 1.04 || (v.width < 556.0 && v.width < v.height) { "River" } else { "Willow" }
+}
+
+/// The host subtracts the keyboard from the visible height. Prefer the
+/// trailing pane, keeping a usable editor above a horizontal fold as well.
+pub fn lane(v: contextmenu.View) -> contextmenu.Box {
+    let w = quillkit.limit(v.width, 0.0, 100000.0)
+    let h = quillkit.limit(v.height, 0.0, 100000.0)
+    let fold = v.hinge
+    let area = rect(0.0, 0.0, w, h)
+    if fold.w > 0.0 && fold.h > 0.0 {
+        if fold.h >= fold.w && fold.x < w && fold.right() > 0.0 {
+            if w - fold.right() >= 232.0 || w - fold.right() >= fold.x {
+                area.x = std.num.max(0.0f32, fold.right())
+                area.w = w - area.x
+            } else { area.w = fold.x }
+        } else if fold.y < h && fold.bottom() > 0.0 {
+            if h - fold.bottom() >= 325.0 || h - fold.bottom() >= fold.y {
+                area.y = std.num.max(0.0f32, fold.bottom())
+                area.h = h - area.y
+            } else { area.h = fold.y }
+        }
+    }
+    area
+}
+
+pub fn layout(v: contextmenu.View) -> Layout {
+    let a = lane(v)
+    if a.w < 204.0 || a.h < 146.0 { return Layout {} }
+    let scale = quillkit.limit(v.scale, 1.0, 1.55, 1.0)
+    let big = scale - 1.0
+    let margin = quillkit.limit((a.w - 194.0) * 0.10, 6.0, 23.0)
+    let across = v.hinge.h > 0.0 && v.hinge.w > v.hinge.h
+    let side = !across && a.w >= 556.0 && a.w >= a.h * 0.96 && v.width >= v.height * 0.96
+    let w = std.num.min(390.0f32 + big * 92.0, if side { a.w * 0.48 } else { a.w - 2.0 * margin })
+    let x = a.x + if side { std.num.min(a.w * 0.747 - w * 0.5, a.w - w - margin) } else { (a.w - w) * 0.5 }
+    let head = quillkit.row_height("search", scale)
+    let title = quillkit.row_height("field", scale)
+    let note = quillkit.row_height("area", scale)
+    let tags = quillkit.row_height("tokens", scale)
+    let foot = head
+    let gap = 13.0f32
+    let available = a.h - quillkit.limit((a.h - 150.0) * 0.062, 4.0, 32.0)
+    let natural = head + title + note + tags + foot + gap * 4.0
+    let minimum = 44.0 + 56.0 + 82.0 + 80.0 + 44.0 + big * 88.0 + 24.0
+    // Leave a clear band for the subject of the portrait photograph. On
+    // short phones the field spacing tightens before the heading covers it.
+    let portrait = !side && a.y == 0.0 && a.h > a.w * 1.04
+    if portrait && available >= minimum {
+        let reserve = std.num.min(a.w * 0.53, a.h * 0.37)
+        available = std.num.max(minimum, std.num.min(available, a.h - reserve - 15.0))
+    }
+    let compact = available < minimum
+    // In landscape with the keyboard showing, share one row between
+    // the loupe and the actions. Keep the whole second row for typing.
+    if compact && available < 188.0 {
+        let y = a.y + (a.h - available) * 0.5
+        let field = rect(x, y + 50.0, w, available - 50.0)
+        return Layout { panel: rect(x, y, w, available), header: rect(x, y, w, 44.0),
+            title: field, note: field, tags: field, footer: rect(x + 100.0, y, w - 100.0, 44.0),
+            scale, compact, shallow: true }
+    }
+    if compact {
+        gap = 6.0
+        head = 44.0
+        foot = 44.0
+        let space = std.num.min(available - head - foot - 2.0 * gap, 122.0f32)
+        title = space
+        note = space
+        tags = space
+    } else if natural > available {
+        let k = (available - minimum) / (natural - minimum)
+        gap = 6.0 + 7.0 * k
+        head = 44.0 + (head - 44.0) * k
+        foot = head
+        title = (56.0 + big * 26.0) * (1.0 - k) + title * k
+        note = (82.0 + big * 38.0) * (1.0 - k) + note * k
+        tags = (80.0 + big * 24.0) * (1.0 - k) + tags * k
+    }
+    let h = head + foot + (if compact { title + 2.0 * gap } else { title + note + tags + 4.0 * gap })
+    let align = if portrait && a.h > h + 60.0 { if a.h < 707.0 { 0.94f32 } else { 0.86f32 } } else { 0.5f32 }
+    let y = a.y + (a.h - h) * align
+    let top = y + head + gap
+    let ny = if compact { top } else { top + title + gap }
+    let ty = if compact { top } else { ny + note + gap }
+    Layout { panel: rect(x, y, w, h), header: rect(x, y, w, head),
+        title: rect(x, top, w, title), note: rect(x, ny, w, note), tags: rect(x, ty, w, tags),
+        footer: rect(x, y + h - foot, w, foot), scale, compact }
+}

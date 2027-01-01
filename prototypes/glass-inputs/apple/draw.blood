@@ -1,0 +1,55 @@
+namespace quill
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u32() }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let now = app.now()
+    app.title("Quill")
+    let color = win.color
+    win.style.accent = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b)
+    let events = app.take_panel_events()
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events)) }
+    app.page("notes", if env.touch { "" } else { "Quill" }) { p =>
+        let wires: Vec<bloodkit.QuillWire> = Vec.new()
+        let i = win.book.current
+        if win.book.search.expanded || win.scene == "search" {
+            wires.push(p.quill_field("search", win.book.search, win.settings) { ev => .Input(ev.clone()) })
+        } else {
+            wires.push(p.quill_field("title", win.book.pages[i].title, win.settings) { ev => .Input(ev.clone()) })
+            wires.push(p.quill_field("note", win.book.pages[i].note, win.settings) { ev => .Input(ev.clone()) })
+            wires.push(p.quill_field("tags", win.book.pages[i].tags, win.settings) { ev => .Input(ev.clone()) })
+        }
+        p.canvas("photo", 0.0, "Field notes") { cv =>
+            let view = env.view(cv.width, cv.height)
+            let f = win.present(view, now, env.reduced)
+            let file = fieldnotes.artwork(contextmenu.View { width: cv.width, height: cv.height })
+            cv.panel_photo(std.path.join(data.media, "${file}.jpg"), quillkit.rect(0.0, 0.0, cv.width, cv.height))
+            cv.quill("notes", bloodkit.QuillPanel { frame: move f, style: win.style, fields: wires.clone(),
+                blocked: win.settings }) { event => .Input(event.clone()) }
+        }
+    }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("bend", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 22.0)
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 0.85)
+                    s.slider("radius", "Radius", mut win.style.radius, 6.0, 34.0)
+                    s.slider("glow", "Glow", mut win.style.glow, 0.0, 1.0)
+                    s.slider("response", "Settle (ms)", mut win.style.response, 0.0, 650.0)
+                    s.switch("floating", "Floating labels", mut win.style.floating)
+                    s.color_picker("accent", "Focus color", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}

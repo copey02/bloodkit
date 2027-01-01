@@ -1,0 +1,142 @@
+namespace fieldnotes
+
+pub struct Entry {
+    pub title: quillkit.Editor
+    pub note: quillkit.Editor
+    pub tags: quillkit.Editor
+    pub saved: bool = false
+}
+
+fn entry(title: str, text: str, labels: [str]) -> Entry {
+    let tags: Vec<str> = Vec.new()
+    for name in labels { tags.push(name.clone()) }
+    Entry {
+        title: quillkit.Editor.new(quillkit.Model { label: "Title", value: title.clone(), required: true, limit: 64u64,
+            placeholder: "Name this sighting" }),
+        note: quillkit.Editor.new(quillkit.Model { kind: "area", label: "Observation", value: text.clone(),
+            placeholder: "What did you notice?", limit: 500u64 }),
+        tags: quillkit.Editor.new(quillkit.Model { kind: "tokens", label: "Tags", tags: move tags,
+            placeholder: "Add tag", tag_limit: 24u64, capacity: 12u64 }),
+    }
+}
+
+pub struct Book {
+    pub pages: Vec<Entry> = Vec.new()
+    pub current: u64 = 0u64
+    pub search: quillkit.Editor
+    pub matches: Vec<u64> = Vec.new()
+    pub cursor: u64 = 0u64
+    pub focus: str = ""
+    pub message: str = ""
+    pub compact_page: u32 = 0u32
+    pub compact: bool = false
+    pub rows: u64 = 4u64
+    pub start: u64 = 0u64
+    order: Vec<str> = Vec.new()
+}
+
+pub fn Book.new() -> Book {
+    let b = Book { search: quillkit.Editor.new(quillkit.Model {
+        kind: "search", label: "Search notes", placeholder: "Search notes" }) }
+    b.pages.push(entry("Kingfisher at dawn", "One quick dive, then back to the same willow branch.", ["River", "Dawn"]))
+    b.pages.push(entry("A flash of blue", "Followed the river downstream, inches above the water.", ["Flight", "River"]))
+    b.pages.push(entry("The fishing perch", "Scales on the moss and a tiny feather caught in the bark.", ["Willow", "Tracks"]))
+    b.pages.push(entry("Evening call", "A short whistle from the far bank just before sunset.", ["Sound", "Dusk"]))
+    b
+}
+
+pub fn Book.take_announcement(mut b: Book) -> str { std.mem.take(mut b.message) }
+
+pub fn Entry.name(e: Entry) -> str {
+    let label = e.title.model.value.trim()
+    if label == "" { "Untitled note" } else { label.clone() }
+}
+
+fn Entry.contains(e: Entry, terms: [str]) -> bool {
+    let haystack = e.name().lower()
+    haystack.push(" ")
+    haystack.push(e.note.model.value.lower())
+    for t in e.tags.model.tags.view_of() { haystack.push(" "); haystack.push(t.lower()) }
+    for term in terms { if term != "" && !haystack.contains(term) { return false } }
+    true
+}
+
+fn Book.filter(mut b: Book) {
+    let terms: Vec<str> = Vec.new()
+    for term in b.search.model.value.trim().lower().split(" ") { terms.push(term.clone()) }
+    b.matches.clear()
+    b.cursor = 0u64
+    b.start = 0u64
+    for i in 0..b.pages.len() {
+        if b.pages[i].contains(terms.view_of()) { b.matches.push(i) }
+    }
+    b.announce_result()
+}
+
+fn Book.announce_result(mut b: Book) {
+    let n = b.matches.len()
+    if n == 0u64 { b.message = "No matching notes"; return }
+    let name = b.pages[b.matches[b.cursor]].name()
+    b.message = "${name}, ${b.cursor + 1u64} of ${n}"
+}
+
+fn Book.step(mut b: Book, next: bool) {
+    let n = b.matches.len()
+    if n == 0u64 { return }
+    b.cursor = if next { (b.cursor + 1u64) % n } else { (b.cursor + n - 1u64) % n }
+    b.announce_result()
+}
+
+fn Book.focus_on(mut b: Book, id: str) {
+    if b.focus == id { return }
+    let i = b.current
+    let old = b.focus.clone()
+    b.focus = id.clone()
+    b.pages[i].title.focus(id == "title")
+    b.pages[i].note.focus(id == "note")
+    b.pages[i].tags.focus(id == "tags")
+    b.search.focus(id == "search")
+    if id == "title" { b.compact_page = 0u32 }
+    if id == "note" { b.compact_page = 1u32 }
+    if id == "tags" { b.compact_page = 2u32 }
+    if old == "title" { b.notice(b.pages[i].title.take_announcement()) }
+    if old == "note" { b.notice(b.pages[i].note.take_announcement()) }
+    if old == "tags" { b.notice(b.pages[i].tags.take_announcement()) }
+}
+
+fn Book.notice(mut b: Book, move text: str) {
+    if text != "" { b.message = move text }
+}
+
+fn Book.save(mut b: Book) -> quillkit.Change {
+    let i = b.current
+    let title = b.pages[i].title.validate()
+    let note = b.pages[i].note.validate()
+    let tags = b.pages[i].tags.commit() && b.pages[i].tags.validate()
+    if !title || !note || !tags {
+        let id = if !title { "title" } else if !note { "note" } else { "tags" }
+        b.message = if !title { "Title, ${b.pages[i].title.issue}" } else if !note { "Observation, ${b.pages[i].note.issue}" }
+            else { "Tags, ${b.pages[i].tags.issue}" }
+        return quillkit.action("invalid", id)
+    }
+    b.pages[i].saved = true
+    b.message = "Saved ${b.pages[i].name()}"
+    quillkit.action("save", "save")
+}
+
+fn Book.open_at(mut b: Book, row: u64) -> quillkit.Change {
+    if row >= b.matches.len() { return quillkit.Change {} }
+    b.current = b.matches[row]
+    b.search.dismiss()
+    b.compact_page = 0u32
+    b.message = "Opened ${b.pages[b.current].name()}"
+    quillkit.action("open-note", "search:open")
+}
+
+fn Book.tab(b: Book, back: bool) -> quillkit.Change {
+    let n = b.order.len()
+    if n == 0u64 { return quillkit.Change {} }
+    let i = if back { 0u64 } else { n - 1u64 }
+    for j in 0..n { if b.order[j] == b.focus { i = j; break } }
+    quillkit.action("navigate", b.order[if back { (i + n - 1u64) % n } else { (i + 1u64) % n }])
+}
