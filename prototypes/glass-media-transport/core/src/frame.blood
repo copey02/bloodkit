@@ -1,0 +1,118 @@
+namespace mini
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub targets: Vec<transport.Target> = Vec.new()
+    pub heights: Vec<f32> = Vec.new()
+    pub markers: Vec<f32> = Vec.new()
+    pub title: str
+    pub artist: str
+    pub chapter: str
+    pub elapsed: str
+    pub duration: str
+    pub rate: str
+    pub expanded: bool
+    pub choosing: bool
+    pub playing: bool
+    pub alternate: bool
+    pub scrubbing: bool
+    pub moving: bool
+    pub fraction: f32
+    pub volume: f32
+    pub morph: f32
+    pub slide: f32
+    pub lift: f32
+}
+
+priv fn Frame.button(mut f: Frame, id: str, label: str, box: contextmenu.Box, selected: bool = false) {
+    if box.w <= 0.0 { return }
+    f.targets.push(transport.Target { id: id.clone(), label: label.clone(), box, selected })
+}
+
+priv fn Frame.controls(mut f: Frame, track: transport.Track) {
+    let l = f.layout
+    if l.bar.w == 0.0 { return }
+    if l.available {
+        let name = if f.artist == "" { f.title.clone() } else { "${f.title} by ${f.artist}" }
+        f.button("handle", name, l.handle)
+        f.button("expand", if f.expanded { "Collapse player" } else { "Expand player" }, l.expand)
+    }
+    let ready = l.progress >= 0.995
+    if ready && l.sources.w == 44.0 {
+        let other = if f.alternate { track.first.clone() } else { track.second.clone() }
+        let current = if f.alternate { track.second.clone() } else { track.first.clone() }
+        f.button("mix", "${current}, switch to ${other}", l.sources)
+    } else if ready && l.sources.w > 0.0 {
+        f.button("a", "Source A, ${track.first}", l.source(false), !f.alternate)
+        f.button("b", "Source B, ${track.second}", l.source(true), f.alternate)
+    }
+    if ready {
+        let read = "${f.elapsed} of ${f.duration}"
+        if f.chapter != "" { read.push(", ${f.chapter}") }
+        f.targets.push(transport.Target { id: "time", label: "Playback position", box: l.wave,
+            value: f.fraction, text: move read })
+        f.button("previous", "Previous chapter", l.previous)
+        f.button("back", "Back 10 seconds", l.back)
+    }
+    f.button("play", if f.playing { "Pause" } else { "Play" }, l.play)
+    if !ready { return }
+    f.button("forward", "Forward 10 seconds", l.forward)
+    f.button("next", "Next chapter", l.next)
+    if f.choosing {
+        for i in 0..COUNT {
+            let name = caption(i)
+            f.button(name, "Playback speed, ${name}", l.part(i), name == f.rate)
+        }
+    } else {
+        f.button("mute", if f.volume == 0.0 { "Unmute" } else { "Mute" }, l.mute)
+        let n = (f.volume * 100.0).round().to_u32()
+        f.targets.push(transport.Target { id: "gain", label: "Volume", box: l.gain, value: f.volume, text: "${n}%" })
+        f.button("speed", "Playback speed, ${f.rate}", l.speed)
+    }
+}
+
+/// Resample at the final bar pitch. Suppress the bars right at a chapter
+/// boundary so the played and unplayed segments have a visible break.
+priv fn Frame.waveform(mut f: Frame, data: [u32], mini: bool) {
+    let w = if mini { f.layout.mini_wave.w } else { f.layout.wave.w }
+    let count = (w / 3.65).to_u64()
+    for i in 0..count {
+        let at = (i.to_f32() + 0.5) / count.to_f32()
+        let dist = ((at - f.fraction) * w).abs()
+        let magnify = 1.0 + f.lift * 0.41 * std.num.max(0.0f32, 1.0 - dist / 23.0)
+        let j = (at * data.len().to_f32()).to_u64()
+        let v = if j >= data.len() { 0.0f32 } else { std.num.min(255u32, data[j]).to_f32() / 255.0 }
+        let height = if mini { 3.0 + v * 19.0 } else { (3.0 + v * 30.0) * magnify }
+        for marker in f.markers.view_of() {
+            if ((marker - at) * w).abs() < 3.0 { height = 0.0; break }
+        }
+        f.heights.push(if mini { height } else { height * f.layout.wave_opacity })
+    }
+}
+
+pub fn Player.frame(mut p: Player, view: contextmenu.View, ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    let spring = p.fold.step(if p.expanded { 1.0 } else { 0.0 }, ms, reduced)
+    let now = p.deck.frame(view, ms, reduced)
+    let layout = measure(now.layout.lane, now.layout.scale, p.deck.style.resolved().width,
+        p.fold.value, p.deck.track)
+    p.fold.distance = layout.travel
+    let f = Frame { expanded: p.expanded && layout.available, layout: move layout, choosing: p.choosing,
+        title: if now.title == "" { "Now Playing" } else { now.title.clone() },
+        artist: now.artist.clone(), chapter: now.chapter.clone(),
+        elapsed: now.elapsed.clone(), duration: now.duration.clone(), rate: caption(p.index),
+        playing: now.playing, alternate: now.alternate, scrubbing: now.scrubbing, moving: now.moving || spring,
+        fraction: now.fraction, volume: now.volume, morph: now.morph, slide: now.slide, lift: now.lift }
+    f.controls(p.deck.track)
+    let small = f.layout.progress < 0.36
+    if f.layout.bar.w > 0.0 && (small || f.layout.wave_opacity > 0.0) {
+        if !small {
+            for mark in p.deck.track.chapters.view_of() {
+                if mark.at > 0.0 && mark.at < p.deck.track.duration { f.markers.push(mark.at / p.deck.track.duration) }
+            }
+        }
+        if now.alternate && p.deck.track.alternate.len() > 0u64 { f.waveform(p.deck.track.alternate.view_of(), small) }
+        else { f.waveform(p.deck.track.peaks.view_of(), small) }
+    }
+    f
+}

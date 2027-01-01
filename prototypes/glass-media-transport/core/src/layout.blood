@@ -1,0 +1,124 @@
+namespace mini
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub lane: contextmenu.Box
+    pub bar: contextmenu.Box = contextmenu.Box {}
+    pub cover: contextmenu.Box = contextmenu.Box {}
+    pub info: contextmenu.Box = contextmenu.Box {}
+    pub handle: contextmenu.Box = contextmenu.Box {}
+    pub expand: contextmenu.Box = contextmenu.Box {}
+    pub sources: contextmenu.Box = contextmenu.Box {}
+    pub wave: contextmenu.Box = contextmenu.Box {}
+    pub readout: contextmenu.Box = contextmenu.Box {}
+    pub play: contextmenu.Box = contextmenu.Box {}
+    pub back: contextmenu.Box = contextmenu.Box {}
+    pub forward: contextmenu.Box = contextmenu.Box {}
+    pub previous: contextmenu.Box = contextmenu.Box {}
+    pub next: contextmenu.Box = contextmenu.Box {}
+    pub mute: contextmenu.Box = contextmenu.Box {}
+    pub gain: contextmenu.Box = contextmenu.Box {}
+    pub speed: contextmenu.Box = contextmenu.Box {}
+    pub choices: contextmenu.Box = contextmenu.Box {}
+    pub radius: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub travel: f32 = 0.0
+    pub mini_wave: contextmenu.Box = contextmenu.Box {}
+    pub header_opacity: f32 = 0.0
+    pub wave_opacity: f32 = 0.0
+    pub time_opacity: f32 = 0.0
+    pub detail: f32 = 0.0
+    pub footer_opacity: f32 = 0.0
+    pub progress: f32 = 0.0
+    pub available: bool = false
+}
+
+fn rect(x: f32, cy: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y: cy - h * 0.5, w, h } }
+priv fn ramp(t: f32, start: f32, end: f32) -> f32 {
+    let v = std.num.clamp((t - start) / (end - start), 0.0, 1.0)
+    v * v * (3.0 - 2.0 * v)
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+pub fn Layout.part(l: Layout, id: u64) -> contextmenu.Box {
+    let all = l.choices
+    let w = all.w / COUNT.to_f32()
+    rect(all.x + w * id.to_f32(), transport.center_y(all), w, all.h)
+}
+
+pub fn Layout.source(l: Layout, b: bool) -> contextmenu.Box {
+    rect(l.sources.x + (if b { 44.0 } else { 0.0 }), transport.center_y(l.sources), 44.0, 44.0)
+}
+
+/// One interpolated piece of glass, anchored to the lower safe edge.
+/// Carry the play button down and across while unfolding the header.
+/// Short panes spend the spare height on spacing before scaling text.
+fn measure(lane: contextmenu.Box, scale: f32, width: f32, amount: f32, track: transport.Track) -> Layout {
+    let ab = track.second != ""
+    let l = Layout { lane }
+    if lane.w < 224.0 || lane.h < 72.0 { return l }
+    l.available = lane.h >= 214.0 && lane.w >= 276.0
+    let t = if l.available { amount } else { 0.0f32 }
+    let margin = std.num.clamp((lane.w - 276.0) * 0.12, 0.0, 24.0)
+    let cap = std.num.min(lane.w - margin * 2.0, std.num.max(276.0f32, width))
+    let q = std.num.clamp((lane.h - 214.0) / 62.0, 0.0, 1.0)
+    let full = 214.0 + 62.0 * q
+    let w = mix(std.num.min(cap, 354.0f32), cap, t)
+    let h = mix(72.0, full, t)
+    let floor = lane.bottom() - std.num.clamp(lane.h * 0.057, 0.0, std.num.min(58.0f32, std.num.max(0.0f32, lane.h - full)))
+    let mid = transport.center_x(lane)
+    let bar = rect(mid - w * 0.5, floor - h * 0.5, w, h)
+    l.bar = bar
+    l.radius = mix(36.0, 28.0 + 7.0 * q, t)
+    l.progress = t
+    l.scale = scale
+    l.header_opacity = ramp(t, 0.39, 0.62)
+    l.detail = ramp(t, 0.64, 0.83)
+    l.footer_opacity = ramp(t, 0.92, 1.0)
+    let header = mix(36.0, 30.0 + 12.0 * q, t)
+    l.travel = if l.available { full - 72.0 + 36.0 - (30.0 + 12.0 * q) } else { 0.0 }
+    let cy = bar.y + header
+    let single = cap < 346.0 + (scale - 1.0) * 75.0
+    let side = mix(52.0, 44.0 + (if single { 4.0 } else { 12.0 }) * q, t)
+    let inset = mix(10.0, 12.0 + 4.0 * q, t)
+    l.cover = rect(bar.x + inset, cy, side, side)
+    l.expand = rect(bar.right() - 52.0, cy, 44.0, 44.0)
+    let edge = l.expand.x - 3.0
+    let switches = if single { 44.0f32 } else { 88.0f32 }
+    if ab { l.sources = rect(edge - switches, cy, switches, 44.0) }
+    let reserve = if ab { switches + 6.0 } else { 0.0f32 }
+    let right = edge - mix(54.0, reserve, if ab && !single { ramp(t, 0.0, 0.40) } else { l.header_opacity })
+    let left = l.cover.right() + (if single { 9.0 } else { 12.0 })
+    l.handle = rect(bar.x + 5.0, cy, right - bar.x - 5.0, 56.0)
+    let narrow = right - left < 142.0 * scale
+    let small = if !narrow && t < 0.36 { 48.0f32 } else { 0.0f32 }
+    l.mini_wave = rect(right - small - 7.0, cy, small, 24.0)
+    l.info = rect(left, cy, std.num.max(0.0f32, right - small - (if small > 0.0 { 12.0 } else { 4.0 }) - left), 46.0)
+
+    let padding = std.num.clamp(w * 0.054, 14.0, 27.0)
+    l.wave = rect(bar.x + padding, bar.y + 81.0 + 24.0 * q, w - 2.0 * padding, 44.0 + 10.0 * q)
+    l.readout = rect(l.wave.x, l.wave.bottom() + 7.0 + 5.0 * q, l.wave.w, 16.0)
+    // Play stays above the lower rim until the full transport row fits.
+    // Reveal the waveform and its caption only in the space it leaves.
+    let line = std.num.min(floor - 36.0, bar.y + 141.0 + 46.0 * q)
+    let d = mix(52.0, 46.0 + 10.0 * q, t)
+    let cx = mix(edge - 26.0, mid, ramp(t, 0.39, 0.66))
+    l.play = rect(cx - d * 0.5, line, d, d)
+    l.wave_opacity = ramp(l.play.y - transport.center_y(l.wave), 8.0, 27.0)
+    l.time_opacity = ramp(l.play.y - transport.center_y(l.readout), 4.0, 8.0)
+    let pitch = std.num.clamp((w - 72.0) * 0.25, 48.0, 67.0)
+    l.back = rect(mid - pitch - 22.0, line, 44.0, 44.0)
+    l.forward = rect(mid + pitch - 22.0, line, 44.0, 44.0)
+    if track.chapters.len() > 0u64 {
+        l.previous = rect(mid - 2.0 * pitch - 22.0, line, 44.0, 44.0)
+        l.next = rect(mid + 2.0 * pitch - 22.0, line, 44.0, 44.0)
+    }
+    let bottom = floor - 27.0 - 5.0 * q
+    l.mute = rect(l.wave.x - 6.0, bottom, 44.0, 44.0)
+    l.speed = rect(l.wave.right() - 62.0, bottom, 64.0, 44.0)
+    l.gain = rect(l.mute.right() + 4.0, bottom, l.speed.x - l.mute.right() - 24.0, 44.0)
+    let room = std.num.clamp(w - 24.0, 264.0, 368.0)
+    l.choices = rect(mid - room * 0.5, bottom, room, 44.0)
+    l
+}

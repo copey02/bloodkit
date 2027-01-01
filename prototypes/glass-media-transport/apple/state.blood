@@ -1,0 +1,188 @@
+namespace cadence_mini
+
+pub struct Data {
+    pub media: str = ""
+    pub backdrop: str = ""
+    pub cover: str = ""
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    let dir = std.path.join(root, "media")
+    Data { media: dir.clone(), backdrop: std.path.join(dir, "BlueHour.jpg"), cover: std.path.join(dir, "Pacific.jpg") }
+}
+
+priv fn demo() -> mini.Player {
+    let song = try { std.json.decode<transport.Track>(recording())? }
+        catch { std.json.Bad { .. } => transport.Track { title: "Unavailable", artist: "", duration: 0.0 } }
+    mini.Player.new(move song, 32.0)
+}
+
+pub struct Win {
+    pub control: mini.Player = demo()
+    pub audio: u32 = 0u32
+    pub silent: bool = false
+    pub sent: mini.Command = mini.Command {}
+    pub settings: bool = false
+    pub saved: transport.Style = transport.Style {}
+    pub color: bloodkit.Color = bloodkit.Color.hex(0xFF8751u32, 1.0)
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub last_sample: f64 = -1.0
+    pub last_change: f64 = 0.0
+    pub last_view: Option<contextmenu.View> = .None
+}
+
+pub enum Msg {
+    Input(transport.Event), Pull(transport.Phase, f32), Tick, Suspend, PlayMuted, Settings, Close, Discard, Reset, Copy,
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let w = Win {}
+    match std.sys.Env.var("BK_LOOK_SCENE") ?? "" {
+        "expanded" => { let _ = w.control.handle(.Key("expand")) },
+        "rates" => { let _ = w.control.handle(.Key("speed")) },
+        "air" => { let _ = w.control.handle(.Key("expand")); let _ = w.control.handle(.Key("b")) },
+        "scrub" => { let _ = w.control.handle(.Key("expand")); let _ = w.control.handle(.Drag(.Time, .Down, 0.695)) },
+        "settings" => w.settings = true,
+        _ => (),
+    }
+    w
+}
+
+fn Win.present(mut w: Win, env: bloodkit.DeckEnvironment, width: f32, height: f32, now: f64) -> mini.Frame {
+    let h = if w.settings && env.touch && height > 458.0 {
+        std.num.max(242.0f32, height * 0.41)
+    } else { height }
+    let view = env.view(width, h)
+    w.last_view = .Some(view)
+    let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    w.time = now
+    let f = w.control.frame(view, dt, env.reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.close_audio(mut w: Win) needs { bloodkit.BkHost } {
+    if w.audio != 0u32 { bloodkit.BkHost.cadence_close(w.audio) }
+    w.audio = 0u32
+}
+
+priv fn Win.stop(mut w: Win, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkHost } {
+    w.close_audio()
+    w.sent = w.control.handle(.Suspend)
+    fx.stop("clock")
+}
+
+/// Opening the output can involve a slow route change. Only read the
+/// render thread's published sample position on the main thread.
+priv fn Win.tick(mut w: Win, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkHost } {
+    if !w.sent.playing || w.audio == 0u32 { return }
+    let sample = bloodkit.BkHost.cadence_time(w.audio)
+    if sample != w.last_sample {
+        w.last_change = fx.now()
+        w.last_sample = sample
+    }
+    if sample < -1.0 || fx.now() - w.last_change > 5.0 {
+        w.stop(mut fx)
+        if w.silent {
+            fx.alert("Playback stopped", "Couldn’t render the recording.")
+        } else {
+            fx.confirm("Audio unavailable", "Check the audio output or continue without sound.",
+                "Play muted", .PlayMuted)
+        }
+    } else if sample >= 0.0 {
+        let finished = sample >= w.control.deck.track.duration.to_f64()
+        w.control.report(w.sent.seek, sample.to_f32(), finished)
+        if finished { w.stop(mut fx) }
+    }
+}
+
+priv fn Win.apply(mut w: Win, dir: str, p: mini.Command, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkHost } {
+    if dir == "" { w.sent = p; return }
+    if (!p.playing && !w.control.deck.scrubbing()) || (w.silent && p.volume > 0.0) { w.close_audio() }
+    let opening = w.audio == 0u32 && p.playing
+    if opening {
+        let bytes = std.bytes.of_str(dir)
+        w.silent = p.volume == 0.0
+        w.last_change = fx.now()
+        w.audio = bloodkit.BkHost.cadence_open(bytes.view_of(), if w.silent { 1u32 } else { 0u32 })
+        if w.audio == 0u32 {
+            w.stop(mut fx)
+            fx.alert("Audio unavailable", "Couldn’t open the recording.")
+            return
+        }
+    }
+    if w.audio != 0u32 {
+        // Both mixes share a sample clock. A/B changes their gains in
+        // place so the outgoing note carries through the switch.
+        let reposition = opening || (p.seek != w.sent.seek && p.source_b == w.sent.source_b)
+        let time = if reposition { p.time.to_f64() } else { -1.0f64 }
+        if opening || w.sent.rate != p.rate { bloodkit.BkHost.cadence_rate(w.audio, p.rate) }
+        bloodkit.BkHost.cadence_set(w.audio, time, p.volume, if p.source_b { 1u32 } else { 0u32 },
+            if p.playing { 1u32 } else { 0u32 })
+    }
+    if p.playing != w.sent.playing {
+        if p.playing { w.last_change = fx.now(); fx.every("clock", 33u32, .Tick) }
+        else { fx.stop("clock") }
+    }
+    w.sent = p
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) needs { bloodkit.BkHost } {
+    if !win.moving { win.time = fx.now() }
+    match msg {
+        .Tick => win.tick(mut fx),
+        .Suspend => win.stop(mut fx),
+        .PlayMuted => {
+            let _ = win.control.handle(.Set(.Gain, 0.0))
+            let p = win.control.handle(.Activate("play"))
+            win.apply(data.media, p, mut fx)
+        },
+        .Pull(phase, y) => {
+            if win.settings { return }
+            let _ = win.control.pull(phase, y, fx.now())
+        },
+        .Input(event) => {
+            if win.settings { return }
+            win.tick(mut fx)
+            let tracking = win.control.deck.scrubbing() || win.control.deck.adjusting()
+            let next = win.control.handle(event)
+            // The native slider request is queued before Blood draws the
+            // new value. Announce the committed edit once, never clock ticks.
+            if tracking && event is .Drag(axis, .Up, _) {
+                if axis is .Time {
+                    let time = transport.timecode(next.time)
+                    let chapter = win.control.deck.track.chapter(next.time)
+                    fx.announce(if chapter == "" { time.clone() } else { "${time}, ${chapter}" })
+                } else {
+                    let n = (next.volume * 100.0).round().to_u32()
+                    fx.announce("Volume, ${n}%")
+                }
+            }
+            if next.source_b != win.sent.source_b || next.playing && !win.sent.playing && event is .Activate(_) {
+                fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+            }
+            if next.rate != win.sent.rate { fx.announce("Playback speed, ${win.control.rate_label()}") }
+            win.apply(data.media, next, mut fx)
+        },
+        .Settings => {
+            let p = win.control.handle(.Cancel)
+            win.apply(data.media, p, mut fx)
+            win.saved = win.control.deck.style
+            win.settings = true
+        },
+        .Close => win.settings = false,
+        .Discard => {
+            win.control.deck.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.control.deck.style = mini.defaults()
+            win.color = bloodkit.Color.hex(win.control.deck.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.control.deck.style.literal()); fx.announce("Blood style copied") },
+    }
+}

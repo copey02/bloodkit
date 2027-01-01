@@ -1,0 +1,86 @@
+namespace mini
+
+@derive(Copy, Eq)
+struct Grip {
+    start: f32
+    base: f32
+    last: f32
+    stamp: f64
+    speed: f32 = 0.0
+    moved: bool = false
+}
+
+@derive(Copy, Eq)
+struct Fold {
+    grip: Option<Grip> = .None
+    distance: f32 = 1.0
+    value: f32 = 0.0
+    velocity: f32 = 0.0
+    ready: bool = false
+    instant: bool = false
+}
+
+/// A closed-form critically damped spring. Reversing it preserves both
+/// position and velocity, even when the previous frame arrived late.
+fn Fold.step(mut s: Fold, target: f32, ms: f32, reduced: bool) -> bool {
+    if s.grip is .Some(_) { return false }
+    let snap = !s.ready || s.instant || reduced
+    s.ready = true
+    s.instant = false
+    if !snap {
+        let dt = if std.f32.is_finite(ms) { std.num.clamp(ms, 0.0, 500.0) * 0.001 } else { 0.0f32 }
+        let k = 31.0f32
+        let delta = s.value - target
+        let slope = s.velocity + k * delta
+        let decay = (-k * dt).exp()
+        s.value = target + (delta + slope * dt) * decay
+        s.velocity = (s.velocity - k * slope * dt) * decay
+        if s.value >= 0.0 && s.value <= 1.0 && ((s.value - target).abs() > 0.001 || s.velocity.abs() > 0.02) {
+            return true
+        }
+    }
+    s.value = target
+    s.velocity = 0.0
+    false
+}
+
+/// Supply pointer y in points relative to the *original* header, plus
+/// monotonic seconds. No easing between a captured finger and the header.
+pub fn Player.pull(mut p: Player, phase: transport.Phase, y: f32, now: f64) -> Command {
+    if phase is .Cancel || !std.f32.is_finite(y) || !std.f64.is_finite(now) {
+        p.fold.grip = .None
+        return p.playback()
+    }
+    if phase is .Down {
+        if !p.tracking() && p.fold.distance > 1.0 {
+            p.fold.grip = .Some(Grip { start: y, last: y, base: p.fold.value, stamp: now })
+        }
+        return p.playback()
+    }
+    let .Some(g) = p.fold.grip else { return p.playback() }
+    let dy = g.start - y
+    let dt = (now - g.stamp).to_f32()
+    if dt > 0.0 {
+        if dt > 0.1 { g.speed = 0.0 }
+        else if y != g.last { g.speed = std.num.clamp((g.last - y) / dt, -1600.0, 1600.0) }
+    }
+    if dy.abs() > 5.0 { g.moved = true }
+    if g.moved {
+        p.fold.value = std.num.clamp(g.base + dy / p.fold.distance, 0.0, 1.0)
+        p.fold.velocity = 0.0
+    }
+    if phase is .Up {
+        if !g.moved { p.expanded = !p.expanded }
+        else {
+            p.expanded = if g.speed.abs() > 500.0 { g.speed > 0.0 } else { p.fold.value >= 0.5 }
+            p.fold.velocity = g.speed / p.fold.distance
+        }
+        p.choosing = false
+        p.fold.grip = .None
+    } else {
+        g.last = y
+        g.stamp = now
+        p.fold.grip = .Some(g)
+    }
+    p.playback()
+}
