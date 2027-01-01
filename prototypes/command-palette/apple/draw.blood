@@ -1,0 +1,78 @@
+namespace beacon
+
+fn shortcuts(mut app: bloodkit.App<Msg>) {
+    let shift = bloodkit.MOD_CMD | bloodkit.MOD_SHIFT
+    app.shortcut("k", bloodkit.MOD_CMD, "Command palette", .Toggle)
+    app.shortcut("o", bloodkit.MOD_CMD, "Open photo…", .Shortcut("open"))
+    app.shortcut("g", shift, "Customize glass", .Shortcut("style"))
+    app.shortcut("f", shift, "Toggle favorite", .Shortcut("favorite"))
+    app.shortcut("c", shift, "Copy file name", .Shortcut("copy"))
+    if !app.is_ios() { return }
+    for key in ["up", "down", "home", "end", "escape", "tab"] {
+        app.shortcut_when_not_typing(key, 0u32, "Palette ${key}", .Input(.Key(key.clone())))
+    }
+    app.shortcut_when_not_typing("tab", bloodkit.MOD_SHIFT, "Previous group", .Input(.Key("backtab")))
+    app.shortcut_when_not_typing("return", 0u32, "Run selection", .Input(.Key("enter")))
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    let now = app.now()
+    let env = app.palette_environment()
+    win.prepare(touch)
+    app.title("Beacon")
+    app.on_startup(.Focus)
+    app.on_background(.Input(.Blur))
+    app.on_file_drop { path => .Image(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Image(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Image(path.clone())) }
+    if !win.settings && !env.hidden {
+        shortcuts(mut app)
+        let events = app.take_menu_events()
+        for event in move events { app.emit(.Input(move event)) }
+    }
+    app.page("photo", if touch { "" } else { "Beacon" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.album.file != "headlands" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_button("toggle", "Command palette", "command", .Plain, .Toggle)
+        p.toolbar_button("settings", "Customize glass", "slider.horizontal.3", .Plain, .Settings)
+        let field = p.palette_field("search", win.palette.query(), win.palette.opened && !win.settings) { e => .Input(e.clone()) }
+        p.canvas("lightbox", 0.0, "Photo commands") { cv =>
+            let panel = win.present(data, field, env, cv.width, cv.height, now)
+            cv.image(win.photo(data, win.album.file), 0.0, 0.0, cv.width, cv.height, 0.0)
+            cv.command_palette("commands", move panel) { event => .Input(event.clone()) }
+        }
+    }
+    if win.settings {
+        app.sheet("style", "Customize glass") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.switch("icons", "Icons", mut win.style.icons)
+                    s.picker("material", "Material", mut win.finish, ["Clear", "Regular", "Tinted"])
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    s.color_picker("accent", "Accent", mut win.accent)
+                }
+                f.section("") { s =>
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 28.0)
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("liquid", "Liquid", mut win.style.liquid, 0.0, 1.0)
+                    s.slider("width", "Width", mut win.style.width, 280.0, 720.0)
+                    s.slider("radius", "Corners", mut win.style.radius, 0.0, 44.0)
+                    s.slider("row", "Row height", mut win.style.row, 44.0, 64.0)
+                    s.picker("playback", "Playback", mut win.playback, ["1×", "½×", "¼×"])
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,102 @@
+namespace palette
+
+@derive(Copy, Eq)
+enum Hit { None, Outside, Clear, Row(u64), Up, Down, Group, Run, Trigger }
+
+@derive(Copy)
+struct Pointer {
+    held: bool = false
+    drag: bool = false
+    hit: Hit = .None
+    origin: contextmenu.Point = contextmenu.Point {}
+    last: f32 = 0.0
+}
+
+pub fn Palette.reset_input(mut s: Palette) { s.pointer = Pointer {} }
+
+/// Reveal the next row beyond a viewport edge. Drag and wheel scrolling
+/// stop at the ends, unlike wrapping keyboard navigation.
+pub fn Palette.scroll(mut s: Palette, view: contextmenu.View, down: bool) {
+    if !s.opened { return }
+    if s.pointer.held { s.pointer.drag = true }
+    let f = s.layout(view)
+    if !f.has_more() || f.rows.len() == 0u64 { return }
+    let start = f.rows[0].index
+    let end = start + f.rows.len()
+    if (down && end == f.count) || (!down && start == 0u64) { return }
+    let edge = if down { end } else { start - 1u64 }
+    if !s.nav.view.rows[edge].disabled {
+        s.focus(edge)
+    } else {
+        // Disabled commands are still readable. Scroll past them without
+        // jumping a whole group or leaving a hidden selection actionable.
+        s.first = if down { start + 1u64 } else { edge }
+        s.index = -1i32
+        s.nav.view.active = ""
+        let next = s.layout(view)
+        for j in 0..next.rows.len() {
+            let i = if down { next.rows.len() - j - 1u64 } else { j }
+            if !next.rows[i].item.disabled { s.focus(next.rows[i].index); break }
+        }
+    }
+    s.snap = true
+}
+
+fn Frame.hit(f: Frame, p: contextmenu.Point) -> Hit {
+    if !p.valid() { return .None }
+    if !f.opened { return if f.trigger.contains(p) { .Trigger } else { .None } }
+    if !f.body.contains(p) { return .Outside }
+    let x = p.x - f.body.x
+    let y = p.y - f.body.y
+    if y < f.header { return if x >= f.body.w - 52.0 { .Clear } else { .None } }
+    if y >= f.body.h - f.footer {
+        if x < 48.0 { return .Up }
+        if x < 92.0 { return .Down }
+        if x >= f.body.w - 88.0 { return .Run }
+        return .Group
+    }
+    for row in f.rows.view_of() {
+        if y >= row.y && y < row.y + f.row && !row.item.disabled { return .Row(row.index) }
+    }
+    .None
+}
+
+/// Press and release must agree. A scroll gesture can never also invoke a row.
+pub fn Palette.point(mut s: Palette, v: contextmenu.View, phase: contextmenu.Phase, pt: contextmenu.Point) -> str {
+    if phase is .Cancel || !pt.valid() { s.reset_input(); return "" }
+    let f = s.layout(v)
+    let hit = f.hit(pt)
+    if phase is .Hover {
+        if !s.pointer.held && hit is .Row(i) { s.focus(i) }
+        return ""
+    }
+    if phase is .Down || phase is .Hold {
+        s.pointer = Pointer { held: true, hit, origin: pt, last: pt.y }
+        if hit is .Row(i) { s.focus(i); s.snap = true }
+        return ""
+    }
+    if !s.pointer.held { return "" }
+    let dx = pt.x - s.pointer.origin.x
+    let dy = pt.y - s.pointer.origin.y
+    if dx * dx + dy * dy > 100.0 { s.pointer.drag = true }
+    if s.pointer.drag && f.has_more() && (s.pointer.hit is .Row(_) || s.pointer.hit is .None) {
+        let delta = s.pointer.last - pt.y
+        if delta.abs() >= f.row * 0.65 {
+            s.scroll(v, delta > 0.0)
+            s.pointer.last = pt.y
+        }
+    }
+    if !(phase is .Up) { return "" }
+    let fire = !s.pointer.drag && hit == s.pointer.hit
+    s.reset_input()
+    if !fire { return "" }
+    match hit {
+        .Trigger => s.show(),
+        .Outside => s.dismiss(),
+        .Clear => { if f.query == "" { s.dismiss() } else { s.filter("") } },
+        .Up => return s.key("up"), .Down => return s.key("down"),
+        .Group => return s.key("tab"), .Run | .Row(_) => return s.key("enter"),
+        .None => (),
+    }
+    ""
+}

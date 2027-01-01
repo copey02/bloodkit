@@ -1,0 +1,160 @@
+namespace palette_web
+
+struct Host {
+    menu: palette.Palette = palette.Palette {}
+    photo: lightbox.Album = lightbox.Album {}
+    demo: bool = true
+    refresh: bool = true
+    view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    result: str = ""
+}
+
+@derive(std.Json)
+struct Input {
+    kind: str
+    value: str = ""
+    x: f32 = 0.0
+    y: f32 = 0.0
+}
+
+@derive(std.Json)
+struct Result {
+    id: str
+    message: str = ""
+    photo: lightbox.Album
+    opened: bool
+}
+
+@export("cp_open")
+pub fn open() -> u64 { std.hot.box_new<Host>(Host {}) }
+
+@export("cp_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+/// The output buffer is retryable. Growing it must never fire an action twice.
+@export("cp_read")
+pub fn read(h: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let n = s.result.len()
+    if n <= out.len() { let _ = std.slice.copy_from(mut out, s.result) }
+    let _ = std.hot.try_box_put(h, move s)
+    n.to_u32()
+}
+
+@export("cp_set")
+pub fn set(h: u64, bytes: [u8]) -> bool {
+    let items = try { std.json.decode<Vec<commands.Item>>(std.text.from_utf8_lossy(bytes))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = s.menu.set(move items)
+    if ok { s.demo = false; s.refresh = false }
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+priv fn Host.act(mut s: Host, input: Input) -> str {
+    let at = contextmenu.Point { x: input.x, y: input.y }
+    match input.kind {
+        "show" => {
+            if s.demo && s.refresh {
+                let _ = s.menu.set(s.photo.items())
+                s.refresh = false
+            }
+            s.menu.show(input.value)
+        },
+        "photo" => {
+            if s.demo {
+                s.photo.imported(input.value)
+                s.refresh = true
+                s.menu.dismiss()
+            }
+        },
+        "query" => s.menu.filter(input.value),
+        "key" => return s.menu.key(input.value),
+        "scroll" => s.menu.scroll(s.view, input.value == "down"),
+        "pick" => return s.menu.pick(input.value),
+        "shortcut" => {
+            if s.demo {
+                for item in s.photo.items() {
+                    if item.id == input.value && item.keys != "" && !item.disabled {
+                        s.menu.dismiss()
+                        return input.value.clone()
+                    }
+                }
+            }
+        },
+        _ => {
+            let phase: contextmenu.Phase = match input.kind {
+                "down" => .Down, "move" => .Move, "hover" => .Hover, "up" => .Up, _ => .Cancel,
+            }
+            if s.menu.opened { return s.menu.point(s.view, phase, at) }
+        },
+    }
+    ""
+}
+
+@export("cp_send")
+pub fn send(h: u64, bytes: [u8]) -> bool {
+    let input = try { std.json.decode<Input>(std.text.from_utf8_lossy(bytes))? }
+        catch { std.json.Bad { .. } => return false }
+    match input.kind {
+        "photo" | "show" | "key" | "pick" | "query" | "shortcut" |
+        "down" | "move" | "hover" | "up" | "cancel" | "scroll" => (),
+        _ => return false,
+    }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let id = s.act(input)
+    let message = ""
+    if s.demo && id != "" {
+        message = s.photo.perform(id)
+        s.refresh = true
+    }
+    s.result = std.json.encode(Result { id, message, photo: s.photo.clone(), opened: s.menu.opened })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("cp_configure")
+pub fn configure(h: u64, material: u32, tint: f32, blur: f32, refraction: f32, liquid: f32,
+    radius: f32, width: f32, row: f32, accent: u32, icons: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.menu.style = palette.Style {
+        material: contextmenu.Material.at(material), tint, blur, refraction, liquid, radius, width, row, accent, icons,
+    }.resolved()
+    s.result = s.menu.style.literal()
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("cp_view")
+pub fn view(h: u64, width: f32, height: f32, touch: bool, scale: f32, x: f32, y: f32, w: f32, height_fold: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let v = contextmenu.View { width, height, touch, scale, hinge: contextmenu.Box { x, y, w, h: height_fold } }
+    if s.view != v { s.menu.reset_input() }
+    s.view = v
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("cp_frame")
+pub fn frame(h: u64, ms: f32, reduced: bool, speed: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.result = std.json.encode(s.menu.frame(s.view, ms, reduced, speed))
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+fn bit(v: bool) -> f32 { if v { 1.0 } else { 0.0 } }
+
+@export("cp_glass")
+pub fn glass(h: u64, luma: f32, flags: u32, mut out: [f32]) -> bool {
+    if out.len() < 11u64 { return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let st = s.menu.style.resolved()
+    let g = st.glass(contextmenu.Backdrop { luma, dark: (flags & 1u32) != 0u32, opaque: (flags & 2u32) != 0u32 })
+    let _ = std.hot.try_box_put(h, move s)
+    let values = [g.refraction, g.saturation, g.blur, bit(g.dark_ink), g.red, g.green, g.blue, g.amount,
+        bit(g.dark_accent_ink), st.tint, st.blur]
+    for i in 0..values.len() { out[i] = values[i] }
+    true
+}

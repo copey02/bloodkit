@@ -1,0 +1,128 @@
+namespace beacon
+
+priv fn draw_test(mut win: Win, move input: bloodkit.UiFrameInputs) -> bloodkit.App<Msg> {
+    let app = bloodkit.App.new<Msg>(move input)
+    let data = Data {}
+    draw(mut data, mut win, mut app)
+    app
+}
+
+priv fn deliver(mut win: Win, move input: bloodkit.UiFrameInputs) -> u64 {
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let app = draw_test(mut win, move input)
+    let count = app.emitted.len()
+    for event in move app.emitted { on(mut data, mut win, move event, mut fx) }
+    count
+}
+
+priv fn phone() -> bloodkit.UiFrameInputs {
+    let input = bloodkit.UiFrameInputs.empty()
+    input.platform = bloodkit.PLATFORM_IOS
+    input.is_compact = true
+    input.viewport_w = 402.0
+    input.viewport_h = 874.0
+    input.reduce_motion = true
+    input
+}
+
+test "Mac can resolve a new native editor before the first animation frame" {
+    let win = Win {}
+    let input = bloodkit.UiFrameInputs.empty()
+    input.platform = bloodkit.PLATFORM_MACOS
+    input.is_startup = true
+    let app = draw_test(mut win, move input)
+    assert(app.emitted.len() == 1u64 && app.emitted[0] is .Focus)
+    let field = bloodkit.ui_mac_field_key(app.plan, false, false, "search")
+    assert(field != "")
+    let panel = app.plan.destinations[0].root_page.form_sections[0].controls[0].panels[0]
+    assert(panel.field.id == field && panel.frame.opened && panel.frame.progress == 0.0)
+}
+
+test "the latest text belongs to the iOS submit and runs just once" {
+    let win = Win {}
+    let input = phone()
+    input.text_evs.push(bloodkit.UiTextInputEv { id_hash: bloodkit.fnv1a_u32("search"),
+        text: "ngd", submitted: true, edit_rev: 4u32 })
+    assert(deliver(mut win, move input) == 2u64)
+    assert(win.album.file == "night" && !win.palette.opened)
+    let app = draw_test(mut win, phone())
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.regions.len() == 1u64 && c.regions[0].label == "Open command palette")
+    assert(win.event(.Key("enter")) == "")
+}
+
+test "an AppKit edit and a list key keep the field alive until acceptance" {
+    let win = Win {}
+    let id = bloodkit.fnv1a_u32("search")
+    let edit = bloodkit.UiFrameInputs.empty()
+    edit.text_evs.push(bloodkit.UiTextInputEv { id_hash: id, text: "nt", submitted: false, edit_rev: 3u32 })
+    assert(deliver(mut win, move edit) == 1u64 && win.palette.count() == 2u64)
+    for key in ["tab", "backtab", "down", "return"] {
+        let input = bloodkit.UiFrameInputs.empty()
+        input.list_key = .Some(bloodkit.UiListKey { id_hash: id, key: key.clone() })
+        assert(deliver(mut win, move input) == 1u64)
+    }
+    assert(!win.palette.opened && win.album.file == "night")
+}
+
+test "VoiceOver targets use stable command IDs and include the current file" {
+    let win = Win {}
+    let app = draw_test(mut win, phone())
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    let current = false
+    let selected = false
+    for r in c.regions.view_of() {
+        if r.panel_backdrop { continue }
+        assert(r.w >= 44.0 && r.h >= 44.0 && r.label != "")
+        if r.label == "Headlands.jpg, Files, current" { current = true }
+        if r.label == "Open photo…, Commands, selected" { selected = true }
+    }
+    assert(current && selected)
+    let tap = phone()
+    tap.clicked_id = "commands-item-tide"
+    assert(deliver(mut win, move tap) == 1u64)
+    assert(win.album.file == "tide" && !win.palette.opened)
+}
+
+test "keyboard, hinge, Dynamic Type and safe origins share one coordinate system" {
+    let win = Win {}
+    let inp = phone()
+    inp.viewport_w = 850.0
+    inp.viewport_h = 742.0
+    inp.unfolded = true
+    inp.menu_origin = bloodkit.Point.new(12.0, 83.0)
+    inp.dynamic_type_scale = 1.4
+    inp.keyboard_h = 300.0
+    let app = draw_test(mut win, move inp)
+    let f = app.plan.destinations[0].root_page.form_sections[0].controls[0].panels[0].frame
+    assert(f.body.right() + 12.0 < 419.0 && f.body.bottom() + 83.0 < 442.0)
+    assert(f.row >= 44.0 && f.rows.len() > 0u64)
+    let portrait = phone()
+    portrait.viewport_w = 742.0
+    portrait.unfolded = true
+    let a = draw_test(mut win, move portrait)
+    let b = a.plan.destinations[0].root_page.form_sections[0].controls[0].panels[0].frame.body
+    assert(b.bottom() < 431.0)
+}
+
+test "a style sheet blocks gestures and underlying selections" {
+    let win = Win { scene: "settings" }
+    let app = draw_test(mut win, phone())
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(app.plan.sheet.open && c.panels[0].blocked && c.regions.len() == 0u64)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Input(.Pick("tide")), mut fx)
+    assert(win.album.file == "headlands" && win.palette.opened)
+}
+
+test "a second measure does not consume a keystroke twice" {
+    let win = Win {}
+    let input = phone()
+    input.consumed = true
+    input.text_evs.push(bloodkit.UiTextInputEv { id_hash: bloodkit.fnv1a_u32("search"),
+        text: "tide", submitted: true, edit_rev: 1u32 })
+    assert(deliver(mut win, move input) == 0u64)
+    assert(win.palette.query() == "" && win.palette.opened)
+}

@@ -1,0 +1,116 @@
+namespace palette
+
+@derive(Eq, std.Json)
+pub struct Row {
+    pub index: u64
+    pub y: f32
+    pub heading: f32
+    pub item: commands.Item
+    pub runs: Vec<Run>
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub opened: bool
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub meter_h: f32 = 0.0
+    pub trigger: contextmenu.Box = contextmenu.Box {}
+    pub rows: Vec<Row> = Vec.new()
+    pub query: str = ""
+    pub active: i32 = -1i32
+    pub count: u64 = 0u64
+    pub header: f32 = 0.0
+    pub footer: f32 = 0.0
+    pub row: f32 = 44.0
+    pub radius: f32 = 0.0
+    pub scale: f32 = 1.0
+    pub pill: f32 = -1.0
+    pub pressed: bool = false
+    pub progress: f32 = 1.0
+    pub moving: bool = false
+}
+
+pub fn Frame.has_more(f: Frame) -> bool { f.rows.len() < f.count }
+
+fn Palette.starts_group(s: Palette, i: u64, first: u64) -> bool {
+    let group = s.nav.view.rows[i].group
+    group != "" && (i == first || group != s.nav.view.rows[i-1u64].group)
+}
+
+/// Walk back by at most one viewport, even when jumping to the last item.
+fn Palette.page_start(s: Palette, last: u64, room: f32, row: f32, group: f32) -> u64 {
+    let lo = last
+    let used = row + if s.nav.view.rows[last].group == "" { 0.0 } else { group }
+    while lo > 0u64 {
+        let prev = s.nav.view.rows[lo-1u64].group
+        let extra = if prev != "" && prev != s.nav.view.rows[lo].group { group } else { 0.0f32 }
+        if used + row + extra > room { break }
+        used = used + row + extra
+        lo = lo - 1u64
+    }
+    lo
+}
+
+/// The whole frame lies in one display segment. A wide Duo uses the
+/// leading half, a tall one the top. The host has already removed safe insets.
+fn Palette.layout(mut s: Palette, view: contextmenu.View) -> Frame {
+    let lane = view.lane(contextmenu.Point {})
+    let style = s.style.resolved()
+    let scale = bound(view.scale, 1.0, 1.0, 1.4)
+    let h = std.num.min(540.0f32 * scale, lane.h)
+    let w = std.num.min(style.width, lane.w)
+    let tw = std.num.min(237.0f32, lane.w)
+    let th = std.num.min(48.0f32, lane.h)
+    let trigger = contextmenu.Box { x: lane.x + (lane.w - tw) * 0.5, y: lane.y + (lane.h - th) * 0.5, w: tw, h: th }
+    let out = Frame { opened: s.opened, active: s.index, query: s.query(), count: s.count(), trigger, scale }
+    if h < 44.0 || w < 96.0 || (!s.opened && s.face.value <= 0.0) { return out }
+    let row = std.num.min(style.row * scale, std.num.max(44.0f32, h - 44.0))
+    let compact = h < 456.0 * scale
+    let header = std.num.min((if compact { 52.0f32 } else { 60.0f32 }) * scale, std.num.max(44.0f32, h - row))
+    let footer = if w >= 224.0 && h >= header + row + 72.0 { 46.0f32 } else { 0.0f32 }
+    let gap = if h < header + footer + row + 12.0 { 0.0f32 } else if compact { 3.0f32 } else { 6.0f32 }
+    let room = h - header - footer - gap * 2.0
+    // A folded phone with its keyboard open still has space for two
+    // separate groups. Give up heading padding before shrinking targets.
+    let band = if room >= 7.0 * row + 78.0 * scale { 26.0f32 }
+        else if room < 2.0 * (row + 23.0 * scale) { 18.0f32 }
+        else if h < 400.0 * scale { 20.0f32 } else { 23.0f32 }
+    let group = if room >= row + band * scale { band * scale } else { 0.0f32 }
+    let first = if s.first < s.count() { s.first } else { 0u64 }
+    if s.index >= 0i32 {
+        let selected = s.index.to_u64()
+        first = std.num.clamp(first, s.page_start(selected, room, row, group), selected)
+    }
+    // Refill the viewport after unfolding, rotating or hiding the keyboard.
+    if first > 0u64 {
+        first = std.num.min(first, s.page_start(s.count() - 1u64, room, row, group))
+    }
+    if first != s.first { s.snap = true; s.first = first }
+    let y = 0.0f32
+    for i in first..s.count() {
+        let heading = if s.starts_group(i, first) { group } else { 0.0f32 }
+        if y + heading + row > room { break }
+        y = y + heading
+        let item = s.nav.view.rows[i]
+        let top = header + gap + y
+        if i.to_i32() == s.index { out.pill = top }
+        out.rows.push(Row { index: i, y: top, heading, item: item.clone(),
+            runs: highlights(item.label, item.aliases, out.query) })
+        y = y + row
+    }
+    let extent = if s.count() == 0u64 { std.num.min(102.0f32 * scale, std.num.max(0.0f32, room)) }
+        else if out.has_more() { std.num.max(0.0f32, room) } else { y }
+    let height = std.num.min(h, header + footer + gap * 2.0 + extent)
+    // Keep the insertion point still when the filtered list gets shorter.
+    let original = s.nav.view.unfiltered.to_f32() * row +
+        (s.nav.view.groups + s.nav.view.dividers).to_f32() * group
+    let baseline = std.num.min(h, header + footer + gap * 2.0 + std.num.max(original, 102.0f32 * scale))
+    out.meter_h = std.num.max(height, baseline)
+    out.body = contextmenu.Box { x: lane.x + (lane.w - w) * 0.5,
+        y: lane.y + (lane.h - out.meter_h) * 0.43, w, h: height }
+    out.header = header
+    out.footer = footer
+    out.row = row
+    out.radius = std.num.min(style.radius, std.num.min(height, w) * 0.5)
+    out
+}
