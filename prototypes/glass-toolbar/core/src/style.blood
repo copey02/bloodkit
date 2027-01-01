@@ -1,0 +1,88 @@
+namespace marinerkit
+
+fn limit(n: f32, a: f32, b: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(n) { std.num.clamp(n, a, b) } else { fallback }
+}
+
+/// All lengths are logical points. Tint is the position along a continuous
+/// material scale. It never changes the opacity of the content surface.
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub sidebar: f32 = 220.0
+    pub radius: f32 = 16.0
+    pub tint: f32 = 0.5
+    pub blur: f32 = 16.0
+    pub refraction: f32 = 0.88
+    pub response: f32 = 255.0
+    pub accent: u32 = 0x007AFFu32
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    let d = Style {}
+    Style { sidebar: limit(s.sidebar, 180.0, 360.0, d.sidebar), radius: limit(s.radius, 0.0, 32.0, d.radius),
+        tint: limit(s.tint, 0.0, 1.0, d.tint), blur: limit(s.blur, 0.0, 28.0, d.blur),
+        refraction: limit(s.refraction, 0.0, 1.0, d.refraction), response: limit(s.response, 0.0, 550.0, d.response),
+        accent: s.accent & 0xFFFFFFu32 }
+}
+
+priv fn decimal(n: f32) -> str {
+    let v = (n * 1000.0).round().to_u32()
+    "${v / 1000u32}.${v / 100u32 % 10u32}${v / 10u32 % 10u32}${v % 10u32}"
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    "marinerkit.Style {\n    sidebar: ${decimal(v.sidebar)}, radius: ${decimal(v.radius)},\n    tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)}, refraction: ${decimal(v.refraction)},\n    response: ${decimal(v.response)}, accent: ${v.accent}u32,\n}"
+}
+
+pub fn level(value: f32) -> str {
+    let n = (limit(value, 0.0, 1.0, 0.5) * 100.0).round().to_u32()
+    if n == 0u32 { "Ultra clear" } else if n == 50u32 { "Regular" }
+    else if n == 100u32 { "Fully tinted" } else { "${n}%" }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Appearance {
+    pub dark: bool = false
+    pub opaque: bool = false
+    pub contrast: bool = false
+    // Only the window host owns the standard close, minimize and zoom buttons.
+    pub lights: bool = false
+}
+
+pub fn Appearance.paper(a: Appearance) -> u32 {
+    if a.dark { if a.contrast { 0x000000u32 } else { 0x1D1E21u32 } } else { 0xFFFFFFu32 }
+}
+
+pub fn Appearance.ink(a: Appearance) -> u32 { if a.dark { 0xF8F9FBu32 } else { 0x17181Bu32 } }
+
+pub fn Appearance.secondary(a: Appearance) -> u32 {
+    if a.contrast { a.ink() } else if a.dark { 0xC0C2C8u32 } else { 0x62646Cu32 }
+}
+
+fn Appearance.material(a: Appearance, color: u32, amount: f32, blur: f32, bend: f32) -> contextmenu.Glass {
+    let solid = a.opaque || a.contrast
+    contextmenu.Glass { dark_ink: !a.dark, dark_accent_ink: !a.dark, opaque: solid,
+        red: (color >> 16).to_f32()/255.0, green: ((color >> 8) & 255u32).to_f32()/255.0,
+        blue: (color & 255u32).to_f32()/255.0, amount: if solid { 1.0 } else { amount },
+        saturation: if solid { 1.0 } else { 1.22 }, blur: if solid { 0.0 } else { blur },
+        refraction: if solid { 0.0 } else { bend } }
+}
+
+/// A wide text-bearing sidebar needs more diffusion than a toolbar item.
+/// The three materials map to Glint's plate, cell and selection slots.
+pub fn Style.finish(s: Style, a: Appearance) -> glasscontrols.Finish {
+    let st = s.resolved()
+    let t = st.tint
+    let blur = st.blur * (0.095 + 1.81 * t)
+    let bend = st.refraction * (1.0 - 0.62 * t)
+    let side = if a.dark { 0x202129u32 } else { 0xF8F9FDu32 }
+    let button = if a.dark { 0x414248u32 } else { 0xF5F6FAu32 }
+    let tab = if a.dark { 0x686A72u32 } else { 0xD3D5DBu32 }
+    glasscontrols.Finish {
+        style: glasscontrols.Style { accent: st.accent, tint: t, blur, refraction: bend },
+        plate: a.material(side, 0.36 + 0.61 * t, blur, bend),
+        cell: a.material(button, 0.48 + 0.49 * t, blur * 0.5, bend),
+        drop: a.material(tab, 0.72 + 0.27 * t, blur * 0.25, bend),
+    }
+}

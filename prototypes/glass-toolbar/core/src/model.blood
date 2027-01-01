@@ -1,0 +1,152 @@
+namespace marinerkit
+
+/// Optional headings start a new group. IDs belong to the application.
+@derive(Eq, std.Json)
+pub struct Destination {
+    pub id: str
+    pub label: str
+    pub symbol: str = "folder"
+    pub color: u32 = 0x007AFFu32
+    pub heading: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub title: str
+    pub destinations: Vec<Destination> = Vec.new()
+    pub mode: u32 = 0u32
+    pub search: str = "Search"
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    if m.title.trim() == "" || m.destinations.len() == 0u64 || m.mode > 3u32 || m.search.trim() == "" { return false }
+    let seen: Set<str> = Set.new()
+    for d in m.destinations.view_of() {
+        if d.id == "" || d.id != d.id.trim() || d.id.contains(":") || d.label.trim() == "" ||
+            d.symbol == "" || !seen.insert(d.id.clone()) { return false }
+    }
+    true
+}
+
+pub fn view_name(i: u32) -> str {
+    match i { 0u32 => "Icons", 1u32 => "List", 2u32 => "Columns", _ => "Gallery" }
+}
+
+fn view_symbol(i: u32) -> str {
+    match i { 0u32 => "square.grid.2x2", 1u32 => "list.bullet", 2u32 => "rectangle.split.3x1",
+        _ => "rectangle.bottomthird.inset.filled" }
+}
+
+@derive(Eq)
+struct Visit {
+    at: u64
+    query: str
+}
+
+pub struct Toolbar {
+    pub style: Style = Style {}
+    pub search: quillkit.Editor = quillkit.Editor.new(quillkit.Model { kind: "search", label: "Search" })
+    pub focus: str = ""
+    pub mode: u32 = 0u32
+    pub revision: u64 = 0u64
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    model: Model = Model { title: "" }
+    at: u64 = 0u64
+    past: Vec<Visit> = Vec.new()
+    future: Vec<Visit> = Vec.new()
+    shown: bool = true
+    drawer: bool = false
+    compact: bool = false
+    page: u64 = 0u64
+    pages: u64 = 1u64
+    reveal: bool = true
+    targets: Vec<glasscontrols.Target> = Vec.new()
+    appearance: Appearance = Appearance {}
+    held: str = ""
+    hover: str = ""
+    inside: bool = false
+    preview: f32 = 0.5
+    scrub: u32 = 0u32
+    message: str = ""
+    slide: Spring = Spring {}
+    lens: Spring = Spring {}
+    pulse: Spring = Spring {}
+    tapped: str = ""
+    keys: bool = false
+    ready: bool = false
+}
+
+pub fn Toolbar.new(move m: Model) -> Toolbar {
+    if !m.valid() { return Toolbar {} }
+    let e = quillkit.Editor.new(quillkit.Model { kind: "search", label: "Search ${m.title}", placeholder: m.search.clone() })
+    Toolbar { search: move e, mode: m.mode, model: move m }
+}
+
+pub fn Toolbar.replace(mut bar: Toolbar, move m: Model) -> bool {
+    if !m.valid() { return false }
+    let next = Toolbar.new(move m)
+    next.style = bar.style
+    next.revision = bar.revision + 1u64
+    bar = move next
+    true
+}
+
+pub fn Toolbar.section(bar: Toolbar) -> str {
+    if bar.at < bar.model.destinations.len() { bar.model.destinations[bar.at].id.clone() } else { "" }
+}
+
+pub fn Toolbar.title(bar: Toolbar) -> str {
+    if bar.at < bar.model.destinations.len() { bar.model.destinations[bar.at].label.clone() } else { "" }
+}
+
+pub fn Toolbar.query(bar: Toolbar) -> str { bar.search.model.value.trim().lower() }
+pub fn Toolbar.can_back(bar: Toolbar) -> bool { bar.past.len() > 0u64 }
+pub fn Toolbar.can_forward(bar: Toolbar) -> bool { bar.future.len() > 0u64 }
+pub fn Toolbar.sidebar_open(bar: Toolbar) -> bool { if bar.compact { bar.drawer } else { bar.shown } }
+pub fn Toolbar.take_announcement(mut bar: Toolbar) -> str { std.mem.take(mut bar.message) }
+pub fn Toolbar.announce(mut bar: Toolbar, text: str) { bar.message = text.clone() }
+
+pub fn Toolbar.current_style(bar: Toolbar) -> Style {
+    let s = bar.style.resolved()
+    if bar.held == ":tint" { s.tint = bar.preview }
+    s
+}
+
+fn Toolbar.visit(bar: Toolbar) -> Visit { Visit { at: bar.at, query: bar.search.model.value.clone() } }
+
+fn Toolbar.go(mut bar: Toolbar, move visit: Visit) -> str {
+    bar.at = visit.at
+    bar.search.edit(visit.query)
+    bar.reveal = true
+    bar.drawer = false
+    bar.revision += 1u64
+    bar.message = bar.title()
+    if bar.query() != "" { bar.message = "Search results for ${bar.search.model.value}" }
+    "navigate"
+}
+
+/// Navigate by stable ID. A new branch discards only forward history.
+pub fn Toolbar.navigate(mut bar: Toolbar, id: str) -> str {
+    for i in 0..bar.model.destinations.len() {
+        if bar.model.destinations[i].id != id { continue }
+        let now = bar.visit()
+        if now.at != i || now.query != "" {
+            bar.past.push(move now)
+            bar.future.clear()
+        }
+        return bar.go(Visit { at: i, query: "" })
+    }
+    ""
+}
+
+fn Toolbar.travel(mut bar: Toolbar, back: bool) -> str {
+    let now = bar.visit()
+    if back {
+        let .Some(v) = bar.past.pop() else { return "" }
+        bar.future.push(move now)
+        return bar.go(move v)
+    }
+    let .Some(v) = bar.future.pop() else { return "" }
+    bar.past.push(move now)
+    bar.go(move v)
+}
