@@ -1,0 +1,275 @@
+namespace colorpicker
+
+priv fn screen() -> contextmenu.View { contextmenu.View { width: 760.0, height: 620.0 } }
+priv fn location(l: Layout, b: contextmenu.Box, x: f32, y: f32 = 0.5) -> contextmenu.Point {
+    contextmenu.Point { x: l.body.x + b.x + x * b.w, y: l.body.y + b.y + y * b.h }
+}
+
+test "every hue sector and its seams round trip straight sRGB" {
+    for value in [0x00000000u32, 0xffffffffu32, 0xff000013u32, 0x00ff007fu32, 0x0000ffffu32,
+        0x00ffffffu32, 0xff00ffffu32, 0xffff00ffu32, 0xababaaffu32, 0x01020304u32, 0x9d17d6d6u32] {
+        assert(Sample.from_rgba(value).rgba() == value)
+    }
+    assert(Sample { hue: 360.0, saturation: 1.0 }.rgba() == 0xff0000ffu32)
+    let start = Sample { hue: -61.0, saturation: 1.2, value: 2.1, alpha: -0.4 }
+    assert(start.rgba() == 0xff000000u32)
+}
+
+test "hex input accepts CSS shorthand and rejects invalid or partial colors" {
+    assert(parse_hex("  #3aF  ") == .Some(0x33aaffffu32))
+    assert(parse_hex("3af5") == .Some(0x33aaff55u32))
+    assert(parse_hex("103257") == .Some(0x103257ffu32))
+    assert(parse_hex("#10325708") == .Some(0x10325708u32))
+    for bad in ["", "#", "##aaa", "red", "#12ggff", "00000", "👋", "fffff ab", "0123456789"] {
+        assert(parse_hex(bad) is .None)
+    }
+    assert(hex(0xab09c0ffu32) == "#AB09C0" && hex(0xab09c000u32) == "#AB09C000")
+}
+
+test "copy cycles through valid CSS values including alpha and powerless hue" {
+    let p = Picker.new(0xff000080u32)
+    assert(p.activate("copy") == "#FF000080")
+    let _ = p.activate("format")
+    assert(p.css() == "rgb(255 0 0 / 0.502)")
+    let _ = p.activate("format")
+    assert(p.css() == "oklch(62.8% 0.2577 29.23 / 0.502)")
+    p.choose(0xffffffffu32)
+    assert(p.css() == "oklch(100% 0 none)")
+    let _ = p.activate("format")
+    assert(p.css() == "#FFFFFF")
+}
+
+test "OKLCH primaries and dark neutral reference values" {
+    let green = oklch(0x00ff00ffu32)
+    let blue = oklch(0x0000ffffu32)
+    assert((green.l - 0.86644).abs() < 0.00001 && (green.h - 142.495).abs() < 0.001)
+    assert((blue.c - 0.31321).abs() < 0.00001 && (blue.h - 264.052).abs() < 0.001)
+    assert(readout(0x808080ffu32, .Oklch).css == "oklch(59.99% 0 none)")
+}
+
+test "contrast measures the visible ink and never rounds a failing grade up" {
+    assert(contrast(0xffffffffu32, true).text == "21.00:1")
+    assert(contrast(0x000000ffu32, false).text == "21.00:1")
+    assert(contrast(0xf9220000u32, false).text == "1.00:1")
+    assert(contrast(0x00000080u32, false).ink == 0x7f7f7fffu32)
+    assert(contrast(0xffffff80u32, true).ink == 0x808080ffu32)
+    assert(contrast(0x777777ffu32, false).grade == "Large")
+    assert(contrast(0x767676ffu32, false).grade == "AA")
+    let edge = contrast(0x317abfffu32, false)
+    assert(edge.text == "4.49:1" && edge.ratio > 4.4999 && edge.ratio < 4.5 && edge.grade == "Large")
+}
+
+test "contrast adjustments only change a sample when necessary and preserve hue" {
+    for value in [0xffffffffu32, 0x00000000u32, 0x441399ffu32, 0xff119966u32, 0xd0daa6cbu32] {
+        let c = Sample.from_rgba(value)
+        for black in [false, true] {
+            for goal in [4.5f64, 7.0f64] {
+                let adjusted = c.fit(black, goal)
+                assert(contrast(adjusted.rgba(), black).ratio >= goal && c.hue == adjusted.hue)
+                if contrast(value, black).ratio >= goal { assert(adjusted == c) }
+            }
+        }
+    }
+    let alpha = Sample.from_rgba(0x00000050u32).fit(false)
+    assert(alpha.value == 0.0 && alpha.rgba() == 0x00000089u32)
+}
+
+test "achromatic colors remember hue and transparent colors keep their RGB" {
+    let p = Picker.new(0x0000ffffu32)
+    p.choose(0xeeeeeeffu32)
+    assert(p.color().hue == 240.0)
+    p.set_axis("saturation", 100.0)
+    p.set_axis("opacity", 0.0)
+    assert(p.rgba() == 0x0000ee00u32)
+    p.set_axis("value", 0.0)
+    p.set_axis("hue", 60.0, true)
+    p.set_axis("value", 100.0)
+    assert(p.rgba() == 0xff00ff00u32)
+}
+
+test "a live drag commits only the release, de-duplicates and bounds local history" {
+    let p = Picker.new()
+    let v = screen()
+    let l = measure(v)
+    let _ = p.point(v, .Down, location(l, l.field, 0.21))
+    for i in 1..20u64 { let _ = p.point(v, .Move, location(l, l.field, i.to_f32() / 20.0)) }
+    assert(p.revision == 0u64 && p.rgba() != IRIS && p.recent.len() == 1u64)
+    let _ = p.point(v, .Up, location(l, l.field, 1.3, -0.2))
+    assert(p.revision == 1u64 && p.recent.len() == 2u64)
+    assert(p.color().value == 1.0 && p.color().saturation == 1.0)
+    for i in 1..10u64 { p.choose(i.to_u32()) }
+    p.choose(5u32)
+    assert(p.recent.len() == 6u64 && p.recent[0] == 5u32 && p.recent[1] == 9u32 && p.recent[5] == 4u32)
+    let other = Picker.new()
+    assert(other.rgba() == IRIS && other.recent.len() == 1u64)
+}
+
+test "a cancelled drag restores hidden HSV channels and does not enter undo" {
+    let p = Picker.new()
+    let v = screen()
+    let l = measure(v)
+    let before = p.color()
+    let _ = p.point(v, .Down, location(l, l.hue, 0.3))
+    let _ = p.point(v, .Move, location(l, l.hue, 1.6))
+    assert(p.color().hue == 360.0)
+    let _ = p.point(v, .Cancel, contextmenu.Point {})
+    let _ = p.point(v, .Up, location(l, l.hue, 1.0))
+    assert(p.color() == before && p.revision == 0u64)
+    assert(!p.paste("nope") && p.paste("#82ac"))
+    let _ = p.activate("undo")
+    assert(p.color() == before)
+    let _ = p.activate("undo")
+    assert(p.rgba() == 0x8822aaccu32)
+}
+
+test "touch, mouse and keyboard share rail endpoints" {
+    let p = Picker.new()
+    let v = screen()
+    let l = measure(v)
+    let _ = p.point(v, .Down, location(l, l.opacity, 0.0))
+    assert(p.color().alpha == 0.0)
+    let _ = p.point(v, .Up, location(l, l.opacity, 1.0))
+    assert(p.color().alpha == 1.0)
+    p.set_axis("hue", -400.0, true)
+    p.set_axis("opacity", 999.0)
+    assert(p.color().hue == 0.0 && p.color().alpha == 1.0)
+    p.set_axis("hue", 400.0)
+    assert(p.color().hue == 360.0)
+}
+
+test "release over another button is inert and dragging never copies" {
+    let p = Picker.new()
+    let v = screen()
+    let l = measure(v)
+    let a = location(l, l.header, 0.15)
+    let b = location(l, l.header, 0.91)
+    assert(p.point(v, .Down, b) == "" && p.point(v, .Up, a) == "")
+    assert(p.format is .Hex && p.point(v, .Down, a) == "" && p.point(v, .Up, a) == "#7752E8")
+    let _ = p.point(v, .Down, location(l, l.field, 0.1))
+    assert(p.point(v, .Up, a) == "")
+}
+
+test "loupe follows the exact sample while only radius interpolates" {
+    let p = Picker.new()
+    let v = screen()
+    let l = measure(v)
+    let idle = p.frame(v).radius
+    let _ = p.point(v, .Down, location(l, l.field, 0.04))
+    let opening = p.frame(v, 16.0)
+    assert(opening.moving && opening.radius > idle)
+    let to = location(l, l.field, 0.94, 0.05)
+    let _ = p.point(v, .Move, to)
+    let held = p.frame(v, 1.0)
+    assert((held.center.x + l.body.x - to.x).abs() < 0.001 && (held.center.y + l.body.y - to.y).abs() < 0.001)
+    let snap = p.frame(v, 0.0, true)
+    assert(!snap.moving && snap.radius == 28.0 && snap.center == held.center)
+    let _ = p.point(v, .Up, to)
+    assert(!p.frame(v, 500.0).moving && p.frame(v).radius == idle)
+}
+
+test "comparison mode can fit twice, undo or return without editing" {
+    let p = Picker.new(0xb4ccf8f2u32)
+    let _ = p.activate("white")
+    assert(p.frame(screen()).fit == "Adjust to AA")
+    let _ = p.activate("fit")
+    let aa = p.rgba()
+    assert(contrast(aa, false).grade == "AA")
+    let _ = p.activate("fit")
+    assert(contrast(p.rgba(), false).grade == "AAA")
+    let _ = p.activate("fit")
+    assert(p.mode == 0u32 && p.revision == 2u64)
+    let _ = p.activate("undo")
+    assert(p.rgba() == aa)
+    let _ = p.activate("black")
+    let _ = p.activate("black")
+    assert(p.rgba() == aa && p.mode == 0u32)
+}
+
+test "compact trays page through custom swatches and the actual recent history" {
+    let p = Picker.new()
+    let colors: Vec<u32> = Vec.new()
+    for i in 0..9u64 { colors.push(i.to_u32()) }
+    p.swatches(move colors)
+    let v = contextmenu.View { width: 285.0, height: 600.0, touch: true }
+    let l = measure(v)
+    assert(l.slots == 4u64 && p.frame(v).more)
+    let _ = p.activate("tray", l.slots)
+    let _ = p.activate("swatch-3", l.slots)
+    assert(p.rgba() == 7u32)
+    let _ = p.activate("tray", l.slots)
+    assert(!p.frame(v).more)
+    let _ = p.activate("swatch-2", l.slots)
+    assert(p.rgba() == 7u32)
+    let _ = p.activate("swatch-0", l.slots)
+    let _ = p.activate("tray", l.slots)
+    assert(p.history && p.rgba() == 8u32)
+    let _ = p.activate("swatch-1", l.slots)
+    assert(p.rgba() == 7u32 && p.recent[0] == 7u32)
+    p.swatches(Vec.new())
+    assert(p.frame(screen()).history && p.count() == 3u64)
+    for i in 10..13u64 { p.choose(i.to_u32()) }
+    let _ = p.activate("tray", l.slots)
+    let recent = p.frame(v)
+    assert(recent.more && recent.targets[7].label == "First recent colors")
+    let _ = p.activate("tray", l.slots)
+    assert(p.history && p.start(l.slots) == 0u64)
+}
+
+test "leading safe segment wins on vertical and horizontal hinges" {
+    let p = Picker.new()
+    let fold = contextmenu.Box { x: 402.0, y: 0.0, w: 18.0, h: 780.0 }
+    let view = contextmenu.View { width: 860.0, height: 780.0, touch: true, hinge: fold }
+    let l = measure(view)
+    assert(l.body.w > 300.0 && l.body.right() < fold.x && l.body.x > 0.0)
+    let _ = p.point(view, .Down, location(l, l.field, 0.9))
+    let _ = p.point(view, .Move, location(l, l.field, 2.0))
+    let frame = p.frame(view, 0.0, true)
+    assert(l.body.x + frame.center.x + frame.radius <= fold.x)
+    p.cancel()
+    view.hinge = contextmenu.Box { x: 0.0, y: 360.0, w: 860.0, h: 16.0 }
+    assert(measure(view).wide && measure(view).body.bottom() <= 360.0)
+}
+
+test "all rendered controls remain at least 44 points without overlap" {
+    let p = Picker.new()
+    for w in [225.0f32, 288.0f32, 320.0f32, 390.0f32, 524.0f32, 900.0f32] {
+        for h in [236.0f32, 258.0f32, 279.0f32, 327.0f32, 430.0f32, 610.0f32] {
+            let v = contextmenu.View { width: w, height: h, touch: true, scale: 2.0 }
+            let frame = p.frame(v)
+            let b = frame.layout.body
+            assert(b.w > 0.0 && b.h > 0.0 && b.right() <= w && b.bottom() <= h)
+            if !frame.layout.wide {
+                let field = frame.layout.field
+                let header = frame.layout.header
+                let hue = frame.layout.hue
+                assert(field.y - frame.radius >= header.y + header.h * 0.5 + 19.0)
+                assert(field.bottom() + frame.radius <= hue.y + hue.h * 0.5 - 19.0)
+            }
+            for i in 0..frame.targets.len() {
+                let a = frame.targets[i].box
+                assert(a.w >= 44.0 && a.h >= 44.0 && a.x >= 0.0 && a.y >= 0.0)
+                assert(a.right() <= b.w + 0.001 && a.bottom() <= b.h + 0.001)
+                for j in 0..i {
+                    let o = frame.targets[j].box
+                    assert(o.right() <= a.x + 0.001 || a.right() <= o.x + 0.001 || o.bottom() <= a.y + 0.001 || a.bottom() <= o.y + 0.001)
+                }
+            }
+        }
+    }
+}
+
+test "a collapsed host exposes no zero-sized targets and cancels pending gestures" {
+    let p = Picker.new()
+    let empty = contextmenu.View { width: 150.0, height: 140.0 }
+    let l = measure(screen())
+    let _ = p.point(screen(), .Down, location(l, l.hue, 0.15))
+    let _ = p.point(empty, .Up, contextmenu.Point {})
+    assert(p.rgba() == IRIS && !p.editing() && p.frame(empty).targets.len() == 0u64)
+}
+
+test "style limits and exact literal are host independent" {
+    let st = Style { track: 56.0, width: 2.0, loupe: 102.0, magnification: 0.0, material: .Regular }
+    let resolved = st.resolved()
+    assert(resolved.loupe == 68.0 && resolved.magnification == 1.0 && resolved.track == 24.0)
+    assert(st.literal().contains("width: 300.0") && st.literal().contains("material: .Regular"))
+}

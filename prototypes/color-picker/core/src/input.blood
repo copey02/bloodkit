@@ -1,0 +1,44 @@
+namespace colorpicker
+
+fn Picker.hit(s: Picker, layout: Layout, pt: contextmenu.Point) -> str {
+    for item in s.targets(layout) { if item.box.contains(pt) { return item.id.clone() } }
+    ""
+}
+
+fn Picker.drag(mut s: Picker, l: Layout, pt: contextmenu.Point) {
+    if s.held == "field" {
+        s.sample.saturation = std.num.clamp((pt.x - l.field.x) / l.field.w, 0.0, 1.0)
+        s.sample.value = 1.0 - std.num.clamp((pt.y - l.field.y) / l.field.h, 0.0, 1.0)
+    } else {
+        let row = if s.held == "hue" { l.hue } else { l.opacity }
+        let rail = track(row, s.style.resolved().track)
+        let unit = std.num.clamp((pt.x - rail.x) / rail.w, 0.0, 1.0)
+        if s.held == "hue" { s.sample.hue = unit * 360.0 } else { s.sample.alpha = unit }
+    }
+}
+
+/// The host supplies absolute safe-area coordinates. Capture one pointer
+/// until release even outside the surface. Cancel rolls the whole drag back.
+pub fn Picker.point(mut s: Picker, view: contextmenu.View, phase: contextmenu.Phase, pt: contextmenu.Point) -> str {
+    if phase is .Cancel || !pt.valid() { s.cancel(); return "" }
+    if !(phase is .Down || phase is .Move || phase is .Up) { return "" }
+    let l = measure(view, s.style)
+    if l.body.w <= 0.0 { s.cancel(); return "" }
+    let at = contextmenu.Point { x: pt.x - l.body.x, y: pt.y - l.body.y }
+    if phase is .Down {
+        s.cancel()
+        s.held = s.hit(l, at)
+        s.origin = s.sample
+    }
+    if !s.editing() { return "" }
+    if s.held == "field" || s.held == "hue" || s.held == "opacity" {
+        s.drag(l, at)
+        if phase is .Up { let before = s.origin; s.commit(before) }
+    } else if phase is .Up {
+        let hit = s.hit(l, at)
+        let fire = hit == s.held
+        s.held = ""
+        if fire { return s.activate(hit, l.slots) }
+    }
+    ""
+}

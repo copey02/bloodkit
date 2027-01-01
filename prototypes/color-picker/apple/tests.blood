@@ -1,0 +1,132 @@
+namespace iris
+
+priv fn window() -> Win { Win { picker: colorpicker.Picker.new() } }
+
+priv fn display(platform: u32 = bloodkit.PLATFORM_IOS) -> bloodkit.UiFrameInputs {
+    let i = bloodkit.UiFrameInputs.empty()
+    i.platform = platform
+    i.is_compact = platform == bloodkit.PLATFORM_IOS
+    i.viewport_w = 402.0
+    i.viewport_h = 874.0
+    i.reduce_motion = true
+    i
+}
+
+priv fn paint(mut win: Win, move input: bloodkit.UiFrameInputs) -> bloodkit.App<Msg> {
+    let data = Data {}
+    let app = bloodkit.App.new<Msg>(move input)
+    draw(mut data, mut win, mut app)
+    app
+}
+
+priv fn send(mut win: Win, move input: bloodkit.UiFrameInputs) -> bloodkit.Effects<Msg> {
+    let data = Data {}
+    let app = paint(mut win, input.clone())
+    assert(app.emitted.len() == 1u64)
+    let fx = bloodkit.Effects.new<Msg>()
+    for event in move app.emitted { on(mut data, mut win, move event, mut fx) }
+    input.consumed = true
+    let replay = paint(mut win, move input)
+    assert(replay.emitted.len() == 0u64)
+    fx
+}
+
+priv fn drag(axis: str, phase: bloodkit.CanvasDragPhase, x: f32, y: f32,
+    platform: u32 = bloodkit.PLATFORM_IOS, nudge: i32 = 0i32) -> bloodkit.UiFrameInputs {
+    let i = display(platform)
+    i.canvas_drags.push(bloodkit.UiCanvasDragEv { id: "iris-${axis}", phase, nudge,
+        raw_x: x, raw_y: y, x: std.num.clamp(x, 0.0, 1.0), y: std.num.clamp(y, 0.0, 1.0) })
+    i
+}
+
+test "a drag crosses the accessibility split and ends outside on either platform" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = window()
+        let _ = send(mut w, drag("saturation", .Began, 0.5, 0.25, platform))
+        assert((w.picker.color().saturation - 0.25).abs() < 0.001 && w.picker.editing())
+        let _ = send(mut w, drag("saturation", .Changed, 1.6, 0.75, platform))
+        assert((w.picker.color().saturation - 0.8).abs() < 0.001)
+        assert(w.picker.revision == 0u64)
+        let _ = send(mut w, drag("saturation", .Cancelled, 1.6, 0.75, platform))
+        assert(w.picker.rgba() == colorpicker.IRIS && !w.picker.editing())
+        let _ = send(mut w, drag("value", .Began, 0.5, 0.5, platform))
+        let _ = send(mut w, drag("value", .Ended, -1.3, -0.25, platform))
+        assert(w.picker.rgba() == 0xffffffffu32 && w.picker.revision == 1u64)
+    }
+}
+
+test "VoiceOver exposes named adjustable axes with separate values and never moves both at once" {
+    let w = window()
+    let app = paint(mut w, display())
+    let cv = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    let sliders = 0u64
+    for r in cv.regions.view_of() {
+        assert(r.label != "" && r.w >= 44.0 && r.h >= 44.0)
+        if r.iris_axis { sliders = sliders + 1u64; assert(r.value != "" && r.drags) }
+    }
+    assert(sliders == 4u64)
+    let start = w.picker.color()
+    let _ = send(mut w, drag("value", .Ended, 0.0, 0.0, bloodkit.PLATFORM_IOS, -1i32))
+    assert(w.picker.color().saturation == start.saturation && w.picker.color().value < start.value)
+    let _ = send(mut w, drag("hue", .Ended, 0.0, 0.0, bloodkit.PLATFORM_MACOS, 1i32))
+    assert(w.picker.color().hue == start.hue + 1.0 && w.picker.color().saturation == start.saturation)
+}
+
+test "activation copies only on request and comparison changes color only after confirmation" {
+    let w = window()
+    let i = display()
+    i.clicked_id = "iris-copy"
+    let fx = send(mut w, i.clone())
+    assert(w.copied && fx.cmds.len() >= 2u64)
+    i.clicked_id = "iris-format"
+    let _ = send(mut w, i.clone())
+    assert(w.picker.format is .Rgb && !w.copied)
+    i.clicked_id = "iris-black"
+    let _ = send(mut w, i.clone())
+    assert(w.picker.comparing() && w.picker.rgba() == colorpicker.IRIS)
+    i.clicked_id = "iris-fit"
+    let _ = send(mut w, move i)
+    assert(colorpicker.contrast(w.picker.rgba(), true).ratio >= 4.5)
+}
+
+test "the native editor rejects bad hex, masks the canvas and preserves alpha" {
+    let w = window()
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Edit, mut fx)
+    let app = paint(mut w, display())
+    assert(app.plan.destinations[0].root_page.form_sections[0].controls[0].regions.len() == 0u64)
+    w.hex = "bad hex"
+    on(mut data, mut w, .Apply, mut fx)
+    assert(w.editing && w.picker.rgba() == colorpicker.IRIS)
+    w.hex = "#aa440088"
+    on(mut data, mut w, .Apply, mut fx)
+    assert(!w.editing && w.picker.rgba() == 0xaa440088u32)
+    on(mut data, mut w, .Settings, mut fx)
+    let _ = w.event(.Activate("swatch-1"))
+    assert(w.picker.rgba() == 0xaa440088u32)
+    w.finish = 1u64
+    assert(w.material().blur == 9.0)
+    on(mut data, mut w, .ResetStyle, mut fx)
+    assert(w.material().material is .Clear)
+}
+
+test "opening or rotating a Duo cancels the old touch and keeps all targets before the hinge" {
+    let w = window()
+    let _ = send(mut w, drag("opacity", .Began, 0.32, 0.0))
+    assert(w.picker.editing())
+    let i = display()
+    i.unfolded = true
+    i.viewport_w = 951.0
+    i.viewport_h = 785.0
+    i.iris_origin = bloodkit.Point.new(10.0, 58.0)
+    let app = paint(mut w, i.clone())
+    assert(!w.picker.editing() && w.picker.rgba() == colorpicker.IRIS)
+    let env = app.iris_environment()
+    let a = colorpicker.measure(env.view(931.0, 690.0))
+    assert(a.body.w > 300.0 && a.body.right() + 10.0 < 469.5)
+    i.viewport_w = 785.0
+    i.viewport_h = 951.0
+    let b = colorpicker.measure(paint(mut w, move i).iris_environment().view(765.0, 856.0))
+    assert(b.wide && b.body.bottom() + 58.0 < 469.5)
+}

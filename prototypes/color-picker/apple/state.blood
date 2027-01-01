@@ -1,0 +1,130 @@
+namespace iris
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub picker: colorpicker.Picker
+    pub style: colorpicker.Style = colorpicker.Style {}
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub path: str = ""
+    pub finish: u64 = 0u64
+    pub appearance: u64 = 0u64
+    pub time: f64 = -1.0
+    pub scene: str = ""
+    pub hex: str = ""
+    pub settings: bool = false
+    pub editing: bool = false
+    pub copied: bool = false
+    pub moving: bool = false
+}
+
+pub enum Msg {
+    Input(bloodkit.IrisInput), Cancel, Edit, Apply, ClearReceipt,
+    Settings, Close, ResetStyle, CopyStyle, Choose, Photo, Image(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } { Win { picker: colorpicker.Picker.new(), scene: std.sys.Env.var("BK_LOOK_SCENE") ?? "" } }
+
+fn Win.prepare(mut w: Win) {
+    if w.scene == "" { return }
+    match w.scene {
+        "settings" => w.settings = true,
+        "regular" => w.finish = 1u64,
+        "tinted" => w.finish = 2u64,
+        "white" | "black" => { let _ = w.picker.activate(w.scene) },
+        "history" => {
+            w.picker.choose(0x166cb0ffu32)
+            w.picker.choose(0x06abc1bbu32)
+            w.picker.choose(0x2650f4a5u32)
+            w.picker.choose(0xff7440ffu32)
+            let _ = w.picker.activate("tray")
+        },
+        "oklch" | "rgb" => {
+            w.picker.choose(0x4b3980bbu32)
+            let _ = w.picker.activate(w.scene)
+        },
+        _ => (),
+    }
+    w.scene = ""
+}
+
+fn Win.material(w: Win) -> colorpicker.Style {
+    let s = w.style
+    let material = contextmenu.Material.at(w.finish.to_u32())
+    if s.material != material { s.material = material; s.tint = -1.0; s.blur = -1.0 }
+    s.resolved()
+}
+
+fn Win.present(mut w: Win, env: bloodkit.IrisEnvironment, width: f32, height: f32, now: f64) -> bloodkit.IrisPanel {
+    let view = env.view(width, height)
+    if w.view != view || w.settings || w.editing { w.picker.cancel() }
+    w.view = view
+    w.style = w.material()
+    w.picker.style = w.style
+    let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    w.time = now
+    let frame = w.picker.frame(view, dt, env.reduced)
+    w.moving = frame.moving
+    bloodkit.IrisPanel { frame: move frame, style: w.style, appearance: w.appearance,
+        copied: w.copied, blocked: w.settings || w.editing }
+}
+
+fn Win.event(mut w: Win, e: bloodkit.IrisInput) -> str {
+    if w.settings || w.editing { return "" }
+    match e {
+        .Pointer(phase, at) => return w.picker.point(w.view, phase, at),
+        .Adjust(axis, by) => w.picker.set_axis(axis, by.to_f32(), true),
+        .Activate(id) => return w.picker.activate(id, colorpicker.measure(w.view, w.style).slots),
+    }
+    ""
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.moving { win.time = fx.now() }
+    let before = win.picker.revision
+    match msg {
+        .Input(event) => {
+            let text = win.event(event)
+            win.copied = text != ""
+            if win.copied {
+                fx.copy_text(text)
+                fx.announce("Color copied")
+                fx.after("receipt", 1500u32, .ClearReceipt)
+            }
+        },
+        .Cancel => win.picker.cancel(),
+        .ClearReceipt => win.copied = false,
+        .Edit => { win.picker.cancel(); win.hex = colorpicker.hex(win.picker.rgba()); win.editing = true },
+        .Apply => { if win.editing && win.picker.paste(win.hex) { win.editing = false } },
+        .Settings => { win.picker.cancel(); win.settings = true },
+        .Close => { win.settings = false; win.editing = false },
+        .ResetStyle => {
+            win.style = colorpicker.Style {}.resolved()
+            win.finish = 0u64
+            win.appearance = 0u64
+        },
+        .CopyStyle => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Image(path) => {
+            if supported(path) { win.path = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the glass.") }
+        },
+        .Restore => win.path = "",
+    }
+    if before != win.picker.revision { win.copied = false; fx.haptic(bloodkit.HAPTIC_LEVEL) }
+}

@@ -1,0 +1,76 @@
+namespace colorpicker
+
+/// The panel is in host coordinates. All other rectangles are relative
+/// to the panel's leading and top edges, including in right-to-left hosts.
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub field: contextmenu.Box = contextmenu.Box {}
+    pub header: contextmenu.Box = contextmenu.Box {}
+    pub hue: contextmenu.Box = contextmenu.Box {}
+    pub opacity: contextmenu.Box = contextmenu.Box {}
+    pub tray: contextmenu.Box = contextmenu.Box {}
+    pub compare: contextmenu.Box = contextmenu.Box {}
+    pub slots: u64 = 0u64
+    pub wide: bool = false
+    pub scale: f32 = 1.0
+    pub radius: f32 = 0.0
+    pub corner: f32 = 0.0
+    pub lens_limit: f32 = 0.0
+}
+
+fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box { contextmenu.Box { x, y, w, h } }
+
+/// On short, wide displays put the field to the side. Reserve the safe
+/// segment first, then decide how much room is available for extra rows.
+pub fn measure(view: contextmenu.View, style: Style = Style {}) -> Layout {
+    let lane = view.lane(contextmenu.Point {})
+    let st = style.resolved()
+    let wide = lane.w >= 480.0 && lane.h < 430.0
+    let tiny = lane.h < (if wide { 272.0 } else { 412.0 })
+    let w = std.num.min(lane.w, if wide { st.width + 238.0 } else { st.width })
+    let gap = if tiny { 2.0f32 } else { 6.0f32 }
+    let inset = if tiny { 8.0f32 } else { 14.0f32 }
+    let row = if tiny { 44.0f32 } else { 46.0f32 }
+    let outer = if tiny { 4.0f32 } else { 9.0f32 }
+    // Leave four points between the resting loupe and either adjacent
+    // control even when the selection is pure black or at full brightness.
+    let field_gap = 34.0f32 - row * 0.5
+    let rows = 2.0 * outer + row * 3.0 + gap
+    let fixed = rows + if wide { gap } else { 2.0 * field_gap }
+    let minimum = fixed + if wide { 0.0f32 } else { 52.0f32 }
+    if w < 200.0 || lane.h < minimum { return Layout {} }
+    let slot_h = if tiny { 44.0f32 } else { 52.0f32 }
+    let tray_h = if lane.h >= minimum + slot_h { slot_h } else { 0.0f32 }
+    let comp_h = if lane.h >= minimum + 2.0 * slot_h { slot_h } else { 0.0f32 }
+    let ideal = if wide { 0.0f32 } else { gap + std.num.clamp((w - 28.0) * 0.565, 156.0, 222.0) }
+    let h = std.num.min(lane.h, rows + gap + ideal + tray_h + comp_h)
+    let b = rect(lane.x + (lane.w - w) * 0.5, lane.y + (lane.h - h) * 0.48, w, h)
+    let detail = if wide { std.num.clamp(w * 0.54, 264.0, 346.0) } else { w - 2.0 * inset }
+    let x = w - detail - inset
+    let field = if wide { rect(inset, inset, x - inset * 2.0, h - inset * 2.0) }
+        else { rect(inset, outer + row + field_gap, detail, h - fixed - tray_h - comp_h) }
+    let start = if wide { outer + row + gap } else { field.bottom() + field_gap }
+    let tray_y = start + 2.0 * row + gap
+    let slots = std.num.min(6u64, (detail / 44.0).to_u64() - 1u64)
+    let radius = std.num.min(st.radius, h * 0.5)
+    let side = std.num.min(field.x + b.x - lane.x, lane.right() - field.right() - b.x)
+    let margin = if wide { std.num.min(side, inset + b.y - lane.y) } else { side }
+    Layout { body: b, field, header: rect(x, outer, detail, row),
+        hue: rect(x, start, detail, row), opacity: rect(x, start + row, detail, row),
+        tray: rect(x, tray_y, detail, tray_h), compare: rect(x, tray_y + tray_h, detail, comp_h),
+        slots, wide, radius, scale: clamp(view.scale, 1.0, 1.4, 1.0),
+        corner: std.num.clamp(radius - inset, 6.0, std.num.min(26.0f32, field.h * 0.5)),
+        lens_limit: std.num.min(st.loupe * 0.5, margin + 7.0) }
+}
+
+/// The visible color rail and its larger hit box share these exact endpoints.
+pub fn track(row: contextmenu.Box, thickness: f32) -> contextmenu.Box {
+    let label = if row.w < 224.0 { 0.0f32 } else { 54.0f32 }
+    rect(row.x + 12.0, row.y + (row.h - thickness) * 0.5, row.w - label - 24.0, thickness)
+}
+
+pub fn Layout.swatch(l: Layout, i: u64) -> contextmenu.Box {
+    let side = l.tray.w / (l.slots + 1u64).to_f32()
+    rect(l.tray.x + side * i.to_f32(), l.tray.y, side, l.tray.h)
+}
