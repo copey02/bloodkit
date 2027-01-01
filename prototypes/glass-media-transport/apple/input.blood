@@ -1,0 +1,56 @@
+@derive(Eq)
+pub struct TransportBar {
+    pub frame: mini.Frame
+    pub style: transport.Style
+    pub cover: str = ""
+}
+
+@derive(Eq)
+pub enum DeckGesture { Control(transport.Event), Pull(transport.Phase, f32) }
+
+/// The header is a direct manipulation region. Its adjacent, always
+/// present disclosure button gives VoiceOver the same action in one tap.
+pub fn CanvasScope.media_transport<Msg>(mut cv: CanvasScope<Msg>, id: str, move bar: TransportBar,
+    blocked: bool, emit: (DeckGesture) -> Msg from { emit }) {
+    let keys = Vec.new<str>()
+    let axes = Vec.new<str>()
+    if !blocked {
+        for field in bar.frame.targets.view_of() {
+            let b = field.box
+            let name = "${id}-${field.id}"
+            if field.id == "time" || field.id == "gain" || field.id == "handle" {
+                let opt = CanvasDragOptions.new()
+                if field.id != "handle" { opt = opt.with_value(field.value, field.text) }
+                keys.push(ui_canvas_drag_region(mut cv, name, b.x, b.y, b.w, b.h, field.label, move opt))
+                axes.push(field.id.clone())
+            } else {
+                cv.tap_region(name, b.x, b.y, b.w, b.h, field.label, emit(.Control(.Activate(field.id.clone()))))
+                if field.id == "a" || field.id == "b" || field.id.ends_with("×") {
+                    let j = cv.regions.len() - 1u64
+                    cv.regions[j].mix = true
+                    cv.regions[j].chosen = field.selected
+                }
+            }
+        }
+        for i in 0..cv.drags.len() {
+            for j in 0..keys.len() {
+                if !ui_canvas_drag_is(cv, i, keys[j]) { continue }
+                let d = ui_canvas_drag_at(cv, i)
+                let phase: transport.Phase = match d.phase {
+                    .Began => .Down, .Changed => .Move, .Ended => .Up, .Cancelled => .Cancel,
+                }
+                if axes[j] == "handle" {
+                    // BloodKit rebases raw_y on the header after each draw.
+                    // Restore canvas coordinates so consecutive moves add up.
+                    let handle = bar.frame.layout.handle
+                    cv.emitted.push(emit(.Pull(phase, handle.y + d.raw_y * handle.h)))
+                } else {
+                    let axis: transport.Axis = if axes[j] == "gain" { .Gain } else { .Time }
+                    cv.emitted.push(emit(.Control(.Drag(axis, phase, d.raw_x))))
+                }
+                break
+            }
+        }
+    }
+    cv.transports.push(move bar)
+}

@@ -1,0 +1,145 @@
+namespace mini
+
+priv fn song() -> transport.Track {
+    let t = transport.Track { title: "Track", artist: "Artist", duration: 60.0, second: "B" }
+    t.chapters.push(transport.Chapter { at: 30.0, title: "Bridge" })
+    t.chapters.push(transport.Chapter { at: 0.0, title: "Intro" })
+    t.chapters.push(transport.Chapter { at: 45.0, title: "Chorus" })
+    t.peaks.push(255u32)
+    t.alternate.push(10u32)
+    t
+}
+
+priv fn desk() -> contextmenu.View { contextmenu.View { width: 700.0, height: 510.0 } }
+
+test "the pill and the console share a running Cadence clock" {
+    let p = Player.new(song(), 12.0)
+    let closed = p.frame(desk())
+    let start = p.handle(.Activate("play"))
+    assert(closed.targets.len() == 3u64 && closed.layout.radius * 2.0 == closed.layout.bar.h)
+    assert(p.handle(.Activate("expand")) == start)
+    let first = p.frame(desk(), 38.0)
+    assert(first.moving && first.layout.progress > 0.0 && first.layout.progress < 1.0)
+    p.report(start.seek, 32.0)
+    let open = p.frame(desk(), 450.0)
+    assert(!open.moving && open.layout.progress == 1.0 && open.chapter == "Bridge")
+    assert(open.layout.bar.bottom() == closed.layout.bar.bottom())
+    assert(p.handle(.Key("escape")).time == 32.0 && p.playback().playing)
+    assert(p.frame(desk()).layout.progress == 0.0)
+}
+
+test "retargeting a spring preserves position and then settles" {
+    let p = Player.new(song())
+    let _ = p.frame(desk())
+    let _ = p.handle(.Activate("handle"))
+    let early = p.frame(desk(), 36.0).layout.progress
+    let _ = p.handle(.Activate("expand"))
+    assert(p.frame(desk()).layout.progress == early)
+    assert(p.frame(desk(), 2.0).layout.progress > early)
+    assert(p.frame(desk(), 500.0).layout.progress == 0.0)
+    let _ = p.handle(.Activate("expand"))
+    assert(!p.frame(desk(), 0.0, true).moving)
+}
+
+test "a captured header travels exactly as far as the pointer before settling" {
+    let p = Player.new(song())
+    let start = transport.center_y(p.frame(desk()).layout.handle)
+    let _ = p.pull(.Down, 27.0, 0.0)
+    let _ = p.pull(.Move, -49.0, 0.25)
+    let middle = p.frame(desk(), 16.0)
+    assert((transport.center_y(middle.layout.handle) - start + 76.0).abs() < 0.001 && !middle.moving)
+    let _ = p.pull(.Up, -49.0, 0.4)
+    assert(!p.expanded && p.frame(desk(), 500.0).layout.progress == 0.0)
+    let _ = p.pull(.Down, 27.0, 1.0)
+    let _ = p.pull(.Up, 12.0, 1.02)
+    assert(p.expanded)
+}
+
+test "a catch pauses the spring immediately, before any pointer movement" {
+    let p = Player.new(song())
+    let _ = p.frame(desk())
+    let _ = p.handle(.Activate("expand"))
+    let pos = p.frame(desk(), 57.0).layout.progress
+    let _ = p.pull(.Down, 8.0, 1.0)
+    assert(p.frame(desk(), 120.0).layout.progress == pos)
+    let _ = p.pull(.Cancel, 8.0, 1.2)
+    assert(p.frame(desk(), 500.0).layout.progress == 1.0)
+}
+
+test "a tap, an interrupted drag and a cancel don't change playback" {
+    let p = Player.new(song(), 21.0)
+    let _ = p.frame(desk())
+    let play = p.handle(.Activate("play"))
+    let _ = p.pull(.Down, 12.0, 1.0)
+    assert(p.pull(.Up, 14.0, 1.1) == play && p.expanded)
+    let _ = p.frame(desk(), 60.0)
+    let _ = p.pull(.Down, 9.0, 1.5)
+    let _ = p.pull(.Move, 99.0, 2.0)
+    assert(p.handle(.Key("escape")) == play && p.expanded && !p.tracking())
+    assert(p.frame(desk()).layout.progress == 1.0)
+}
+
+test "all rates apply without pause, restart, gain change or seek" {
+    let p = Player.new(song(), 12.0)
+    let original = p.handle(.Activate("play"))
+    for i in 0..COUNT {
+        let _ = p.handle(.Activate("speed"))
+        assert(p.choosing && p.expanded)
+        let at = p.handle(.Activate(caption(i)))
+        assert(!p.choosing && at.rate == speed(i))
+        at.rate = 1.0
+        assert(at == original)
+    }
+    assert(p.handle(.Key("faster")).rate == 2.0)
+    for _ in 0..10 { let _ = p.handle(.Key("slower")) }
+    assert(p.playback().rate == 0.5 && p.handle(.Key("normal")).rate == 1.0)
+}
+
+test "a cancelled scrub resumes at the original speed and escape only unwinds one level" {
+    let p = Player.new(song(), 12.0, true)
+    let _ = p.handle(.Key("faster"))
+    let playing = p.handle(.Key("play"))
+    let _ = p.handle(.Drag(.Time, .Down, 0.8))
+    let live = p.frame(desk())
+    assert(live.elapsed == "0:48" && live.chapter == "Chorus" && !p.playback().playing)
+    assert(p.handle(.Key("escape")) == playing && p.expanded)
+    let _ = p.handle(.Key("speed"))
+    assert(p.handle(.Key("escape")) == playing && p.expanded && !p.choosing)
+    assert(p.handle(.Key("escape")) == playing && !p.expanded)
+}
+
+test "unsorted chapter controls replay, step and clamp to track bounds" {
+    let p = Player.new(song(), 38.0)
+    assert(p.handle(.Activate("previous")).time == 30.0)
+    assert(p.handle(.Activate("previous")).time == 0.0)
+    assert(p.handle(.Activate("previous")).time == 0.0)
+    assert(p.handle(.Activate("next")).time == 30.0)
+    assert(p.handle(.Activate("next")).time == 45.0)
+    assert(p.handle(.Activate("next")).time == 60.0)
+}
+
+test "a rate change survives A/B, a seek, suspension and a stale decoder report" {
+    let p = Player.new(song(), 31.0, true)
+    let a = p.handle(.Key("play"))
+    let _ = p.handle(.Key("slower"))
+    let original = p.frame(desk())
+    let b = p.handle(.Activate("b"))
+    assert(b.playing && b.source_b && b.time == a.time && b.rate == 0.75)
+    p.report(a.seek, 0.0, true)
+    assert(p.playback() == b)
+    let alternate = p.frame(desk())
+    assert(alternate.heights[0] < original.heights[0] && alternate.markers.len() == 2u64)
+    let _ = p.handle(.Drag(.Time, .Down, 0.5))
+    assert(p.handle(.Drag(.Time, .Up, 0.5)).seek == b.seek + 1u64)
+    let stopped = p.handle(.Suspend)
+    assert(stopped.rate == b.rate && !stopped.playing && !p.tracking())
+}
+
+test "single-source speech can omit chapters and peaks" {
+    let p = Player.new(transport.Track { title: "Speech", artist: "", duration: 4311.0 }, 3650.0, true)
+    let f = p.frame(desk())
+    assert(f.layout.sources.w == 0.0 && f.layout.previous.w == 0.0 && f.elapsed == "1:00:50")
+    assert(f.targets[0].label == "Speech")
+    assert(f.markers.len() == 0u64 && f.heights[0] == 3.0)
+    assert(p.handle(.Key("b")).source_b == false)
+}

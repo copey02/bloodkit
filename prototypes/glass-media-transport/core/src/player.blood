@@ -1,0 +1,115 @@
+namespace mini
+
+/// A host can apply the whole command on a change. Only a change in
+/// seek requests a new sample position. Speed is a ratio, in real time.
+@derive(Copy, Eq, std.Json)
+pub struct Command {
+    pub playing: bool = false
+    pub time: f32 = 0.0
+    pub volume: f32 = 0.65
+    pub source_b: bool = false
+    pub seek: u64 = 0u64
+    pub rate: f32 = 1.0
+}
+
+pub const COUNT: u64 = 6u64
+
+pub fn speed(index: u64) -> f32 {
+    match index {
+        0u64 => 0.5, 1u64 => 0.75, 3u64 => 1.25, 4u64 => 1.5, 5u64 => 2.0, _ => 1.0,
+    }
+}
+
+pub fn caption(index: u64) -> str {
+    match index {
+        0u64 => "0.5×", 1u64 => "0.75×", 3u64 => "1.25×", 4u64 => "1.5×", 5u64 => "2×", _ => "1×",
+    }
+}
+
+pub fn defaults() -> transport.Style { transport.Style { width: 468.0 } }
+
+pub struct Player {
+    pub deck: transport.Control
+    pub expanded: bool = false
+    pub choosing: bool = false
+    index: u64 = 2u64
+    fold: Fold = Fold {}
+}
+
+pub fn Player.new(move track: transport.Track, start: f32 = 0.0, expanded: bool = false) -> Player {
+    let deck = transport.Control.new(move track, start)
+    deck.style = defaults()
+    Player { deck: move deck, expanded }
+}
+
+pub fn Player.rate_label(p: Player) -> str { caption(p.index) }
+
+pub fn Player.playback(p: Player) -> Command {
+    let c = p.deck.playback()
+    Command { playing: c.playing, time: c.time, volume: c.volume, seek: c.seek,
+        source_b: c.source_b, rate: speed(p.index) }
+}
+
+pub fn Player.report(mut p: Player, seek: u64, seconds: f32, finished: bool = false) {
+    p.deck.report(seek, seconds, finished)
+}
+
+pub fn Player.tracking(p: Player) -> bool {
+    p.deck.scrubbing() || p.deck.adjusting() || p.fold.grip is .Some(_)
+}
+
+/// Chapters can be unsorted. A second press at the start of a chapter
+/// moves to the preceding one. Otherwise Previous replays this chapter.
+priv fn Player.chapter(mut p: Player, forward: bool) {
+    let pos = p.deck.playback().time
+    let t = if forward { p.deck.track.duration } else { 0.0f32 }
+    for mark in p.deck.track.chapters.view_of() {
+        if forward && mark.at > pos + 0.01 && mark.at < t { t = mark.at }
+        if !forward && mark.at < pos - 2.0 && mark.at > t { t = mark.at }
+    }
+    let _ = p.deck.handle(.Set(.Time, t))
+}
+
+priv fn Player.action(mut p: Player, key: str) {
+    match key {
+        "expand" | "handle" => { p.expanded = !p.expanded; p.choosing = false },
+        "escape" => {
+            if p.tracking() { return }
+            if p.choosing { p.choosing = false } else { p.expanded = false }
+        },
+        "speed" => { p.expanded = true; p.choosing = !p.choosing },
+        "slower" => { if p.index > 0u64 { p.index -= 1u64 } },
+        "faster" => p.index = std.num.min(p.index + 1u64, COUNT - 1u64),
+        "normal" => p.index = 2u64,
+        "mix" => {
+            let dest = if p.deck.playback().source_b { "a" } else { "b" }
+            let _ = p.deck.handle(.Activate(dest))
+        },
+        "previous" | "next" => p.chapter(key == "next"),
+        _ => {
+            for i in 0..COUNT {
+                if key == caption(i) { p.index = i; p.choosing = false; return }
+            }
+        },
+    }
+}
+
+/// Cadence still owns scrub previews, mute memory, A/B and end-of-track.
+/// Escape unwinds exactly one edit, picker or level of expansion.
+pub fn Player.handle(mut p: Player, event: transport.Event) -> Command {
+    match event {
+        .Activate(key) | .Key(key) => {
+            p.action(key)
+            if event is .Key(_) { p.fold.instant = true }
+            p.fold.grip = .None
+        },
+        .Cancel | .Suspend => {
+            p.fold.grip = .None
+            if event is .Suspend { p.choosing = false }
+        },
+        .Drag(_, _, _) => { if p.fold.grip is .Some(_) { return p.playback() } },
+        .Set(_, _) => p.fold.grip = .None,
+    }
+    let _ = p.deck.handle(event)
+    p.playback()
+}

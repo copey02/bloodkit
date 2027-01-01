@@ -1,0 +1,79 @@
+namespace cadence_mini
+
+priv fn component(value: f32) -> u32 { (std.num.clamp(value, 0.0, 1.0) * 255.0).round().to_u32() }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.deck_environment()
+    let now = app.now()
+    app.title("Cadence Mini")
+    app.on_background(.Suspend)
+    if !win.settings {
+        app.shortcut_when_not_typing("space", 0u32, "Play or pause", .Input(.Key("play")))
+        app.shortcut_when_not_typing("left", 0u32, "Back five seconds", .Input(.Key("left")))
+        app.shortcut_when_not_typing("right", 0u32, "Forward five seconds", .Input(.Key("right")))
+        app.shortcut_when_not_typing("up", 0u32, "Increase volume", .Input(.Key("up")))
+        app.shortcut_when_not_typing("down", 0u32, "Decrease volume", .Input(.Key("down")))
+        app.shortcut_when_not_typing("m", 0u32, "Mute or unmute", .Input(.Key("mute")))
+        app.shortcut_when_not_typing("e", 0u32, "Expand or collapse", .Input(.Key("expand")))
+        app.shortcut_when_not_typing("s", 0u32, "Choose playback speed", .Input(.Key("speed")))
+        app.shortcut_when_not_typing("j", 0u32, "Previous chapter", .Input(.Key("previous")))
+        app.shortcut_when_not_typing("k", 0u32, "Next chapter", .Input(.Key("next")))
+        app.shortcut_when_not_typing(",", 0u32, "Slow down", .Input(.Key("slower")))
+        app.shortcut_when_not_typing(".", 0u32, "Speed up", .Input(.Key("faster")))
+        app.shortcut_when_not_typing("0", 0u32, "Normal playback speed", .Input(.Key("normal")))
+        app.shortcut_when_not_typing("a", 0u32, "Original mix", .Input(.Key("a")))
+        app.shortcut_when_not_typing("b", 0u32, "Air mix", .Input(.Key("b")))
+        app.shortcut_when_not_typing("home", 0u32, "Go to start", .Input(.Key("home")))
+        app.shortcut_when_not_typing("end", 0u32, "Go to end", .Input(.Key("end")))
+        app.shortcut_when_not_typing("escape", 0u32, "Cancel", .Input(.Key("escape")))
+    }
+    let color = win.color
+    win.control.deck.style.accent = (component(color.r) << 16) | (component(color.g) << 8) | component(color.b)
+    let last = win.last_view
+    let cancel = false
+    app.page("record", if env.touch { "" } else { "Cadence Mini" }) { p =>
+        p.toolbar_menu("chapters", "Chapters", "list.bullet") { menu =>
+            let position = win.control.playback()
+            let current = win.control.deck.track.chapter(position.time)
+            for mark in win.control.deck.track.chapters.view_of() {
+                menu.option("${transport.timecode(mark.at)}    ${mark.title}", current == mark.title, .Input(.Set(.Time, mark.at)))
+            }
+        }
+        p.toolbar_button("settings", "Customize glass", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("transport", 0.0, "Now Playing") { cv =>
+            let frame = win.present(env, cv.width, cv.height, now)
+            // A release can arrive in the same poll as a rotation. Never
+            // commit that old touch in the new coordinate system.
+            cancel = last is .Some(_) && last != win.last_view && win.control.tracking()
+            cv.record_cover(data.backdrop)
+            cv.media_transport("deck", bloodkit.TransportBar { frame: move frame, style: win.control.deck.style,
+                cover: data.cover.clone() }, win.settings || cancel) { event =>
+                match event {
+                    .Control(action) => .Input(action.clone()),
+                    .Pull(phase, y) => .Pull(phase, y),
+                }
+            }
+        }
+    }
+    if cancel { app.emit_once("resize", .Input(.Cancel)) }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("bend", "Refraction", mut win.control.deck.style.refraction, 0.0, 1.0)
+                    s.slider("tint", "Tint", mut win.control.deck.style.tint, 0.0, 0.6)
+                    s.slider("blur", "Blur", mut win.control.deck.style.blur, 0.0, 20.0)
+                    s.slider("width", "Width", mut win.control.deck.style.width, 280.0, 960.0)
+                    s.color_picker("accent", "Waveform", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}
