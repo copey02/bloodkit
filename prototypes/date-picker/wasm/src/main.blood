@@ -1,0 +1,141 @@
+namespace calendar_web
+
+/// One owned picker per handle. All dates cross the ABI as civil day numbers.
+@export("dp_open")
+pub fn open(today: i32, range: bool) -> u64 {
+    std.hot.box_new<datepick.Picker>(datepick.Picker.new(today, if range { .Range } else { .Single }))
+}
+
+@export("dp_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<datepick.Picker>(h) }
+
+@export("dp_value")
+pub fn value(h: u64, start: i32, end: i32) -> bool {
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let ok = p.set_value(datepick.Span { start, end })
+    let _ = std.hot.try_box_put(h, move p)
+    ok
+}
+
+@export("dp_limit")
+pub fn limit(h: u64, low: i32, high: i32) -> bool {
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let ok = p.limit(low, high)
+    let _ = std.hot.try_box_put(h, move p)
+    ok
+}
+
+@export("dp_action")
+pub fn action(h: u64, code: u32, arg: i32, keyboard: bool) -> bool {
+    let a: datepick.Action = match code {
+        0u32 => .Open, 1u32 => .Cancel, 2u32 => .Apply, 3u32 => .Clear, 4u32 => .Today,
+        5u32 => .ToggleMonths, 6u32 => .PageBy(arg), 7u32 => .Move(arg),
+        8u32 => .WeekEdge(arg != 0i32), 9u32 => .Activate, 10u32 => .Choose(arg),
+        _ => return false,
+    }
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let ok = p.act(a, keyboard)
+    let _ = std.hot.try_box_put(h, move p)
+    ok
+}
+
+@export("dp_input")
+pub fn input(h: u64, code: u32, w: f32, height: f32, scale: f32, x: f32, y: f32, touch: bool) -> bool {
+    let phase: datepick.Phase = match code {
+        0u32 => .Down, 1u32 => .Move, 2u32 => .Up, 3u32 => .Cancel, 4u32 => .Hover,
+        _ => return false,
+    }
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let layout = p.measure(datepick.View { width: w, height, scale })
+    let ok = p.point(layout, phase, x, y, touch)
+    let _ = std.hot.try_box_put(h, move p)
+    ok
+}
+
+@export("dp_configure")
+pub fn configure(h: u64, material: u32, tint: f32, blur: f32, refraction: f32, liquid: f32,
+    radius: f32, width: f32, roundness: f32, accent: u32, monday: bool) -> bool {
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    p.style = datepick.Style {
+        material: datepick.Material.at(material), tint, blur, refraction, liquid, radius, width, roundness, accent, monday,
+    }.resolved()
+    p.reset_pointer()
+    let _ = std.hot.try_box_put(h, move p)
+    true
+}
+
+@export("dp_style")
+pub fn style(h: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return 0u32 }
+    let code = p.style.literal()
+    let _ = std.hot.try_box_put(h, move p)
+    if out.len() < code.len() { return 0u32 }
+    let _ = std.slice.copy_from(mut out, code)
+    code.len().to_u32()
+}
+
+fn bit(v: bool) -> f32 { if v { 1.0 } else { 0.0 } }
+
+@export("dp_glass")
+pub fn glass(h: u64, luma: f32, flags: u32, mut out: [f32]) -> bool {
+    if out.len() < 11u64 { return false }
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let s = p.style.resolved()
+    let g = s.glass(datepick.Backdrop { luma, dark: (flags & 1u32) != 0u32, opaque: (flags & 2u32) != 0u32 })
+    let _ = std.hot.try_box_put(h, move p)
+    let values = [g.refraction, g.saturation, g.blur, bit(g.dark_ink), g.red, g.green, g.blue, g.amount,
+        bit(g.dark_accent_ink), s.tint, s.blur]
+    for i in 0..values.len() { out[i] = values[i] }
+    true
+}
+
+fn box(mut dst: [f32], i: u64, b: datepick.Box) {
+    dst[i] = b.x
+    dst[i + 1u64] = b.y
+    dst[i + 2u64] = b.w
+    dst[i + 3u64] = b.h
+}
+
+fn page(mut dst: [f32], base: u64, p: datepick.Picker, v: datepick.Page, l: datepick.Layout) {
+    dst[base] = v.month.to_f32()
+    dst[base + 1u64] = bit(v.months)
+    dst[base + 2u64] = v.count().to_f32()
+    for i in 0..v.count() {
+        let cell = p.cell(v, i)
+        let k = base + 3u64 + i.to_u64() * 6u64
+        dst[k] = cell.date.to_f32()
+        dst[k + 1u64] = cell.flags.to_f32()
+        box(mut dst, k + 2u64, l.cell(v.months, i))
+    }
+}
+
+@export("dp_frame")
+pub fn frame(h: u64, w: f32, height: f32, scale: f32, elapsed: f32, reduced: bool, mut out: [f32]) -> bool {
+    if out.len() < 576u64 { return false }
+    let .Some(p) = std.hot.try_box_take<datepick.Picker>(h) else { return false }
+    let moving = p.advance(elapsed, reduced)
+    let l = p.measure(datepick.View { width: w, height, scale })
+    let span = p.shown()
+    let previous = moving && !p.motion.opening
+    let flags = [
+        bit(p.opened), bit(p.pending()), bit(moving), bit(previous), p.motion.amount(), p.motion.direction,
+        bit(p.mode is .Range), p.focus.to_f32(), p.today.to_f32(), p.active_index().to_f32(),
+        p.value.start.to_f32(), p.value.end.to_f32(), p.draft.start.to_f32(), p.draft.end.to_f32(),
+        span.start.to_f32(), span.end.to_f32(), bit(p.can_turn(false)), bit(p.can_turn(true)), bit(p.enabled(p.today)),
+        l.scale, l.radius, bit(l.wide), bit(p.style.monday), bit(p.press.start != datepick.NONE), bit(p.press.dragging),
+    ]
+    for j in 0..flags.len() { out[j] = flags[j] }
+    box(mut out, 28u64, l.body)
+    box(mut out, 32u64, l.heading)
+    box(mut out, 36u64, l.prev)
+    box(mut out, 40u64, l.next)
+    box(mut out, 44u64, l.today)
+    box(mut out, 48u64, l.clear)
+    box(mut out, 52u64, l.apply)
+    box(mut out, 56u64, l.weekdays)
+    box(mut out, 60u64, l.grid)
+    page(mut out, 64u64, p, p.page(), l)
+    if previous { page(mut out, 320u64, p, p.motion.previous, l) }
+    let _ = std.hot.try_box_put(h, move p)
+    true
+}

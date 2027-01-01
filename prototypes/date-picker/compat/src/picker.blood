@@ -1,0 +1,136 @@
+namespace glass
+
+priv fn caption(p: datepick.Picker) -> str {
+    let a = p.value.start
+    let b = p.value.end
+    if a == datepick.NONE { return if p.mode is .Range { "Choose dates" } else { "Choose a date" } }
+    if a == b { datepick.iso(a) } else { "${datepick.iso(a)} – ${datepick.iso(b)}" }
+}
+
+priv fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, width: ui.Sizing, style: ui.Style,
+    enabled: bool, move message: Msg) {
+    let face = style
+    if enabled {
+        face.focus_for = v.scope_id().child(key)
+        let id = v.style(face)
+        v.button_box(key, label, width, .Fill, id, move message)
+    } else {
+        face.opacity = 0.48
+        let id = v.style(face)
+        v.text_box(key, label, width, .Fill, id)
+        v.describe(ui.DISABLED, "")
+    }
+}
+
+/// A stock drag reports one captured cell's rectangle even outside it.
+/// Recover the local grid and send only the released range to the host.
+priv fn dragged(e: ui.DragEvent, page: datepick.Page, index: u32, monday: bool, rtl: bool) -> Option<datepick.Action> {
+    if !(e.kind is .End) { return .None }
+    let col = (index % 7u32).to_f32()
+    let row = (index / 7u32).to_f32()
+    let dx = if rtl { e.rect.x + e.rect.w - e.x } else { e.x - e.rect.x }
+    let x = col * e.rect.w + dx
+    let y = row * e.rect.h + e.y - e.rect.y
+    let l = datepick.Layout { grid: datepick.Box { w: e.rect.w * 7.0, h: e.rect.h * 6.0 } }
+    let start = page.at(index, monday)
+    let end = l.hit(page, monday, x, y)
+    if end == datepick.NONE { .None }
+    else if start == end { .Some(.Choose(start)) }
+    else { .Some(.ChooseRange(start, end)) }
+}
+
+/// Inline control for an existing ui.View. Keep a Picker in the host
+/// model and pass its Action back to Picker.act in the update function.
+pub fn date_picker<Msg>(mut v: ui.View<Msg>, key: str, p: datepick.Picker, theme: ui.tokens.Theme,
+    emit: |datepick.Action| -> Msg) {
+    let s = p.style.resolved()
+    let g = s.glass(datepick.Backdrop { dark: theme is .Dark })
+    let ink = ui.Color.from_rgb(if g.dark_ink { 0x0A1017u32 } else { 0xFFFFFFu32 }, 1.0)
+    let accent = ui.Color.from_rgb(s.accent, 1.0)
+    let on_accent = ui.Color.from_rgb(if g.dark_accent_ink { 0u32 } else { 0xFFFFFFu32 }, 1.0)
+    let bg = ui.Color.srgb((g.red * 255.0).round().to_u8(), (g.green * 255.0).round().to_u8(),
+        (g.blue * 255.0).round().to_u8(), g.amount)
+    let pad = std.num.clamp((s.width - 308.0) * 0.5, 6.0, 18.0)
+    let plate = ui.Style {
+        glass: .Surface, glass_rim: .Some(ui.GlassRim { prism: s.refraction * 0.4 }),
+        bg: .Some(bg), radius: s.radius, frost: s.blur / 28.0, shadow_blur: 16.0, shadow_alpha: 0.14,
+        pad: ui.Insets.xy(pad, 12.0), color: .Some(ink),
+    }
+    let regular = ui.Style {
+        font: ui.Font.aligned(15.0, 0u8, .Center), pad: ui.Insets.zero(), radius: 22.0,
+        color: .Some(ink), bg: .Some(ui.Color.clear()), hover_bg: .Some(ink.with_alpha(0.1)),
+    }
+    let primary = regular.with_bg(accent).with_color(on_accent).with_hover_bg(accent)
+    if !p.opened {
+        plate.radius = 25.0
+        plate.font = regular.font
+        let style = v.style(plate)
+        v.button_box(key, caption(p), .Fixed { pt: s.width }, .Fixed { pt: 50.0 }, style, emit(.Open))
+        return
+    }
+    let group = v.style(plate)
+    let column = v.open_col(key, ui.Box { style: group, w: .Fixed { pt: s.width }, h: .Hug })
+    let header = ui.Box { w: .Fill, h: .Fixed { pt: 46.0 } }
+    let date = datepick.civil(p.focus)
+    let name = if p.months { "${date.year}" } else { "${std.time.month_long(date.month)} ${date.year}" }
+    let rtl = v.rtl()
+    let top = v.open_row("navigation", header)
+    button(mut v, "month", name, .Fill, regular, true, emit(.ToggleMonths))
+    button(mut v, "previous", if rtl { "›" } else { "‹" }, .Fixed { pt: 46.0 }, regular, p.can_turn(false), emit(.PageBy(-1i32)))
+    v.describe_click_label(if p.months { "Previous year" } else { "Previous month" })
+    button(mut v, "next", if rtl { "‹" } else { "›" }, .Fixed { pt: 46.0 }, regular, p.can_turn(true), emit(.PageBy(1i32)))
+    v.describe_click_label(if p.months { "Next year" } else { "Next month" })
+    v.end(move top)
+    let page = p.page()
+    let cols = page.columns()
+    let slot: ui.Sizing = .Fixed { pt: (s.width - pad * 2.0) / cols.to_f32() }
+    if !p.months {
+        let names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]
+        let labels = v.style(regular.with_font(ui.Font.aligned(12.0, 0u8, .Center)))
+        let line = v.open_row("weekdays", ui.Box { w: .Fill, h: .Fixed { pt: 30.0 } })
+        for i in 0..7u64 {
+            let name = names[if s.monday { (i + 1u64) % 7u64 } else { i }]
+            v.text_box(name, name, slot, .Fill, labels)
+        }
+        v.end(move line)
+    }
+    for row in 0..(page.count() / cols) {
+        let h = if p.months { 73.5f32 } else { 44.0f32 }
+        let line = v.open_row("row-${row}", ui.Box { w: .Fill, h: .Fixed { pt: h } })
+        for col in 0..cols {
+            let index = row * cols + col
+            let c = p.cell(page, index)
+            let d = datepick.civil(c.date)
+            let text = if p.months { std.time.month_short(d.month) } else { "${d.day.to_u32()}" }
+            let selected = c.has(datepick.SELECTED)
+            let face = if c.has(datepick.ENDPOINT) { primary } else if selected {
+                regular.with_bg(accent.with_alpha(0.24))
+            } else { regular }
+            face.radius = if selected && !c.has(datepick.ENDPOINT) { 0.0 } else { 5.0 + 17.0 * s.roundness }
+            if c.has(datepick.TODAY) { face = face.with_border(1.0, ink) }
+            if !selected && c.has(datepick.OUTSIDE) { face.font = ui.Font.aligned(13.0, 0u8, .Center) }
+            button(mut v, "cell-${col}", text, slot, face, c.has(datepick.ENABLED), emit(.Choose(c.date)))
+            if c.has(datepick.ENABLED) {
+                let label = if p.months { "${std.time.month_long(d.month)} ${d.year}" } else { datepick.iso(c.date) }
+                v.describe_click_label(label)
+                v.describe(if selected { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, "")
+                v.on_key(.Escape, ui.Mods {}, emit(.Cancel))
+                v.on_key(.PageUp, ui.Mods {}, emit(.PageBy(-1i32)))
+                v.on_key(.PageDown, ui.Mods {}, emit(.PageBy(1i32)))
+                if p.mode is .Range && !page.months {
+                    v.on_drag { event =>
+                        if dragged(event, page, index, s.monday, rtl) is .Some(action) { .Some(emit(action)) } else { .None }
+                    }
+                }
+            }
+        }
+        v.end(move line)
+    }
+    v.spacer("gap", .Fill, .Fixed { pt: 12.0 })
+    let bottom = v.open_row("actions", header)
+    button(mut v, "today", "Today", .Fill, regular, p.enabled(p.today), emit(.Today))
+    button(mut v, "clear", "Clear", .Fill, regular, p.draft.start != datepick.NONE, emit(.Clear))
+    button(mut v, "apply", if p.pending() { "Pick end" } else { "Apply" }, .Fill, primary, !p.months && !p.pending(), emit(.Apply))
+    v.end(move bottom)
+    v.end(move column)
+}

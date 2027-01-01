@@ -1,0 +1,239 @@
+namespace bloodkit
+
+/// Use this canvas's own image mapping, including its safe-area bleed,
+/// crop and RTL transform. The meter is absent until the photo is decoded.
+priv fn ui_panel_luma(ctx: RenderContext, win: u64, layer: u32, first: u64, r: Rect) -> f32 needs { BkHost } {
+    if win == 0u64 { return -1.0 }
+    let b = ctx_to_px(ctx, r)
+    let l = clamp_l(layer)
+    for i in first..ctx.card_layers[l].len() {
+        let card = ctx.card_layers[l][i]
+        let rect = card.rect
+        let tex = card.params2.z.to_u32()
+        if tex == 0u32 || rect.z <= 0.0 || rect.w <= 0.0 { continue }
+        let uv = card.uv_rect
+        let dx = (uv.z - uv.x) / rect.z
+        let dy = (uv.w - uv.y) / rect.w
+        let u = uv.x + (b.x + b.z * 0.5 - rect.x) * dx
+        let v = uv.y + (b.y + b.w * 0.5 - rect.y) * dy
+        return BkHost.toast_luma(win, tex, u, v, b.z * dx, b.w * dy)
+    }
+    -1.0
+}
+
+priv fn ui_panel_surface(mut ctx: RenderContext, r: Rect, g: datepick.Glass, radius: f32, opacity: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if !g.opaque {
+        ctx.needs_blur_pyramid = true
+        let sigma = g.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
+    }
+    let rect = Rect.new(r.x - 56.0, r.y - 56.0, r.w + 112.0, r.h + 112.0)
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4 { x: g.red, y: g.green, z: g.blue, w: g.amount }, fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: opacity },
+        params1: Vec4 { x: g.saturation, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if g.opaque { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: r.w * 0.5, y: r.h * 0.5, z: radius, w: 0.0 },
+        params3: Vec4.zero(),
+        params4: Vec4 { x: 1.0, y: g.refraction, z: g.blur, w: if g.dark_ink { 1.0 } else { 0.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn date_label(mut ctx: RenderContext, text: str, cx: f32, cy: f32, width: f32, size: f32, weight: u32,
+    ink: Color) needs { BkHost } {
+    if width <= 0.0 || text == "" { return }
+    let m = ctx_measure_text(mut ctx, text, size, weight, false)
+    let w = std.num.min(width, m.w + 1.0)
+    let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, text, cx - w * 0.5, cy - m.h * 0.5, w,
+        size, weight, false, ink, VIBRANCY_NONE)
+}
+
+priv fn date_rect(mut ctx: RenderContext, x: f32, y: f32, w: f32, h: f32, radius: f32, fill: Color) {
+    ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(x - w * 0.5, y - h * 0.5, w, h), fill,
+        std.num.min(radius, h * 0.5), 0.0, Color.clear())
+}
+
+priv fn date_ink(g: datepick.Glass, a: f32) -> Color {
+    if g.dark_ink { Color.hex(0x0A1017u32, a) } else { Color.white(a) }
+}
+
+priv fn date_accent_ink(g: datepick.Glass, a: f32) -> Color {
+    if g.dark_accent_ink { Color.black(a) } else { Color.white(a) }
+}
+
+priv fn date_button_draw(mut ctx: RenderContext, body: Rect, panel: GlassPanel, item: DateItem,
+    g: datepick.Glass, opacity: f32) needs { BkHost } {
+    let b = item.bounds
+    let a = if item.enabled { opacity } else { opacity * 0.5 }
+    let ink = date_ink(g, a)
+    let hover = item.key != "" && !ctx.is_ios_platform && ctx.hovered_id == item.key
+    let down = if item.key == "" { 0.0f32 } else { ctx_row_highlight_alpha(mut ctx, item.key) }
+    let l = panel.layout
+    let cx = body.x + b.cx()
+    let cy = body.y + b.cy()
+    let layer = LAYER_GLASS_CHROME
+    let scale = l.scale
+    let press = 1.0 - 0.05 * down
+    let wash = color_with_alpha(ink, a * ((if hover { 0.21f32 } else { 0.11f32 }) + down * 0.14))
+    if item.kind is .Previous || item.kind is .Next {
+        let size = std.num.min(34.0f32, b.h - 2.0) * press
+        date_rect(mut ctx, cx, cy, size, size, size * 0.5, wash)
+        let icon = if item.kind is .Previous { "chevron.backward" } else { "chevron.forward" }
+        ctx_add_symbol(mut ctx, layer, icon, cx, cy, 14.0 * press, 630u32, ink, VIBRANCY_NONE)
+    } else if item.kind is .Heading || item.kind is .Trigger {
+        let trigger = item.kind is .Trigger
+        let base = if trigger { 16.0f32 } else if l.wide { 17.0f32 } else { 20.0f32 }
+        let weight = if trigger { 600u32 } else { 680u32 }
+        let room = std.num.max(1.0f32, b.w - if trigger { 76.0 } else { 29.0 })
+        let natural = ctx_measure_text(mut ctx, item.text, base, weight, false).w
+        let size = base * press * std.num.clamp(room / (natural + 1.0), 0.80, scale)
+        let written = std.num.min(room, ctx_measure_text(mut ctx, item.text, size, weight, false).w + 2.0)
+        let middle = if trigger { cx } else if l.wide { cx - 10.0 } else { body.x + b.x + 7.0 + written * 0.5 }
+        date_label(mut ctx, item.text, middle, cy, room, size, weight, ink)
+        let icon = if !trigger && panel.picker.months { "chevron.up" } else { "chevron.down" }
+        ctx_add_symbol(mut ctx, layer, icon, middle + written * 0.5 + 12.0, cy, 12.0, 620u32, ink, VIBRANCY_NONE)
+        if trigger {
+            ctx_add_symbol(mut ctx, layer, "calendar", middle - written * 0.5 - 18.0, cy, 17.0, 570u32, ink, VIBRANCY_NONE)
+        }
+    } else {
+        let primary = item.kind is .Apply
+        let size = if l.wide && !primary { 14.0f32 } else { 15.0f32 }
+        let height = std.num.min(38.0f32, b.h) * press
+        let fg = if primary && item.enabled { date_accent_ink(g, a) } else { ink }
+        if primary || hover || down > 0.01 {
+            let fill = if primary && item.enabled { Color.hex(panel.picker.style.accent, a) } else { wash }
+            date_rect(mut ctx, cx, cy, b.w * press, height, height * 0.5, fill)
+        }
+        date_label(mut ctx, item.text, cx, cy, b.w - 4.0, size * scale * press, if primary { 650u32 } else { 585u32 }, fg)
+    }
+}
+
+/// Paint a continuous band once per row. Its ends are under the endpoint
+/// discs so that neighboring translucent segments never paint twice.
+priv fn date_band(mut ctx: RenderContext, p: datepick.Picker, l: datepick.Layout, page: datepick.Page,
+    g: datepick.Glass, x: f32, y: f32, a: f32, h: f32, radius: f32) {
+    let accent = Color.hex(p.style.accent, 1.0)
+    let base = if g.dark_ink { color_lerp(Color.white(1.0), accent, 0.46) }
+        else { color_lerp(Color.hex(0x020812u32, 1.0), accent, 0.39) }
+    let s = p.shown()
+    if s.length() < 2i32 { return }
+    let origin = page.origin(p.style.monday)
+    for row in 0..6u32 {
+        let start = origin + row.to_i32() * 7i32
+        let left = std.num.max(start, s.start)
+        let right = std.num.min(start + 6i32, s.end)
+        if right <= left { continue }
+        let first = l.cell(false, (left - origin).to_u32())
+        let last = l.cell(false, (right - origin).to_u32())
+        let x0 = if left == s.start { first.cx() - h * 0.5 } else { first.x }
+        let x1 = if right == s.end { last.cx() + h * 0.5 } else { last.x + last.w }
+        let alpha = if s != p.draft { 0.42f32 } else { 0.61f32 }
+        date_rect(mut ctx, x + (x0 + x1) * 0.5, y + first.cy(), x1 - x0, h, radius, color_with_alpha(base, a * alpha))
+    }
+}
+
+priv fn date_grid(mut ctx: RenderContext, body: Rect, panel: GlassPanel, face: DatePage,
+    g: datepick.Glass, offset: f32, a: f32, active: bool) needs { BkHost } {
+    if a <= 0.0 { return }
+    let p = panel.picker.clone()
+    if active && !ctx.is_ios_platform && !panel.keyboard && p.pending() && !p.months && ctx.hovered_id != "" {
+        for i in 0..face.keys.len() {
+            if ctx.hovered_id != face.keys[i] { continue }
+            let d = face.page.at(i.to_u32(), p.style.monday)
+            let _ = p.pointer(.Hover, d, 0.0, 0.0, false)
+            break
+        }
+    }
+    let l = panel.layout
+    let x = body.x + offset
+    let y = body.y
+    let scale = l.scale
+    let page = face.page
+    let ink = date_ink(g, a)
+    let opposite = if g.dark_ink { Color.white(a) } else { Color.black(a) }
+    let size = std.num.max(12.0f32, std.num.min(38.0 * scale, std.num.min(l.grid.w / 7.0 - 5.0, l.grid.h / 6.0 - 4.0)))
+    let radius = 5.0 + p.style.roundness * (size * 0.5 - 5.0)
+    let area = l.area(true)
+    ctx_push_clip(mut ctx, Rect.new(body.x + area.x - 2.0, y + area.y, area.w + 4.0, area.h))
+    if !page.months {
+        for i in 0..7u32 {
+            let col = l.cell(false, i)
+            date_label(mut ctx, face.weekdays[i.to_u64()], x + col.cx(), y + l.weekdays.cy(), col.w - 1.0, 12.0 * scale,
+                590u32, color_with_alpha(ink, a * 0.94))
+        }
+        date_band(mut ctx, p, l, page, g, x, y, a, size, radius)
+    }
+    for i in 0..page.count() {
+        let c = p.cell(page, i)
+        let b = l.cell(page.months, i)
+        let cx = x + b.cx()
+        let cy = y + b.cy()
+        let selected = c.has(datepick.ENDPOINT)
+        let dim = c.has(datepick.OUTSIDE) && !c.has(datepick.SELECTED)
+        let pressed = active && c.has(datepick.PRESSED)
+        let hover = active && !ctx.is_ios_platform && c.has(datepick.ENABLED) && ctx.hovered_id == face.keys[i.to_u64()]
+        let factor = if pressed { 0.91f32 } else if selected && c.has(datepick.PREVIEW) { 0.94f32 } else { 1.0f32 }
+        let w = factor * if page.months { std.num.min(84.0f32, b.w * 0.85) } else { size }
+        let h = factor * size
+        if selected {
+            date_rect(mut ctx, cx, cy, w, h, radius, Color.hex(p.style.accent, a))
+        } else if hover || pressed {
+            date_rect(mut ctx, cx, cy, w, h, radius, color_with_alpha(opposite, a * 0.22))
+        }
+        if !selected && c.has(datepick.TODAY) {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(cx - w * 0.5, cy - h * 0.5, w, h),
+                Color.clear(), radius, 1.4, color_with_alpha(ink, a * 0.74))
+        }
+        if active && panel.keyboard && c.has(datepick.FOCUS) {
+            ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, Rect.new(cx - w * 0.5 - 2.0, cy - h * 0.5 - 2.0, w + 4.0, h + 4.0),
+                Color.clear(), radius + 2.0, 2.0, ink)
+        }
+        let alpha = if !c.has(datepick.ENABLED) { 0.45f32 } else if dim { 0.94f32 } else { 1.0f32 }
+        let fg = if selected { date_accent_ink(g, a) } else { color_with_alpha(ink, a * alpha) }
+        let weight = if selected { 650u32 } else if dim { 410u32 } else { 520u32 }
+        let font = if dim { 14.0f32 } else { 16.0f32 }
+        date_label(mut ctx, face.names[i.to_u64()], cx, cy, b.w - 2.0, font * scale * factor, weight, fg)
+    }
+    ctx_pop_clip(mut ctx)
+}
+
+priv fn ui_draw_glass_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, layer: u32, first: u64,
+    cr: Rect, panel: GlassPanel) needs { BkHost } {
+    let p = panel.picker
+    let l = panel.layout
+    let b = l.body
+    let r = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+    let progress = p.motion.amount()
+    if p.motion.progress < 1.0 { rt.motion.moves = true }
+    let opacity = if p.motion.opening { 0.5 + progress * 0.5 } else { 1.0f32 }
+    let dark = if panel.appearance == 0u64 { !ctx.is_light_mode } else { panel.appearance == 2u64 }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let luma = if opaque { -1.0f32 } else { ui_panel_luma(ctx, win, layer, first, r) }
+    let g = p.style.glass(datepick.Backdrop { luma, dark, opaque })
+    ctx_push_decorative(mut ctx)
+    ui_panel_surface(mut ctx, r, g, l.radius, opacity)
+    ctx_push_clip(mut ctx, r)
+    if p.opened {
+        let width = 1.0 / ctx.scale
+        let line = if l.wide { Rect.new(r.x + l.grid.x - 9.0, r.y + r.h * 0.07, width, r.h * 0.86) }
+            else { Rect.new(r.x + l.grid.x, r.y + (l.grid.y + l.grid.h + l.apply.y) * 0.5, l.grid.w, width) }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, line, date_ink(g, 0.18 * opacity), 0.0, 0.0, Color.clear())
+        let travel = 32.0 * p.motion.direction
+        if panel.outgoing is .Some(previous) {
+            date_grid(mut ctx, r, panel, previous, g, -travel * progress, 1.0 - progress, false)
+        }
+        // On opening, only the lens fades in. A translucent selected day
+        // would lose contrast while its accent and glyph are composited.
+        let amount = if panel.outgoing is .Some(_) { progress } else { 1.0f32 }
+        date_grid(mut ctx, r, panel, panel.page, g, travel * (1.0 - progress), amount, true)
+    }
+    for item in panel.buttons.view_of() { date_button_draw(mut ctx, r, panel, item, g, 1.0) }
+    ctx_pop_clip(mut ctx)
+    ctx_pop_decorative(mut ctx)
+}
