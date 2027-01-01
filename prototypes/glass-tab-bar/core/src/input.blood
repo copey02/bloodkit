@@ -1,0 +1,174 @@
+namespace harborkit
+
+@derive(Eq)
+pub enum Event {
+    Activate(str), Focus(str), Key(str), Pointer(glasscontrols.Phase, contextmenu.Point, f64),
+    Middle(contextmenu.Point), Cancel, Suspend,
+}
+
+fn Strip.dismiss(mut s: Strip) {
+    s.cancel()
+    s.menu = false
+    s.pending = ""
+    s.focus = ""
+}
+
+fn Strip.escape(mut s: Strip) -> str {
+    if s.press.id != "" { s.cancel(); return "cancel" }
+    if s.pending != "" {
+        let id = std.mem.take(mut s.pending)
+        s.focus = if s.menu { "close:${id}" } else { "tab:${s.model.active}" }
+        s.notice = "Kept open"
+        return "keep"
+    }
+    if !s.menu { return "" }
+    s.dismiss()
+    s.focus = ":menu"
+    "dismiss"
+}
+
+fn Strip.open_menu(mut s: Strip) -> str {
+    s.cancel()
+    s.menu = true
+    s.page = s.index(s.model.active) / s.rows
+    s.focus = if s.count() == 0u64 { ":new" } else { "pick:${s.model.active}" }
+    "menu"
+}
+
+fn Strip.pick(mut s: Strip, i: u64) -> str {
+    if i >= s.count() { return "" }
+    let id = s.model.tabs[i].id.clone()
+    let changed = s.select(id)
+    s.focus = "tab:${id}"
+    if changed { "select" } else { "focus" }
+}
+
+fn Strip.shift(mut s: Strip, right: bool) -> str {
+    let i = s.index(s.model.active)
+    if i == s.count() || (i == 0u64 && !right) { return "" }
+    let to = if right { i + 1u64 } else { i - 1u64 }
+    let id = s.active()
+    if !s.reorder(id, to) { return "" }
+    s.focus = if s.menu { "pick:${id}" } else { "tab:${id}" }
+    "move"
+}
+
+fn Strip.pager(mut s: Strip, forward: bool) -> str {
+    if forward {
+        if (s.page + 1u64) * s.rows >= s.count() { return "" }
+        s.page += 1u64
+    } else {
+        if s.page == 0u64 { return "" }
+        s.page -= 1u64
+    }
+    s.focus = "pick:${s.model.tabs[s.page * s.rows].id}"
+    s.notice = "Page ${s.page + 1u64}"
+    "page"
+}
+
+fn Strip.activate(mut s: Strip, id: str) -> str {
+    let .Some(t) = s.target(id) else { return "" }
+    if s.pending != "" {
+        if id == ":keep" { return s.escape() }
+        if id == ":discard" { return s.remove(s.index(s.pending)) }
+        return ""
+    }
+    if s.menu && (t.role == "tab" || id.starts_with("tool:")) { return "" }
+    if id == ":new" { return s.new_tab() }
+    if id == ":menu" { return s.open_menu() }
+    if id == ":dismiss" { return s.escape() }
+    if id == ":next" || id == ":previous" { return s.pager(id == ":next") }
+    if id == ":earlier" || id == ":later" { return s.shift(id == ":later") }
+    if id.starts_with("tool:") { return id.clone() }
+    let i = s.index(t.field)
+    if i >= s.count() { return "" }
+    if id == "close:${t.field}" { return s.request_close(t.field) }
+    if id == "pin:${t.field}" {
+        let pin = i >= s.pins
+        if s.pin(t.field, pin) { s.focus = "pick:${t.field}"; return "pin" }
+        return ""
+    }
+    if id == "audio:${t.field}" {
+        if !s.model.tabs[i].playing { return "" }
+        let mute = !s.model.tabs[i].muted
+        let _ = s.set_audio(t.field, if mute { .Muted } else { .Playing })
+        let state = if mute { "Muted" } else { "Unmuted" }
+        s.notice = "${state} ${s.model.tabs[i].title}"
+        return "audio"
+    }
+    s.pick(i)
+}
+
+fn Strip.cycle(mut s: Strip, forward: bool) -> str {
+    let n = s.targets.len()
+    if n == 0u64 { return "" }
+    let i = if forward { n - 1u64 } else { 0u64 }
+    for j in 0..n {
+        if s.targets[j].id == s.focus { i = j; break }
+    }
+    for _ in 0..n {
+        i = if forward { (i + 1u64) % n } else { (i + n - 1u64) % n }
+        let t = s.targets[i]
+        if t.disabled || (t.role == "tab" && !t.selected) { continue }
+        s.focus = t.id.clone()
+        return "focus"
+    }
+    ""
+}
+
+fn Strip.navigate(mut s: Strip, key: str) -> str {
+    let n = s.count()
+    if n == 0u64 { return "" }
+    let i = s.index(s.model.active)
+    if s.menu && s.target(s.focus) is .Some(t) && t.field != "" { i = s.index(t.field) }
+    if key == "left" || key == "up" || key == "previous" { i = (i + n - 1u64) % n }
+    else if key == "right" || key == "down" || key == "next" { i = (i + 1u64) % n }
+    else if key == "home" { i = 0u64 }
+    else if key == "end" { i = n - 1u64 }
+    else { return "" }
+    if !s.menu { return s.pick(i) }
+    s.page = i / s.rows
+    s.focus = "pick:${s.model.tabs[i].id}"
+    "focus"
+}
+
+fn Strip.key(mut s: Strip, key: str) -> str {
+    if key == "escape" { return s.escape() }
+    s.cancel()
+    if key == "tab" || key == "backtab" { return s.cycle(key == "tab") }
+    if key == "enter" || key == "space" {
+        let id = s.focus.clone()
+        return s.activate(id)
+    }
+    if s.pending != "" { return "" }
+    if s.menu {
+        if key == "pageup" || key == "pagedown" { return s.pager(key == "pagedown") }
+        if key == "menu" { return s.escape() }
+    }
+    if key == "new" { return s.new_tab() }
+    if key == "close" { let id = s.active(); return s.request_close(id) }
+    if key == "menu" { return s.open_menu() }
+    if key == "earlier" || key == "later" { return s.shift(key == "later") }
+    if key == "style" && !s.menu { return s.activate("tool:style") }
+    if key == "9" && s.count() > 0u64 { return s.pick(s.count() - 1u64) }
+    for i in 0..8u64 {
+        if key == "${i + 1u64}" { return s.pick(i) }
+    }
+    s.navigate(key)
+}
+
+pub fn Strip.handle(mut s: Strip, e: Event) -> str {
+    match e {
+        .Pointer(phase, p, _) => s.pointer(phase, p),
+        .Middle(p) => { s.focus_visible = false; s.middle(p) },
+        .Cancel => { s.cancel(); "" },
+        .Suspend => { s.cancel(); s.focus = ""; "" },
+        .Key(key) => { s.focus_visible = true; s.key(key) },
+        .Activate(id) => { s.focus_visible = true; s.cancel(); s.activate(id) },
+        .Focus(id) => {
+            s.focus_visible = id != ""
+            if id == "" || s.target(id) is .Some(_) { s.focus = id.clone() }
+            ""
+        },
+    }
+}

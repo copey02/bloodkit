@@ -1,0 +1,142 @@
+namespace harborkit
+
+/// Place Drift entirely inside the chosen display. Reserve space above
+/// the strip when possible. In a short window Drift can use the full lane.
+fn Strip.popup(mut s: Strip, mut f: Frame, ms: f32, snap: bool) {
+    let l = f.layout
+    let a = l.lane
+    let b = l.switcher
+    let available = (if l.top { a.bottom() - l.strip.bottom() } else { l.strip.y - a.y }) - 10.0
+    let room = if available >= 188.0 { available } else { a.h }
+    let capacity = std.num.max(1u64, std.num.min(8u64, ((room - 100.0) / 44.0).floor().to_u64()))
+    if capacity != s.rows {
+        let selected = s.index(s.model.active)
+        if s.menu && s.target(s.focus) is .Some(t) && t.field != "" { selected = s.index(t.field) }
+        s.page = selected / capacity
+        s.rows = capacity
+    }
+    let pages = std.num.max(1u64, (s.count() + s.rows - 1u64) / s.rows)
+    s.page = std.num.min(s.page, pages - 1u64)
+    f.page = s.page
+    f.pages = pages
+    let confirming = s.pending != ""
+    let slots = std.num.max(1u64, std.num.min(s.rows, s.count()))
+    let h = if confirming { 140.0f32 } else { 100.0 + 44.0 * slots.to_f32() }
+    let w = if confirming { 316.0f32 } else { 348.0 + 80.0 * (l.scale - 1.0) }
+    let st = s.style.resolved()
+    s.panel.style = floatpanel.Style { presentation: .Popover, side: if l.top { .Bottom } else { .Top }, inset: 0.0, arrow: 0.0,
+        liquid: st.liquid, width: w, drawer_width: w, radius: std.num.min(st.radius, 26.0f32) }
+    let anchor = floatpanel.Box { x: b.x - a.x, y: l.strip.y - a.y - 5.0, w: b.w, h: l.strip.h + 10.0 }
+    let target = if s.modal() { floatpanel.Detent.Medium } else { floatpanel.Detent.Closed }
+    if target != s.panel.detent { let _ = s.panel.show(target) }
+    let view = floatpanel.View { width: a.w, height: a.h, reduced: snap }
+    s.panel.advance(view, anchor, floatpanel.Heights { peek: h, medium: h, full: h }, ms)
+    let body = s.panel.layout.body
+    if s.modal() { f.layout.menu = rect(body.x + a.x, body.y + a.y, body.w, body.h) }
+    let visible = s.panel.frame
+    f.panel.moving = f.panel.moving || s.panel.moving
+    if visible.opacity > 0.002 {
+        let r = visible.body
+        let y = std.num.min(a.h - r.h, r.y)
+        let menu = rect(r.x + a.x, a.y + y, r.w, r.h)
+        f.glass(":popup", menu, visible.radius, "sheet", visible.opacity, visible.tension)
+    }
+}
+
+priv fn Frame.confirm(mut f: Frame, t: Tab) {
+    let b = f.layout.menu
+    let m = cy(b)
+    f.text("Discard changes?", rect(b.x + 10.0, m - 60.0, b.w - 20.0, 29.0), if b.w < 220.0 { 15.0 } else { 18.0 },
+        660u32, 1.0, "center", f.ink)
+    f.text(t.title, rect(b.x + 14.0, m - 28.0, b.w - 28.0, 26.0), 14.0, 500u32, 0.84, "center", f.ink)
+    let w = (b.w - 20.0) * 0.5
+    let keep = rect(b.x + 10.0, b.bottom() - 56.0, w, 44.0)
+    let discard = rect(keep.right(), keep.y, w, 44.0)
+    // VoiceOver moves directly to this safe action when a tab disappears
+    // behind the confirmation. Include the document in its first utterance.
+    f.target(":keep", "Keep open. ${t.title} has unsaved changes", keep)
+    f.target(":discard", "Discard changes and close ${t.title}", discard)
+    f.fill(inset(keep, 2.0), 20.0, f.ink, 0.115)
+    f.fill(inset(discard, 2.0), 20.0, 0xB51B30u32, 0.96)
+    let size = if w < 90.0 { 12.0f32 } else { 14.5f32 }
+    f.text("Keep open", keep, size, 600u32, 1.0, "center", f.ink)
+    f.text("Discard", discard, size, 620u32, 1.0, "center")
+}
+
+priv fn Frame.entry(mut f: Frame, t: Tab, row: contextmenu.Box) {
+    let chosen = t.id == f.active
+    let select = rect(row.x, row.y, row.w - 88.0, row.h)
+    let pin = rect(select.right(), row.y, 44.0, row.h)
+    let close = rect(pin.right(), row.y, 44.0, row.h)
+    if chosen { f.fill(inset(row, 1.0), 14.0, f.accent, 0.24) }
+    f.target("pick:${t.id}", t.description(), select, t.id, "option", State { selected: chosen })
+    let left = row.x + 7.0
+    if select.w >= 102.0 {
+        f.symbol(t.glyph(), left + 13.0, cy(row), 16.0, f.ink)
+        left += 33.0
+    }
+    let right = select.right() - 4.0
+    if t.dirty {
+        f.fill(rect(right - 9.0, cy(row) - 4.0, 8.0, 8.0), 4.0, f.accent)
+        right -= 15.0
+    }
+    f.text(t.title, rect(left, row.y, right - left, row.h), 15.0 * f.layout.scale, if chosen { 650u32 } else { 510u32 },
+        1.0, "left", f.ink)
+    let label = if t.pinned { "Unpin" } else { "Pin" }
+    f.button("pin:${t.id}", "${label} ${t.title}", if t.pinned { "pin.fill" } else { "pin" }, pin, State { selected: t.pinned }, t.id)
+    f.button("close:${t.id}", "Close ${t.title}", "xmark", close, State {}, t.id)
+}
+
+priv fn Strip.list(mut s: Strip, mut f: Frame) {
+    let b = f.layout.menu
+    let x = b.x + 6.0
+    let y = b.y + 6.0
+    let right = b.right() - 6.0
+    f.button(":dismiss", "Close tab switcher", "xmark", rect(right - 44.0, y, 44.0, 44.0))
+    if f.pages > 1u64 {
+        f.button(":previous", "Previous page", "chevron.backward", rect(x, y, 44.0, 44.0), State { disabled: f.page == 0u64 })
+        f.button(":next", "Next page", "chevron.forward", rect(x + 44.0, y, 44.0, 44.0), State { disabled: f.page + 1u64 == f.pages })
+        f.text("${f.page + 1u64} / ${f.pages}", rect(x + 88.0, y, b.w - 144.0, 44.0), 14.0, 610u32, 1.0, "center", f.ink)
+    } else {
+        f.text("Open tabs", rect(x + 13.0, y, b.w - 74.0, 44.0), 17.0, 655u32, 1.0, "left", f.ink)
+    }
+    let first = f.page * s.rows
+    for i in first..std.num.min(s.count(), first + s.rows) {
+        f.entry(s.model.tabs[i], rect(x, y + 44.0 + (i - first).to_f32() * 44.0, right - x, 44.0))
+    }
+    if s.count() == 0u64 {
+        f.text("No open tabs", rect(x, y + 44.0, right - x, 44.0), 15.0, 525u32, 0.78, "center", f.ink)
+    }
+    let base = b.bottom() - 50.0
+    f.fill(rect(x + 10.0, base - 0.5, right - x - 20.0, 1.0), 0.5, f.ink, 0.14)
+    let i = s.index(f.active)
+    if i < s.count() {
+        let t = s.model.tabs[i]
+        f.button(":earlier", "Move ${t.title} earlier", "arrow.left", rect(x, base, 44.0, 44.0), State { disabled: i == 0u64 || i == s.pins })
+        f.button(":later", "Move ${t.title} later", "arrow.right", rect(x + 44.0, base, 44.0, 44.0),
+            State { disabled: i + 1u64 == s.count() || i + 1u64 == s.pins })
+        if t.playing && right - x >= 176.0 {
+            let name = if t.muted { "Unmute" } else { "Mute" }
+            f.button("audio:${t.id}", "${name} ${t.title}", t.glyph(), rect(x + 88.0, base, 44.0, 44.0), State {}, t.id)
+        } else if b.w >= 276.0 {
+            f.text("Move tab", rect(x + 93.0, base, b.w - 155.0, 44.0), 13.0, 550u32, 0.7, "left", f.ink)
+        }
+    }
+    f.button(":new", "New tab", "plus", rect(right - 44.0, base, 44.0, 44.0))
+}
+
+fn Strip.contents(mut s: Strip, mut f: Frame) {
+    let start = f.panel.ink.len()
+    if s.pending != "" {
+        if s.tab(s.pending) is .Some(t) { f.confirm(t) }
+    } else { s.list(mut f) }
+    // Keep accessibility targets at rest while the surface springs open.
+    let v = s.panel.frame
+    if v.opacity < 1.0 {
+        let alpha = std.num.clamp((v.opacity - 0.33) * 1.5, 0.0, 1.0)
+        for i in start..f.panel.ink.len() {
+            f.panel.ink[i].alpha *= alpha
+            f.panel.ink[i].box.y += 6.0 * (1.0 - alpha)
+        }
+    }
+}

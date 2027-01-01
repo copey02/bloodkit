@@ -1,0 +1,163 @@
+namespace harborkit
+
+priv fn Frame.dot(mut f: Frame, x: f32, y: f32) {
+    f.fill(rect(x - 4.8, y - 4.8, 9.6, 9.6), 4.8, 0x071725u32, 0.35)
+    f.fill(rect(x - 4.0, y - 4.0, 8.0, 8.0), 4.0, f.accent)
+}
+
+priv fn Frame.tab(mut f: Frame, t: Tab, cell: contextmenu.Box, center: f32, moving: bool) {
+    let b = rect(center - cell.w * 0.5, cell.y, cell.w, cell.h)
+    let active = f.active == t.id
+    let compact = t.pinned || cell.w < 88.0
+    let close = active && !compact
+    let hit = cell
+    if close { hit.w -= 44.0 }
+    let a = if active || moving { 1.0f32 } else { 0.97f32 }
+    let y = cy(b)
+    f.target("tab:${t.id}", t.description(), hit, t.id, "tab", State { selected: active })
+    if compact {
+        f.symbol(t.glyph(), center, y, if t.playing { 17.0 } else { 19.0 }, f.ink, a)
+        if t.dirty { f.dot(center + 10.0, y - 11.0) }
+        return
+    }
+    let left = b.x + 10.0
+    let right = b.right() - 10.0
+    if close {
+        let close_hit = rect(hit.right(), cell.y, 44.0, cell.h)
+        f.target("close:${t.id}", "Close ${t.title}", close_hit, t.id)
+        let x = b.right() - 22.0
+        f.fill(rect(x - 10.0, y - 10.0, 20.0, 20.0), 10.0, f.ink, 0.12)
+        f.symbol("xmark", x, y, 10.0, f.ink, 0.95)
+        right = b.right() - 39.0
+    }
+    let font = std.num.min(18.0f32, 15.0 * f.layout.scale)
+    let show_icon = t.playing || (!t.dirty && b.w >= if close { 134.0 } else { 113.0 })
+    let icon_span = if show_icon { 25.0f32 } else { 0.0f32 }
+    let dot_span = if t.dirty && !show_icon { 16.0f32 } else { 0.0f32 }
+    let length = t.title.len().to_f32() * font * 0.55
+    left += std.num.max(0.0f32, (right - left - icon_span - dot_span - length) * 0.5)
+    if show_icon {
+        f.symbol(t.glyph(), left + 8.5, y, 16.0, f.ink, a)
+        // Badge the speaker so an edit doesn't shift or truncate its title.
+        if t.dirty { f.dot(left + 18.5, y - 11.0) }
+        left += icon_span
+    } else if t.dirty {
+        f.dot(left + 5.0, y)
+        left += dot_span
+    }
+    f.text(t.title, rect(left, b.y, right - left, b.h), font, if active { 670u32 } else { 535u32 }, a, "left", f.ink)
+}
+
+priv fn Strip.documents(s: Strip, mut f: Frame) {
+    let l = f.layout
+    let y = cy(l.strip)
+    for slot in 0..l.total() {
+        let b = l.cell(slot)
+        let i = l.index(slot)
+        if slot > 0u64 && !s.press.drag {
+            let prev = l.index(slot - 1u64)
+            if s.model.tabs[i].id != f.active && s.model.tabs[prev].id != f.active {
+                f.fill(rect(b.x - 0.4, y - 8.0, 0.8, 16.0), 0.4, f.ink, 0.22)
+            }
+        }
+        if s.press.drag && i == s.press.from { continue }
+        let n = f.panel.ink.len()
+        f.tab(s.model.tabs[i], b, s.slots[slot].x, false)
+        if s.press.drag {
+            // Fade the portion underneath the moving glass instead of
+            // superimposing two titles when their centers cross.
+            let distance = (s.slots[slot].x - s.press.x).abs()
+            let alpha = std.num.clamp((distance / b.w - 0.48) * 2.7, 0.0, 1.0)
+            for k in n..f.panel.ink.len() { f.panel.ink[k].alpha *= alpha }
+        }
+    }
+    if s.press.drag {
+        let i = s.press.from
+        let b = l.cell(s.press.slot)
+        if s.model.tabs[i].id != f.active {
+            let r = rect(s.press.x - b.w * 0.5, b.y - 2.0, b.w, b.h + 4.0)
+            f.glass(":lift", r, s.style.radius, "cell", 1.0, 0.82)
+        }
+        f.tab(s.model.tabs[i], b, s.press.x, true)
+    }
+    if l.plus.w > 0.0 { f.button(":new", "New tab", "plus", l.plus) }
+    let label = if f.hidden > 0u64 { "Show all ${s.count()} tabs, ${f.hidden} hidden" } else { "Show all tabs" }
+    f.target(":menu", label, l.switcher)
+    let x = cx(l.switcher)
+    f.symbol("square.on.square", x, y, 19.0, f.ink)
+    if f.hidden > 0u64 { f.fill(rect(x + 7.0, y - 13.0, 6.0, 6.0), 3.0, f.accent) }
+}
+
+fn Strip.destination(s: Strip, mut f: Frame) {
+    let b = f.layout.strip
+    let a = f.layout.lane
+    let p = s.press
+    let w = std.num.min(a.w, 198.0f32)
+    let x = std.num.clamp(p.x - w * 0.5, a.x, a.right() - w)
+    let y = if f.layout.top { b.bottom() + 10.0 } else { b.y - 54.0 }
+    let r = rect(x, y, w, 44.0)
+    let verb = if p.drop > p.from { "After" } else { "Before" }
+    let title = s.model.tabs[p.drop].title
+    f.glass(":destination", r, 22.0, "sheet")
+    f.edge_hint = "${verb} ${title}"
+    f.text(f.edge_hint, inset(r, 9.0), 14.0, 585u32, 1.0, "center", f.ink)
+}
+
+fn Strip.toolbar(s: Strip, mut f: Frame) {
+    let b = f.layout.tools
+    if b.w == 0.0 { return }
+    f.glass(":tools", b, s.style.radius)
+    for i in 0..s.tools.len() {
+        let a = s.tools[i]
+        let hit = rect(b.x + 4.0 + i.to_f32() * 44.0, b.y + 4.0, 44.0, 44.0)
+        f.button("tool:${a.id}", a.label, a.icon, hit, State { selected: a.selected })
+    }
+}
+
+fn Strip.finish(mut s: Strip, mut f: Frame) {
+    s.targets = f.panel.targets.clone()
+    if s.focus != "" && s.target(s.focus) is .None {
+        s.focus = if s.pending != "" { ":keep" } else if s.menu { ":dismiss" }
+            else if s.count() == 0u64 { ":new" } else { "tab:${s.model.active}" }
+    }
+    if s.focus_visible && s.target(s.focus) is .Some(t) {
+        let b = inset(t.box, 1.6)
+        let radius = if t.role == "option" { 13.0f32 } else { b.h * 0.5 }
+        f.panel.ink.push(glasscontrols.Ink { kind: "focus", box: b, size: radius })
+    }
+    f.panel.focus = s.focus.clone()
+    s.layout = f.layout.clone()
+}
+
+/// Drive with monotonic elapsed milliseconds. At rest, no redraw is needed
+/// until the host delivers input, a model change or a new viewport.
+pub fn Strip.frame(mut s: Strip, view: contextmenu.View, elapsed: f32 = 0.0, reduced: bool = false) -> Frame {
+    let st = s.style.resolved()
+    s.style = st
+    let ms = limit(elapsed, 0.0, 500.0, 0.0)
+    let resize = view != s.view
+    if resize { s.cancel(); s.view = view }
+    let l = s.measure(view, st)
+    if l.strip != s.layout.strip { s.cancel() }
+    let snap = resize || reduced || st.liquid == 0.0
+    let f = Frame { layout: l.clone(), active: s.active(), pending: s.pending.clone(), menu: s.menu,
+        hidden: s.count() - l.total(), hover: s.hover.clone(), accent: st.accent,
+        ink: if s.dark { 0xFFFFFFu32 } else { 0x071526u32 } }
+    f.panel.pressed = s.press.id.clone()
+    f.panel.dragging = s.press.drag
+    f.panel.revision = s.revision
+    if l.strip.w == 0.0 { s.targets.clear(); s.layout = l; return f }
+    f.glass(":strip", l.strip, st.radius)
+    s.offsets(mut f, ms, snap)
+    s.lens(mut f, ms, snap)
+    s.popup(mut f, ms, snap)
+    if !s.modal() || f.layout.menu.bottom() <= l.strip.y || f.layout.menu.y >= l.strip.bottom() {
+        s.documents(mut f)
+        if s.modal() { f.panel.targets.clear() }
+    }
+    if s.press.drag && s.press.to != s.press.drop { s.destination(mut f) }
+    else if !s.modal() { s.toolbar(mut f) }
+    else { s.contents(mut f) }
+    s.finish(mut f)
+    f
+}

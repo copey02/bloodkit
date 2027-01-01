@@ -1,0 +1,114 @@
+namespace harborkit
+
+@derive(Eq)
+struct Press {
+    id: str = ""
+    from: u64 = 0u64
+    to: u64 = 0u64
+    drop: u64 = 0u64
+    slot: u64 = 0u64
+    start: contextmenu.Point = contextmenu.Point {}
+    x: f32 = 0.0
+    drag: bool = false
+    tab: bool = false
+}
+
+fn Strip.cancel(mut s: Strip) { s.press = Press {}; s.hover = "" }
+
+fn Strip.hit(s: Strip, p: contextmenu.Point) -> str {
+    for t in s.targets.view_of() {
+        if !t.disabled && t.box.contains(p) { return t.id.clone() }
+    }
+    ""
+}
+
+fn Strip.target(s: Strip, id: str) -> Option<glasscontrols.Target> {
+    for t in s.targets.view_of() {
+        if !t.disabled && t.id == id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+fn Strip.middle(mut s: Strip, point: contextmenu.Point) -> str {
+    if s.press.id != "" || s.pending != "" || !point.valid() { return "" }
+    let id = s.hit(point)
+    let .Some(t) = s.target(id) else { return "" }
+    if t.field == "" { return "" }
+    s.request_close(t.field)
+}
+
+fn Strip.down(mut s: Strip, point: contextmenu.Point, id: str) -> str {
+    if s.press.id != "" { return "" }
+    if id == "" {
+        if s.modal() && !s.layout.menu.contains(point) { return s.escape() }
+        if !s.modal() { s.focus = "" }
+        return ""
+    }
+    let .Some(t) = s.target(id) else { return "" }
+    s.focus = ""
+    s.press = Press { id: id.clone(), start: point }
+    if t.role == "tab" {
+        let index = s.index(t.field)
+        let slot = s.layout.slot(index)
+        if index == s.count() || slot >= s.layout.total() { s.cancel(); return "" }
+        s.press.from = index
+        s.press.to = index
+        s.press.slot = slot
+        s.press.tab = true
+    }
+    ""
+}
+
+/// The model remains untouched until release. Capture loss, rotation and
+/// Escape can all restore the original order without reconstructing it.
+fn Strip.drag(mut s: Strip, point: contextmenu.Point) {
+    let l = s.layout
+    let p = s.press
+    let dx = point.x - p.start.x
+    let dy = point.y - p.start.y
+    let threshold = if s.view.touch { 9.0f32 } else { 3.0f32 }
+    if !p.drag && dy.abs() > threshold && dy.abs() > dx.abs() { s.cancel(); return }
+    if !p.drag && dx.abs() < threshold { return }
+    let pin = p.slot < l.pins
+    let start = if pin { 0u64 } else { l.pins }
+    let end = if pin { l.pins - 1u64 } else { l.total() - 1u64 }
+    let min_x = cx(l.cell(start))
+    let max_x = cx(l.cell(end))
+    let raw = cx(l.cell(p.slot)) + dx
+    let x = std.num.clamp(raw, min_x, max_x)
+    let pitch = l.cell(p.slot).w
+    let n = std.num.min(end, start + ((x - min_x) / pitch).round().to_u64())
+    s.press.drag = true
+    s.press.to = l.index(n)
+    s.press.drop = s.press.to
+    // A phone may fit only one ordinary tab. Pull past that slot to
+    // move one place into overflow, with a named destination on screen.
+    let low = if pin { 0u64 } else { s.pins }
+    let high = if pin { s.pins } else { s.count() }
+    let beyond = std.num.min(48.0f32, pitch * 0.42)
+    if raw < min_x - beyond && s.press.to > low { s.press.drop -= 1u64 }
+    if raw > max_x + beyond && s.press.to + 1u64 < high { s.press.drop += 1u64 }
+    let over = raw - x
+    let pull = over * 0.42 / (1.0 + over.abs() * 0.022)
+    s.press.x = std.num.clamp(x + pull, l.strip.x + pitch * 0.5, l.strip.right() - pitch * 0.5)
+}
+
+fn Strip.pointer(mut s: Strip, phase: glasscontrols.Phase, point: contextmenu.Point) -> str {
+    if !point.valid() { s.cancel(); return "" }
+    let id = s.hit(point)
+    if phase is .Hover {
+        if s.press.id == "" { s.hover = id.clone() }
+        return ""
+    }
+    if phase is .Down { s.focus_visible = false; return s.down(point, id) }
+    if s.press.id == "" { return "" }
+    if s.press.tab { s.drag(point) }
+    if !(phase is .Up) { return "" }
+    let press = std.mem.replace(mut s.press, Press {})
+    if press.drag {
+        if (point.y - cy(s.layout.strip)).abs() > 78.0 || press.from == press.drop { return "" }
+        let key = s.model.tabs[press.from].id.clone()
+        if s.reorder(key, press.drop) { return "move" }
+    } else if id != "" && press.id == id { return s.activate(id) }
+    ""
+}

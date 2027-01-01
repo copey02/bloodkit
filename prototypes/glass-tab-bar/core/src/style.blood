@@ -1,0 +1,72 @@
+namespace harborkit
+
+fn limit(x: f32, a: f32, b: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { std.num.clamp(x, a, b) } else { fallback }
+}
+
+/// Width caps the whole strip. Tab width is a preference, never a reason
+/// to put the current document outside the usable display.
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub width: f32 = 964.0
+    pub tab: f32 = 149.0
+    pub radius: f32 = 30.0
+    pub tint: f32 = 0.12
+    pub blur: f32 = 3.0
+    pub refraction: f32 = 0.96
+    pub liquid: f32 = 0.82
+    pub accent: u32 = 0x50E4E0u32
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    let d = Style {}
+    Style { width: limit(s.width, 240.0, 1280.0, d.width), tab: limit(s.tab, 112.0, 220.0, d.tab),
+        radius: limit(s.radius, 12.0, 32.0, d.radius), tint: limit(s.tint, 0.0, 0.8, d.tint),
+        blur: limit(s.blur, 0.0, 24.0, d.blur), refraction: limit(s.refraction, 0.0, 1.0, d.refraction),
+        liquid: limit(s.liquid, 0.0, 1.0, d.liquid), accent: s.accent & 0xFFFFFFu32 }
+}
+
+pub fn Style.cove(s: Style) -> tabbar.Style {
+    tabbar.Style { accent: s.accent, liquid: s.liquid, refraction: s.refraction, tint: s.tint, blur: s.blur }
+}
+
+fn material(g: tabbar.Glass) -> contextmenu.Glass {
+    contextmenu.Glass { dark_ink: g.dark_ink, dark_accent_ink: g.dark_ink, opaque: g.opaque,
+        red: g.red, green: g.green, blue: g.blue, amount: g.amount, saturation: g.saturation,
+        blur: g.blur, refraction: g.refraction }
+}
+
+/// The plate and its lens share a photograph. The switcher has a stronger
+/// local backing because a row can cross several alternating light bands.
+pub fn Style.finish(s: Style, behind: tabbar.Backdrop, lift: f32) -> glasscontrols.Finish {
+    let dark = behind.dark
+    let st = s.resolved()
+    let base = st.cove()
+    let g = base.glass(behind)
+    let plate = material(g)
+    let cell = material(base.lens(g, lift))
+    let sheet = plate
+    if !behind.opaque {
+        plate.amount = if dark { 0.155 + st.tint * 0.80 } else { 0.048 + st.tint * 0.74 }
+        sheet.amount = if dark { 0.72 + st.tint * 0.25 } else { 0.68 + st.tint * 0.26 }
+        sheet.blur = std.num.max(9.0f32, st.blur)
+        // Keep the lens translucent even with a saturated accent.
+        cell.amount = 0.315 + st.tint * 0.45 + lift * 0.07
+    }
+    let style = glasscontrols.Style { accent: st.accent, refraction: st.refraction, tint: st.tint, blur: st.blur }
+    glasscontrols.Finish { style, plate, cell, drop: sheet }
+}
+
+pub fn Strip.material(s: Strip, opaque: bool, lift: f32) -> glasscontrols.Finish {
+    s.style.finish(tabbar.Backdrop { dark: s.dark, opaque }, lift)
+}
+
+priv fn decimal(n: f32) -> str {
+    let v = (n * 1000.0).round().to_u32()
+    "${v / 1000u32}.${v / 100u32 % 10u32}${v / 10u32 % 10u32}${v % 10u32}"
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    "harborkit.Style {\n    width: ${decimal(v.width)}, tab: ${decimal(v.tab)}, radius: ${decimal(v.radius)},\n    refraction: ${decimal(v.refraction)}, tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    liquid: ${decimal(v.liquid)}, accent: ${v.accent}u32,\n}"
+}

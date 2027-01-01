@@ -1,0 +1,106 @@
+namespace harborkit
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w: std.num.max(0.0f32, w), h: std.num.max(0.0f32, h) }
+}
+fn cx(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+fn cy(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+fn inset(b: contextmenu.Box, p: f32) -> contextmenu.Box { rect(b.x + p, b.y + p, b.w - p * 2.0, b.h - p * 2.0) }
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub lane: contextmenu.Box = contextmenu.Box {}
+    pub strip: contextmenu.Box = contextmenu.Box {}
+    pub tools: contextmenu.Box = contextmenu.Box {}
+    pub caption: contextmenu.Box = contextmenu.Box {}
+    pub menu: contextmenu.Box = contextmenu.Box {}
+    pub plus: contextmenu.Box = contextmenu.Box {}
+    pub switcher: contextmenu.Box = contextmenu.Box {}
+    pub scale: f32 = 1.0
+    pub top: bool = false
+    pub first: u64 = 0u64
+    pub count: u64 = 0u64
+    pub pin_start: u64 = 0u64
+    pub pins: u64 = 0u64
+    pub pin_width: f32 = 44.0
+    pub width: f32 = 0.0
+}
+
+pub fn Layout.total(l: Layout) -> u64 { l.count + l.pins }
+
+pub fn Layout.index(l: Layout, slot: u64) -> u64 {
+    if slot < l.pins { l.pin_start + slot } else { l.first + slot - l.pins }
+}
+
+fn Layout.slot(l: Layout, i: u64) -> u64 {
+    if i >= l.pin_start && i < l.pin_start + l.pins { return i - l.pin_start }
+    if i >= l.first && i < l.first + l.count { return l.pins + i - l.first }
+    l.total()
+}
+
+pub fn Layout.cell(l: Layout, slot: u64) -> contextmenu.Box {
+    if slot >= l.total() { return contextmenu.Box {} }
+    let x = l.strip.x + 6.0 + std.num.min(slot, l.pins).to_f32() * l.pin_width
+    if slot > l.pins { x += (slot - l.pins).to_f32() * l.width }
+    let w = if slot < l.pins { l.pin_width } else { l.width }
+    rect(x, l.strip.y + 6.0, w, l.strip.h - 12.0)
+}
+
+// Only scroll when the selected item leaves its current window. Selecting
+// a pin must not roll a long set of regular documents back to the start.
+priv fn reveal(first: u64, current: u64, start: u64, end: u64, count: u64) -> u64 {
+    if count == 0u64 { return start }
+    let n = std.num.clamp(first, start, end - count)
+    if current < start || current >= end { return n }
+    if current < n { current } else if current >= n + count { current - count + 1u64 } else { n }
+}
+
+fn Strip.measure(mut s: Strip, v: contextmenu.View, st: Style) -> Layout {
+    let left = v.lane(contextmenu.Point {})
+    let right = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let lane = if left.w * left.h > right.w * right.h { left } else { right }
+    let scale = limit(v.scale, 1.0, 1.55, 1.0)
+    let l = Layout { lane, scale }
+    if lane.w < 174.0 || lane.h < 144.0 { return l }
+    let pad = std.num.clamp((lane.w - 346.0) * 0.08, 0.0, 26.0)
+    let cap = std.num.min(lane.w - 2.0 * pad, st.width)
+    let h = 58.0 + 10.0 * (scale - 1.0)
+    let gap = std.num.clamp((lane.h - 168.0) * 0.07, 0.0, 36.0)
+    let add = cap >= 188.0 || s.count() == 0u64
+    let action = if add { 88.0f32 } else { 44.0f32 }
+    let room = cap - 12.0 - action
+    let n = s.count() - s.pins
+    let reserve = if n == 0u64 { 0.0f32 } else if room >= 196.0 { 108.0f32 } else { 44.0f32 }
+    l.pins = std.num.min(s.pins, std.num.min(4u64, ((room - reserve) / 44.0).floor().to_u64()))
+    if room >= reserve + l.pins.to_f32() * 48.0 { l.pin_width = 48.0 }
+    let pin_space = l.pins.to_f32() * l.pin_width
+    let free = room - pin_space
+    let goal = st.tab + (scale - 1.0) * 52.0
+    l.count = std.num.min(n, std.num.max(1u64, (free / (goal * 0.82)).floor().to_u64()))
+    if l.count > 0u64 { l.width = std.num.min(goal + 36.0, free / l.count.to_f32()) }
+    let selected = s.index(s.model.active)
+    s.pin_start = reveal(s.pin_start, selected, 0u64, s.pins, l.pins)
+    s.first = reveal(s.first, selected, s.pins, s.count(), l.count)
+    l.pin_start = s.pin_start
+    l.first = s.first
+    let w = 12.0 + action + pin_space + l.count.to_f32() * l.width
+    // Keep phone tabs in thumb reach. A wider document has room for a
+    // desktop-style top strip and a separate lower caption.
+    l.top = lane.w >= 524.0 && !(v.touch && lane.h < 490.0)
+    let edge = if l.top { lane.y + gap * 0.68 } else { lane.bottom() - gap - h }
+    l.strip = rect(cx(lane) - w * 0.5, edge, w, h)
+    l.switcher = rect(l.strip.right() - 50.0, l.strip.y + 6.0, 44.0, h - 12.0)
+    if add { l.plus = rect(l.switcher.x - 44.0, l.switcher.y, 44.0, l.switcher.h) }
+    let tool_w = 8.0 + 44.0 * s.tools.len().to_f32()
+    let y = if l.top { lane.bottom() - 35.0 - gap * 0.45 }
+        else { l.strip.y - 42.0 - std.num.min(8.0f32, gap * 0.4) }
+    let span = std.num.max(w, std.num.min(cap, 528.0f32))
+    let start = cx(lane) - span * 0.5 + 5.0
+    let end = cx(lane) + span * 0.5 - 5.0
+    if tool_w > 8.0 && tool_w <= span - 10.0 {
+        l.tools = rect(end - tool_w, y - 26.0, tool_w, 52.0)
+        end = l.tools.x - 12.0
+    }
+    if end - start >= 86.0 { l.caption = rect(start, y - 32.0, end - start, 64.0) }
+    l
+}

@@ -1,0 +1,87 @@
+namespace harborkit
+
+/// Siblings keep their velocity if the pointer doubles back mid-drag.
+@derive(Eq)
+struct Offset {
+    id: str
+    x: f32
+    speed: f32 = 0.0
+}
+
+fn Offset.follow(mut x: Offset, goal: f32, ms: f32, snap: bool) -> bool {
+    if !snap {
+        let dt = ms * 0.001
+        let delta = x.x - goal
+        let v = x.speed + 35.0 * delta
+        let decay = (-35.0 * dt).exp()
+        x.x = goal + (delta + v * dt) * decay
+        x.speed = (x.speed - v * 35.0 * dt) * decay
+        if (x.x - goal).abs() > 0.01 || x.speed.abs() > 0.2 { return true }
+    }
+    x.x = goal
+    x.speed = 0.0
+    false
+}
+
+/// Convert Cove's fractional slot position into the two different pitches
+/// of a document strip. Interpolate width while crossing the pin divider.
+fn Strip.lens(mut s: Strip, mut f: Frame, ms: f32, snap: bool) {
+    let l = f.layout
+    let count = l.total()
+    if count == 0u64 { s.slots.clear(); return }
+    let i = s.index(s.model.active)
+    let at = l.slot(i)
+    let size = count.to_u32()
+    if s.bar.selection.count != size { s.bar = tabbar.Bar.new(size, at.to_u32()) }
+    let style = s.style.cove()
+    style.width = 720.0
+    s.bar.configure(style)
+    let _ = s.bar.select(l.slot(s.press.project(i)).to_u32())
+    s.bar.selection.held = s.press.id == "tab:${s.model.active}"
+    s.bar.advance(tabbar.View { width: 748.0, height: 70.0, reduced: snap || s.press.drag }, ms)
+    let track = s.bar.track
+    let lens = s.bar.lens
+    let p = std.num.clamp((lens.rect.x - track.cell(0u32).x) / track.slot, 0.0, (count - 1u64).to_f32())
+    let first = p.floor().to_u64()
+    let t = p - first.to_f32()
+    let a = l.cell(first)
+    let b = l.cell(std.num.min(first + 1u64, count - 1u64))
+    let x = cx(a) + (cx(b) - cx(a)) * t
+    let w = a.w + (b.w - a.w) * t
+    if s.press.drag || !s.bar.moving { x = s.slots[at].x; w = l.cell(at).w }
+    let pull = if snap { 0.0f32 } else if s.press.drag && i == s.press.from { 0.8f32 } else { lens.lift }
+    w = std.num.min(l.strip.w, w + std.num.min(w * 0.15, 16.0f32) * pull)
+    let h = a.h + 7.0 * pull
+    x = std.num.clamp(x, l.strip.x + w * 0.5, l.strip.right() - w * 0.5)
+    f.lift = pull
+    f.panel.moving = f.panel.moving || s.bar.moving
+    f.glass(":lens", rect(x - w * 0.5, cy(a) - h * 0.5, w, h), s.style.radius - 5.0, "cell", 1.0, pull)
+}
+
+fn Press.project(p: Press, i: u64) -> u64 {
+    if !p.drag { return i }
+    if i == p.from { return p.to }
+    if i > p.from && i <= p.to { return i - 1u64 }
+    if i < p.from && i >= p.to { return i + 1u64 }
+    i
+}
+
+fn Strip.offsets(mut s: Strip, mut f: Frame, ms: f32, snap: bool) {
+    let l = f.layout
+    let items: Vec<Offset> = Vec.new()
+    for slot in 0..l.total() {
+        let i = l.index(slot)
+        let id = s.model.tabs[i].id
+        let target = l.slot(s.press.project(i))
+        let b = l.cell(target)
+        let a = Offset { id: id.clone(), x: cx(b) }
+        for prior in s.slots.view_of() {
+            if prior.id == id { a = prior.clone(); break }
+        }
+        let direct = s.press.drag && s.press.from == i
+        let x = if direct { s.press.x } else { cx(b) }
+        if a.follow(x, ms, snap || direct) { f.panel.moving = true }
+        items.push(move a)
+    }
+    s.slots = move items
+}
