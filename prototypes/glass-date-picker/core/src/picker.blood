@@ -1,0 +1,166 @@
+namespace solsticekit
+
+/// A draft is local to a picker. Only Apply changes the value seen by a host.
+pub struct Picker {
+    pub calendar: datepick.Picker
+    pub saved: Value = Value {}
+    pub start_time: i32 = 540i32
+    pub end_time: i32 = 600i32
+    pub ending: bool = false
+    pub style: Style = Style {}
+    pub focus: str = ""
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub targets: Vec<glasscontrols.Target> = Vec.new()
+    pub revision: u64 = 0u64
+    pub editor: str = ""
+    pub clock_page: bool = false
+    message: str = ""
+    hover: str = ""
+    held: str = ""
+    origin: contextmenu.Point = contextmenu.Point {}
+    before: i32 = 0i32
+    dragging: bool = false
+    travel: f32 = 0.0
+    trail: Trail = Trail {}
+    typed: i32 = -1i32
+    last_digit: str = ""
+}
+
+pub fn Picker.new(today: i32) -> Picker {
+    let p = Picker { calendar: datepick.Picker.new(today) }
+    p.calendar.style.monday = true
+    let _ = p.calendar.act(.Open, true)
+    p
+}
+
+fn Picker.restore(mut p: Picker, opened: bool) {
+    let v = p.saved
+    p.calendar.mode = if v.range { .Range } else { .Single }
+    let start = datepick.parse(v.start)
+    let end = if v.range { datepick.parse(v.end) } else { start }
+    let _ = p.calendar.set_value(datepick.Span { start, end })
+    p.calendar.opened = opened
+    p.calendar.style.monday = p.style.monday
+    p.ending = false
+    p.start_time = v.start_time
+    p.end_time = v.end_time
+    p.editor = ""
+    p.clock_page = false
+    p.focus = ""
+    p.hover = ""
+    p.held = ""
+    p.dragging = false
+    p.travel = 0.0
+    p.typed = -1i32
+    p.trail = Trail {}
+}
+
+pub fn Picker.replace(mut p: Picker, model: Model) -> bool {
+    if !model.valid() { return false }
+    let state = Picker.new(datepick.parse(model.today))
+    state.style = p.style
+    state.view = p.view
+    state.revision = p.revision + 1u64
+    if model.low != "" { state.calendar.low = datepick.parse(model.low) }
+    if model.high != "" { state.calendar.high = datepick.parse(model.high) }
+    state.saved = model.value.clone()
+    state.restore(model.opened)
+    p = move state
+    true
+}
+
+pub fn Picker.range(p: Picker) -> bool { p.calendar.mode is .Range }
+
+pub fn Picker.time(p: Picker) -> i32 { if p.ending { p.end_time } else { p.start_time } }
+
+pub fn Picker.draft(p: Picker) -> Value {
+    Value { start: datepick.iso(p.calendar.draft.start),
+        end: if p.range() { datepick.iso(p.calendar.draft.end) } else { "" },
+        range: p.range(), start_time: p.start_time, end_time: p.end_time }
+}
+
+pub fn Picker.reversed(p: Picker) -> bool {
+    let d = p.calendar.draft
+    p.range() && d.start != datepick.NONE && d.start == d.end && p.end_time < p.start_time
+}
+
+pub fn Picker.can_apply(p: Picker) -> bool {
+    p.calendar.opened && !p.calendar.pending() && !p.calendar.months && !p.reversed() && p.editor == ""
+}
+
+pub fn Picker.take_announcement(mut p: Picker) -> str { std.mem.take(mut p.message) }
+
+priv fn endpoint(day: i32, time: i32, brief: bool) -> str {
+    if brief { return "${date_text(day, true)}, ${datepick.civil(day).year}, ${clock(time)}" }
+    "${date_text(day)}, ${clock(time)}"
+}
+
+/// Keep the live announcement short enough to hear both times. Controls
+/// retain the full weekday, month and year when the user visits them.
+pub fn Picker.summary(p: Picker, brief: bool = false) -> str {
+    let d = p.calendar.draft
+    if d.start == datepick.NONE { return "No date selected" }
+    let first = endpoint(d.start, p.start_time, brief)
+    if !p.range() { return first }
+    if p.calendar.pending() { return "${first}. Choose an end date" }
+    if p.reversed() { return "End time is before start time" }
+    if brief && d.start == d.end { return "${first} to ${clock(p.end_time)}" }
+    "${first} to ${endpoint(d.end, p.end_time, brief)}"
+}
+
+fn Picker.mode(mut p: Picker, range: bool) {
+    p.calendar.reset_pointer()
+    p.calendar.months = false
+    p.editor = ""
+    p.ending = false
+    p.calendar.mode = if range { .Range } else { .Single }
+    if !range { p.calendar.draft.end = p.calendar.draft.start }
+    p.message = if range { "Date range" } else { "Single date" }
+}
+
+fn Picker.after_choice(mut p: Picker) {
+    p.ending = p.range() && !p.calendar.pending() && p.calendar.draft.start != datepick.NONE
+    p.message = p.summary(true)
+}
+
+pub fn Picker.preset(mut p: Picker, id: str) -> bool {
+    let days = quick(p.calendar.today, id, p.style.monday)
+    if !p.calendar.enabled(days.start) || !p.calendar.enabled(days.end) { return false }
+    if !p.calendar.opened { return false }
+    p.mode(p.range() || days.length() > 1i32)
+    if p.range() { let _ = p.calendar.act(.ChooseRange(days.start, days.end)) }
+    else { let _ = p.calendar.act(.Choose(days.start)) }
+    p.message = "${quick_label(id)}. ${p.summary(true)}"
+    true
+}
+
+fn Picker.apply(mut p: Picker) -> bool {
+    if !p.can_apply() { return false }
+    let v = p.draft()
+    if !p.calendar.act(.Apply) { return false }
+    p.saved = move v
+    p.clock_page = false
+    p.message = "Applied. ${p.summary(true)}"
+    true
+}
+
+fn Picker.edit_time(mut p: Picker, n: i32) {
+    if p.ending { p.end_time = n } else { p.start_time = n }
+}
+
+fn Picker.speak_time(mut p: Picker) {
+    let which = if !p.range() { "Time" } else if p.ending { "End time" } else { "Start time" }
+    let warning = if p.reversed() { ". End time is before start time" } else { "" }
+    p.message = "${which}, ${clock(p.time())}${warning}"
+}
+
+/// The three components move independently. Rolling past 59 keeps the
+/// selected hour, and crossing 12 keeps the explicit AM or PM selection.
+pub fn set_unit(time: i32, id: str, n: i32) -> i32 {
+    if id == "hour" { return time / 720i32 * 720i32 + (n % 12i32 + 12i32) % 12i32 * 60i32 + time % 60i32 }
+    if id == "minute" { return time / 60i32 * 60i32 + (n % 60i32 + 60i32) % 60i32 }
+    if id == "am" || id == "pm" { return time % 720i32 + if id == "pm" { 720i32 } else { 0i32 } }
+    time
+}
+
+fn unit(time: i32, id: str) -> i32 { if id == "hour" { hour(time) } else { time % 60i32 } }

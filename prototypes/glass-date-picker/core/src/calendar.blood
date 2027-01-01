@@ -1,0 +1,172 @@
+namespace solsticekit
+
+fn Picker.clock_only(s: Picker, l: Layout) -> bool { s.clock_page && l.compact && s.editor == "" }
+fn Picker.grid_id(s: Picker, i: u32) -> str {
+    if s.editor == "hour" { return "hour:${i + 1u32}" }
+    if s.editor == "minute" { return "minute:${i * 5u32}" }
+    let day = s.calendar.page().at(i, s.style.monday)
+    if s.calendar.months { "month:${datepick.iso(day)}" } else { "day:${datepick.iso(day)}" }
+}
+
+fn Picker.page_title(s: Picker) -> str {
+    let d = datepick.civil(s.calendar.focus)
+    if s.calendar.months { "${d.year}" } else { "${month_name(d.month.to_u32())} ${d.year}" }
+}
+
+fn Paint.heading(mut p: Paint, s: Picker) {
+    let b = p.l.head
+    let sub = s.editor != "" || s.clock_only(p.l)
+    let pad = if b.w < 260.0 { 0.0f32 } else { 10.0f32 }
+    if sub {
+        let text = match s.editor {
+            "hour" => "Choose hour", "minute" => "Choose minutes", "quick" => "Quick dates",
+            _ => if s.range() { if s.ending { "End time" } else { "Start time" } } else { "Time" },
+        }
+        let action = box(b.right() - 44.0, b.y, 44.0, 44.0)
+        p.label(text, box(b.x + pad, b.y, b.w - 44.0 - pad, b.h), std.num.min(21.0f32 * p.z, b.w / 11.5),
+            650u32, 1.0, 0xFFFFFFu32, "left")
+        let close = if s.editor == "quick" { "Close quick dates" }
+            else if s.editor == "hour" { "Close hour choices" }
+            else if s.editor == "minute" { "Close minute choices" }
+            else { "Return to calendar" }
+        p.button_target("dismiss", action, close)
+        p.icon("xmark", action, 15.0)
+        return
+    }
+    let c = s.calendar
+    let d = datepick.civil(c.focus)
+    let title = s.page_title()
+    let pick = box(b.x, b.y, b.w - 88.0, b.h)
+    let compact = pick.w < 186.0 * p.z
+    let short = if compact && !c.months { "${month_name(d.month.to_u32(), true)} ${d.year}" } else { title.clone() }
+    let width = if c.months { 2.65f32 } else if compact { 4.96f32 } else {
+        match d.month.to_u32() {
+            1u32 => 6.6f32, 2u32 => 7.1f32, 3u32 => 5.86f32, 4u32 => 5.0f32, 5u32 => 4.93f32,
+            6u32 => 5.12f32, 7u32 => 4.68f32, 8u32 => 6.16f32, 9u32 => 8.29f32, 10u32 => 6.9f32, _ => 7.95f32,
+        }
+    }
+    let size = std.num.min(22.0f32 * p.z, (pick.w - pad - 18.0) / width)
+    let action = if c.months { "Show calendar" } else { "Choose month and year" }
+    p.button_target("months", pick, "${title}. ${action}")
+    p.label(short, box(pick.x + pad, pick.y, pick.w - pad - 14.0, pick.h), size, 660u32, 1.0, 0xFFFFFFu32, "left")
+    let arrow = box(pick.x + pad + size * width + 2.0, pick.y, 15.0, pick.h)
+    p.icon(if c.months { "chevron.up" } else { "chevron.down" }, arrow, 13.0, 0.92)
+    let arrows = box(pick.right(), b.y, 88.0, 44.0)
+    p.fill(inset(arrows, 3.0, 4.0), 22.0, 0x041222u32, 0.25)
+    for i in 0..2u32 {
+        let ahead = i == 1u32
+        let id = if ahead { "next" } else { "prev" }
+        let dir = if ahead { "Next" } else { "Previous" }
+        let unit = if c.months { "year" } else if p.l.week > 0u32 { "week" } else { "month" }
+        let r = part(arrows, i, 2u32)
+        let begin = c.focus - datepick.week_column(c.focus, s.style.monday)
+        let enabled = if c.months || p.l.week == 0u32 { c.can_turn(ahead) }
+            else if ahead { begin + 6i32 < c.high } else { begin > c.low }
+        p.button_target(id, r, "${dir} ${unit}", Mark { disabled: !enabled })
+        p.icon(if ahead { "chevron.forward" } else { "chevron.backward" }, r, 16.0, if enabled { 1.0 } else { 0.34 })
+    }
+}
+
+fn Paint.band(mut p: Paint, s: Picker) {
+    let t = s.trail
+    if t.origin == datepick.NONE { return }
+    let grid = p.l.grid
+    let w = grid.w / 7.0
+    let h = grid.h / 6.0
+    let d = std.num.min(41.0f32, std.num.min(w, h) - 6.0)
+    for i in 0..6u32 {
+        let row = i.to_f32() * 7.0
+        if t.left > row + 6.5 || t.right < row - 0.5 { continue }
+        let a = cap(t.left - row, 0.0, 6.0)
+        let b = cap(t.right - row, 0.0, 6.0)
+        let x = grid.x + (a + 0.5) * w
+        let y = grid.y + (i.to_f32() + 0.5) * h
+        let pill = box(x - d * 0.5, y - d * 0.5, d + (b - a) * w, d)
+        let appear = cap((t.right - row + 0.5) * 2.0, 0.0, 1.0) * cap((row + 6.5 - t.left) * 2.0, 0.0, 1.0)
+        p.lens("band-${i}", pill, d * 0.5, false, 0.46)
+        p.fill(pill, d * 0.5, p.accent, 0.22 * appear)
+        if t.left >= row && t.left <= row + 6.0 {
+            p.fill(box(pill.x, pill.y, d, d), d * 0.5, p.accent, 1.0)
+        }
+        if t.right >= row && t.right <= row + 6.0 {
+            p.fill(box(pill.right() - d, pill.y, d, d), d * 0.5, p.accent, 1.0)
+        }
+    }
+}
+
+fn Paint.days_grid(mut p: Paint, s: Picker) {
+    let c = s.calendar
+    let page = c.page()
+    for i in 0..7u32 {
+        let k = (i.to_i32() + if s.style.monday { 0i32 } else { 6i32 }) % 7i32
+        p.label(weekday(k, true), part(p.l.weekdays, i, 7u32), 12.5 * p.z, 600u32, 0.72)
+    }
+    p.band(s)
+    let anim = c.motion.amount()
+    for i in 0..42u32 {
+        let r = cell(p.l.grid, i, 7u32, 6u32)
+        let day = c.cell(page, i)
+        if day.date < datepick.MIN_DAY || day.date > datepick.MAX_DAY { continue }
+        let today = day.has(datepick.TODAY)
+        let inside = day.has(datepick.SELECTED)
+        // Text follows the moving cap. A jump to a new target must not
+        // place dark ink on bare glass while the pill catches up.
+        let active = s.trail.under_cap(i, r.w, r.h)
+        let ink = if active { p.dark } else { 0xFFFFFFu32 }
+        let label = date_text(day.date)
+        let name = if today { "Today. ${label}" } else { label.clone() }
+        let enabled = day.has(datepick.ENABLED)
+        p.button_target(s.grid_id(i), r, name, Mark { selected: c.draft.contains(day.date), disabled: !enabled }, "day", i)
+        let alpha = if !enabled { 0.26f32 } else if !active && !inside && day.has(datepick.OUTSIDE) { 0.48f32 } else { 1.0f32 }
+        let n = datepick.civil(day.date).day.to_i32()
+        let moved = r
+        moved.x += (1.0 - anim) * c.motion.direction * 10.0
+        p.label("${n}", moved, std.num.min(16.5f32 * p.z, r.h * 0.52),
+            if active || today { 700u32 } else { 510u32 }, alpha * (0.44 + anim * 0.56), ink)
+        if today {
+            let dot = box(r.x + r.w * 0.5 - 1.9, r.y + r.h * 0.5 + std.num.min(15.0f32, 12.0 * p.z), 3.8, 3.8)
+            p.fill(dot, 1.9, if active { p.dark } else { p.accent }, 1.0)
+        }
+    }
+}
+
+fn Paint.options(mut p: Paint, s: Picker) {
+    let c = s.calendar
+    for i in 0..12u32 {
+        let r = cell(p.l.grid, i, 3u32, 4u32)
+        let selected = false
+        let enabled = true
+        let text = ""
+        let label = ""
+        let field = ""
+        if s.editor == "hour" {
+            text = "${i + 1u32}"
+            label = if i == 0u32 { "1 hour" } else { "${text} hours" }
+            selected = i.to_i32() + 1i32 == hour(s.time())
+            field = "hours"
+        } else if s.editor == "minute" {
+            text = two(i.to_i32() * 5i32)
+            label = "${text} minutes"
+            selected = i.to_i32() * 5i32 == s.time() % 60i32
+            field = "minutes"
+        } else {
+            let unit = c.cell(c.page(), i)
+            text = month_name(i + 1u32, true)
+            label = "${month_name(i + 1u32)} ${datepick.civil(c.focus).year}"
+            selected = unit.has(datepick.SELECTED)
+            enabled = unit.has(datepick.ENABLED)
+            field = "month"
+        }
+        p.button_target(s.grid_id(i), r, label, Mark { selected, disabled: !enabled }, field, i)
+        if selected {
+            let pill = center(r, r.w - 14.0, 42.0)
+            p.lens("choice", pill, 21.0)
+            p.fill(pill, 21.0, p.accent, 0.99)
+        }
+        let alpha = if enabled { 1.0f32 } else { 0.32f32 }
+        let moved = r
+        moved.x += (1.0 - c.motion.amount()) * c.motion.direction * 8.0
+        p.label(text, moved, std.num.min(17.0f32 * p.z, r.w / 3.3), 610u32, alpha * (0.44 + c.motion.amount() * 0.56),
+            if selected { p.dark } else { 0xFFFFFFu32 })
+    }
+}

@@ -1,0 +1,158 @@
+namespace solsticekit
+
+fn grid_field(field: str) -> bool {
+    field == "day" || field == "month" || field == "hours" || field == "minutes"
+}
+
+pub fn Picker.roving(s: Picker) -> str {
+    if wheel(s.editor) && s.target(s.focus) is .Some(t) && (t.field == "hours" || t.field == "minutes") {
+        return s.focus.clone()
+    }
+    if s.editor == "hour" { return s.grid_id(hour(s.time()).to_u32() - 1u32) }
+    if s.editor == "minute" { return s.grid_id((s.time() % 60i32 / 5i32).to_u32()) }
+    s.grid_id(s.calendar.active_index())
+}
+
+fn Picker.tab(mut s: Picker, back: bool) {
+    let n = s.targets.len()
+    if n == 0u64 { return }
+    let pos = if back { 0u64 } else { n - 1u64 }
+    for i in 0..n { if s.targets[i].id == s.focus { pos = i; break } }
+    let roving = s.roving()
+    for _ in 0..n {
+        pos = (pos + if back { n - 1u64 } else { 1u64 }) % n
+        let t = s.targets[pos]
+        if t.disabled || (grid_field(t.field) && t.id != roving) { continue }
+        s.focus = t.id.clone()
+        return
+    }
+}
+
+fn Picker.move_cell(mut s: Picker, key: str, n: i32) -> str {
+    let delta = match key { "left" => -1i32, "right" => 1i32, "up" => -n, "down" => n, _ => 0i32 }
+    if delta == 0i32 && key != "home" && key != "end" { return "" }
+    if wheel(s.editor) {
+        let .Some(t) = s.target(s.focus) else { return "" }
+        let i = t.index.to_i32()
+        let next = if delta == 0i32 { i - i % n + if key == "home" { 0i32 } else { n - 1i32 } }
+            else { std.num.clamp(i + delta, 0i32, 11i32) }
+        s.focus = s.grid_id(next.to_u32())
+        return ""
+    }
+    let ok = if delta == 0i32 { s.calendar.act(.WeekEdge(key == "end"), true) }
+        else { s.calendar.act(.Move(delta), true) }
+    if ok {
+        s.focus = s.roving()
+        s.message = if s.calendar.months { s.page_title() } else { date_text(s.calendar.focus) }
+    }
+    ""
+}
+
+fn number_key(key: str) -> i32 {
+    match key {
+        "0" => 0i32, "1" => 1i32, "2" => 2i32, "3" => 3i32, "4" => 4i32,
+        "5" => 5i32, "6" => 6i32, "7" => 7i32, "8" => 8i32, "9" => 9i32, _ => -1i32,
+    }
+}
+
+fn Picker.key(mut s: Picker, key: str) -> str {
+    let id = s.focus.clone()
+    let num = number_key(key)
+    if num == -1i32 || s.last_digit != id { s.typed = -1i32 }
+    if key == "tab" || key == "backtab" { s.tab(key == "backtab"); return "" }
+    if key == "escape" { return s.back(true) }
+    if !s.calendar.opened {
+        if key == "enter" || key == "space" { return s.activate("open") }
+        return ""
+    }
+    if key == "apply" { return s.activate("apply") }
+    if key == "enter" || key == "space" {
+        return s.activate(if id == "" { s.roving() } else { id })
+    }
+    if wheel(id) {
+        let hi = if id == "hour" { 12i32 } else { 59i32 }
+        if num >= 0i32 {
+            let next = if s.typed >= 0i32 { s.typed * 10i32 + num } else { num }
+            s.last_digit = id.clone()
+            s.typed = if next == num && s.typed < 0i32 && num <= hi / 10i32 { num } else { -1i32 }
+            if next > hi || (id == "hour" && next == 0i32) { return "" }
+            return s.select_time(id, next)
+        }
+        let n = unit(s.time(), id)
+        let value = match key {
+            "up" => n + 1i32, "down" => n - 1i32, "pageup" => n + 5i32, "pagedown" => n - 5i32,
+            "home" => if id == "hour" { 1i32 } else { 0i32 }, "end" => hi,
+            "left" => { s.focus = "hour"; return "" },
+            "right" => { s.focus = "minute"; return "" },
+            _ => return "",
+        }
+        return s.select_time(id, value)
+    }
+    if id == "am" || id == "pm" {
+        if key == "up" || key == "down" || key == "left" || key == "right" {
+            s.focus = if id == "am" { "pm" } else { "am" }
+            let next = s.focus.clone()
+            return s.select_time(next, 0i32)
+        }
+    }
+    if s.editor == "" && !s.clock_page && (key == "pageup" || key == "pagedown") {
+        return s.page_by(if key == "pageup" { -1i32 } else { 1i32 }, true)
+    }
+    if s.editor != "quick" && (!s.clock_page || s.editor != "") &&
+        (id == "" || (s.target(id) is .Some(t) && grid_field(t.field))) {
+        let week = arrange(s.view).week
+        return s.move_cell(key, if s.calendar.months || s.editor != "" { 3i32 }
+            else if week > 0u32 { week.to_i32() } else { 7i32 })
+    }
+    if key == "left" || key == "right" { s.tab(key == "left") }
+    ""
+}
+
+/// Native input, the Wasm bridge and accessibility actions all enter here.
+/// Rebuild targets on a structural change before a second event in the
+/// same poll. Rendering and motion always use the host's elapsed time.
+pub fn Picker.handle(mut s: Picker, e: glasscontrols.Event) -> str {
+    let action = ""
+    if !(e is .Key(_)) && !(e is .Focus(_)) { s.typed = -1i32 }
+    match e {
+        .Cancel => s.cancel(),
+        .Suspend => { s.cancel(); s.hover = "" },
+        .Pointer(phase, point, _) => action = s.pointer(phase, point),
+        .Focus(id) => {
+            if id == "" || s.target(id) is .Some(_) {
+                if id != s.focus { s.typed = -1i32 }
+                s.focus = id.clone()
+                // Browser focus and assistive technology can enter a grid
+                // at a cell other than Meridian's current keyboard cursor.
+                if s.target(id) is .Some(t) && (t.field == "day" || t.field == "month") {
+                    let delta = t.index.to_i32() - s.calendar.active_index().to_i32()
+                    if delta != 0i32 { let _ = s.calendar.act(.Move(delta), true) }
+                }
+            }
+        },
+        .Key(key) => {
+            let busy = s.held != ""
+            s.cancel()
+            if !busy || key != "escape" { action = s.key(key) }
+        },
+        .Activate(id) => { s.cancel(); action = s.activate(id) },
+        .Set(id, value) => {
+            if wheel(id) && s.target(id) is .Some(t) && std.f32.is_finite(value) {
+                s.cancel()
+                action = s.select_time(id, cap(value, t.min, t.max).round().to_i32())
+            }
+        },
+        .Adjust(id, delta) => {
+            if wheel(id) && s.target(id) is .Some(_) {
+                s.cancel()
+                action = s.select_time(id, unit(s.time(), id) + std.num.clamp(delta, -1440i32, 1440i32))
+            }
+        },
+    }
+    if action != "" { s.revision += 1u64 }
+    if (action != "" && action != "style") || e is .Key(_) {
+        let view = s.view
+        let _ = s.frame(view, 0.0)
+    }
+    action
+}

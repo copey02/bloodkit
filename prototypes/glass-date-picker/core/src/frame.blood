@@ -1,0 +1,62 @@
+namespace solsticekit
+
+pub fn Picker.viewport(mut s: Picker, v: contextmenu.View) {
+    if s.view == v { return }
+    s.cancel()
+    s.view = v
+    s.hover = ""
+    let l = arrange(v)
+    if !l.compact { s.clock_page = false }
+    if s.editor == "quick" && !l.more { s.editor = "" }
+}
+
+pub fn Picker.configure(mut s: Picker, style: Style) {
+    let next = style.resolved()
+    if s.style != next {
+        s.cancel()
+        s.style = next
+        s.calendar.style.monday = next.monday
+        s.trail = Trail {}
+    }
+}
+
+/// Move only while a page or a selection is settling. A held finger
+/// drives the wheel directly without a display link at rest.
+pub fn Picker.frame(mut s: Picker, view: contextmenu.View, ms: f32 = 0.0, reduced: bool = false) -> glasscontrols.Frame {
+    s.viewport(view)
+    let l = arrange(view)
+    let st = s.style.resolved()
+    let snap = reduced || st.response == 0.0
+    let step = if snap { 1.0f32 } else { cap(ms, 0.0, 2000.0) / st.response }
+    let turn = s.calendar.advance(step * 198.0, snap)
+    let live = s.trail.advance(s.calendar, step, snap || s.calendar.press.dragging)
+    let dark = contextmenu.Style { accent: st.accent }.glass(contextmenu.Backdrop {}).dark_accent_ink
+    let p = Paint { l: l.clone(), z: 1.0 + (l.scale - 1.0) * 0.74, hover: s.hover.clone(), accent: st.accent,
+        dark: if dark { 0x25190Cu32 } else { 0xFFFFFFu32 } }
+    p.f.revision = s.revision
+    p.f.focus = s.focus.clone()
+    p.f.pressed = s.held.clone()
+    p.f.dragging = s.dragging || s.calendar.press.dragging
+    p.f.moving = turn || live
+    if !s.calendar.opened {
+        p.closed(s)
+    } else if l.body.w > 0.0 {
+        p.lens("calendar", l.body, st.radius, true)
+        if l.split { p.lens("inspector", l.other, st.radius, true) }
+        if l.seam.w > 0.0 { p.fill(l.seam, 0.5, 0xFFFFFFu32, 0.16) }
+        p.mode(s.range())
+        p.heading(s)
+        if s.editor == "quick" { p.shortcuts(s, true) }
+        else if s.editor != "" || s.calendar.months { p.options(s) }
+        else if s.clock_only(l) { p.time(s, center(l.grid, l.grid.w - 24.0, 156.0)) }
+        else if l.week > 0u32 { p.agenda(s) }
+        else { p.days_grid(s) }
+        p.stamps(s)
+        if !l.compact { p.time(s, l.wheel) }
+        p.actions(s)
+        if !l.more { p.shortcuts(s, false) }
+    }
+    p.ring()
+    s.targets = p.f.targets.clone()
+    move p.f
+}

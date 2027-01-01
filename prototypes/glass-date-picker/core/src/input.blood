@@ -1,0 +1,232 @@
+namespace solsticekit
+
+pub fn Picker.target(s: Picker, id: str) -> Option<glasscontrols.Target> {
+    if id == "" { return .None }
+    for t in s.targets.view_of() { if t.id == id && !t.disabled { return .Some(t.clone()) } }
+    .None
+}
+
+fn Picker.hit(s: Picker, point: contextmenu.Point) -> str {
+    for t in s.targets.view_of() { if !t.disabled && t.box.contains(point) { return t.id.clone() } }
+    ""
+}
+
+fn wheel(id: str) -> bool { id == "hour" || id == "minute" }
+
+fn Picker.cancel(mut s: Picker) {
+    if wheel(s.held) && s.dragging { s.edit_time(s.before) }
+    s.held = ""
+    s.travel = 0.0
+    s.dragging = false
+    s.calendar.reset_pointer()
+}
+
+fn Picker.back(mut s: Picker, discard: bool) -> str {
+    if s.editor != "" {
+        if s.focus != "" { s.focus = s.editor.clone() }
+        s.editor = ""
+    } else if s.clock_page {
+        s.clock_page = false
+        if s.focus != "" { s.focus = if s.ending { "end" } else { "start" } }
+    } else if s.calendar.months {
+        let _ = s.calendar.act(if discard { .Cancel } else { .ToggleMonths })
+        if s.focus != "" { s.focus = "months" }
+    } else if discard && s.calendar.opened {
+        s.restore(false)
+        s.focus = "open"
+        s.message = "Changes discarded"
+        return "cancel"
+    }
+    s.message = s.page_title()
+    "back"
+}
+
+fn Picker.select_time(mut s: Picker, id: str, value: i32) -> str {
+    s.edit_time(set_unit(s.time(), id, value))
+    s.speak_time()
+    "time"
+}
+
+fn Picker.open_wheel(mut s: Picker, id: str) {
+    s.calendar.months = false
+    s.editor = id.clone()
+    let n = unit(s.time(), id).to_u32()
+    let i = if id == "minute" { n / 5u32 } else { n - 1u32 }
+    if s.focus != "" { s.focus = s.grid_id(i) }
+    s.message = if id == "minute" { "Five-minute steps" } else { "Choose hour" }
+}
+
+fn Picker.page_by(mut s: Picker, n: i32, grid: bool) -> str {
+    if arrange(s.view).week > 0u32 && !s.calendar.months {
+        if !s.calendar.act(.Move(n * 7i32), true) { return "" }
+    } else if !s.calendar.act(.PageBy(n)) { return "" }
+    if grid { s.focus = s.grid_id(s.calendar.active_index()) }
+    s.message = s.page_title()
+    "page"
+}
+
+fn Picker.activate(mut s: Picker, id: str) -> str {
+    let .Some(t) = s.target(id) else { return "" }
+    let keyboard = s.focus != ""
+    if id == "style" { return "style" }
+    if id == "open" {
+        s.restore(true)
+        if keyboard { s.focus = s.grid_id(s.calendar.active_index()) }
+        s.message = s.summary(true)
+        return "open"
+    }
+    if id == "apply" {
+        if !s.apply() { return "" }
+        if keyboard { s.focus = "open" }
+        return "apply"
+    }
+    if id == "clear" {
+        let _ = s.calendar.act(.Clear)
+        s.ending = false
+        s.editor = ""
+        s.clock_page = false
+        if keyboard { s.focus = s.grid_id(s.calendar.active_index()) }
+        s.message = "Selection cleared"
+        return "clear"
+    }
+    if id == "back" || id == "dismiss" { return s.back(false) }
+    if id == "quick" {
+        if s.editor == "quick" { return s.back(false) }
+        s.editor = "quick"
+        s.calendar.months = false
+        s.message = "Quick dates"
+        return "quick"
+    }
+    if id == "single" || id == "range" {
+        s.mode(id == "range")
+        s.clock_page = false
+        return "mode"
+    }
+    if t.field == "preset" {
+        if !s.preset(id) { return "" }
+        s.clock_page = false
+        if keyboard && arrange(s.view).more { s.focus = "quick" }
+        return "preset"
+    }
+    if id == "months" {
+        let _ = s.calendar.act(.ToggleMonths)
+        if keyboard { s.focus = s.grid_id(s.calendar.active_index()) }
+        s.message = s.page_title()
+        return "page"
+    }
+    if id == "prev" || id == "next" {
+        return s.page_by(if id == "prev" { -1i32 } else { 1i32 }, false)
+    }
+    if t.field == "day" || t.field == "month" {
+        let d = s.calendar.page().at(t.index.to_u32(), s.style.monday)
+        if !s.calendar.act(.Choose(d)) { return "" }
+        if keyboard { s.focus = s.grid_id(s.calendar.active_index()) }
+        if t.field == "month" { s.message = s.page_title(); return "page" }
+        s.after_choice()
+        return "date"
+    }
+    if id == "start" || id == "end" {
+        if s.clock_page && s.editor == "" && s.ending == (id == "end") { return s.back(false) }
+        s.ending = id == "end"
+        s.editor = ""
+        s.calendar.months = false
+        s.clock_page = arrange(s.view).compact
+        let date = if s.ending { s.calendar.draft.end } else { s.calendar.draft.start }
+        if date != datepick.NONE && !s.calendar.pending() && datepick.first(date) != s.calendar.page().month {
+            let a = datepick.civil(s.calendar.focus)
+            let b = datepick.civil(date)
+            let _ = s.calendar.act(.PageBy((b.year - a.year) * 12i32 + b.month.to_i32() - a.month.to_i32()))
+        }
+        if keyboard && s.clock_page { s.focus = "hour" }
+        s.speak_time()
+        return "endpoint"
+    }
+    if wheel(id) {
+        if s.editor == id { return s.back(false) }
+        s.open_wheel(id)
+        return "wheel"
+    }
+    if t.field == "hours" || t.field == "minutes" {
+        let which = s.editor.clone()
+        let n = if which == "hour" { t.index.to_i32() + 1i32 } else { t.index.to_i32() * 5i32 }
+        let _ = s.back(false)
+        return s.select_time(which, n)
+    }
+    if id == "am" || id == "pm" { return s.select_time(id, 0i32) }
+    ""
+}
+
+priv fn Picker.point_date(s: Picker, id: str) -> i32 {
+    if s.target(id) is .Some(t) && t.field == "day" {
+        return s.calendar.page().at(t.index.to_u32(), s.style.monday)
+    }
+    datepick.NONE
+}
+
+priv fn Picker.scroll(mut s: Picker, point: contextmenu.Point, up: bool) -> str {
+    let id = s.held.clone()
+    let .Some(t) = s.target(id) else { s.cancel(); return "" }
+    let delta = s.origin.y - point.y
+    let step = std.num.min(42.0f32, t.box.h / 3.0)
+    let movement = cap(delta / step, -600.0, 600.0)
+    let amount = movement.round().to_i32()
+    if delta.abs() > 5.0 { s.dragging = true }
+    if s.dragging {
+        s.travel = amount.to_f32() - movement
+        s.edit_time(set_unit(s.before, id, unit(s.before, id) + amount))
+    }
+    if !up { return "" }
+    let drag = s.dragging
+    s.travel = 0.0
+    s.held = ""
+    s.dragging = false
+    if drag {
+        if s.before == s.time() { return "" }
+        s.speak_time()
+        return "time"
+    }
+    if !t.box.contains(point) { return "" }
+    let y = (point.y - t.box.y - t.box.h * 0.5) / step
+    if y.abs() < 0.5 { return s.activate(id) }
+    s.select_time(id, unit(s.time(), id) + if y < 0.0 { -1i32 } else { 1i32 })
+}
+
+fn Picker.pointer(mut s: Picker, phase: glasscontrols.Phase, point: contextmenu.Point) -> str {
+    if !point.valid() { s.cancel(); return "" }
+    let id = s.hit(point)
+    let date = s.point_date(id)
+    if phase is .Hover {
+        s.hover = id.clone()
+        if s.held == "" { let _ = s.calendar.pointer(.Hover, date, point.x, point.y, false) }
+        return ""
+    }
+    if phase is .Down {
+        s.cancel()
+        s.focus = ""
+        s.held = id.clone()
+        s.origin = point
+        s.before = s.time()
+        if date != datepick.NONE { let _ = s.calendar.pointer(.Down, date, point.x, point.y, s.view.touch) }
+        return ""
+    }
+    if s.held == "" { return "" }
+    let up = phase is .Up
+    if s.calendar.press.start != datepick.NONE {
+        let month = s.calendar.page().month
+        let old = s.calendar.draft
+        let ok = s.calendar.pointer(if up { .Up } else { .Move }, date, point.x, point.y, s.view.touch)
+        if up { s.held = "" }
+        if !ok { return "" }
+        if old == s.calendar.draft && s.calendar.page().month != month {
+            s.message = s.page_title()
+            return "page"
+        }
+        s.after_choice()
+        return "date"
+    }
+    if wheel(s.held) { return s.scroll(point, up) }
+    if !up { return "" }
+    let hit = s.held == id
+    s.held = ""
+    if hit { s.activate(id) } else { "" }
+}
