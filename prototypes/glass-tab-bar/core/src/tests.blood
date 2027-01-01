@@ -1,0 +1,269 @@
+namespace harborkit
+
+priv fn view(w: f32 = 852.0, h: f32 = 520.0) -> contextmenu.View { contextmenu.View { width: w, height: h } }
+
+priv fn sample(n: u64 = 9u64, pinned: u64 = 2u64) -> Strip {
+    let m = Model {}
+    for i in 0..n { m.tabs.push(Tab { id: "${i}", title: "Photo ${i}", pinned: i < pinned }) }
+    let s = Strip {}
+    assert(s.replace(move m))
+    if n > pinned { let _ = s.select("${pinned}") }
+    let _ = s.frame(view())
+    s
+}
+
+priv fn key(mut s: Strip, k: str) -> str { s.handle(.Key(k.clone())) }
+priv fn click(mut s: Strip, id: str) -> str { s.handle(.Activate(id.clone())) }
+priv fn point(b: contextmenu.Box, dx: f32 = 0.0) -> contextmenu.Point {
+    contextmenu.Point { x: cx(b) + dx, y: cy(b) }
+}
+
+test "duplicate IDs, pins in the tail and unknown active IDs are rejected atomically" {
+    let s = sample()
+    let prior = s.snapshot()
+    let m = prior.clone()
+    m.tabs[3].id = "2"
+    assert(!s.replace(move m))
+    m = prior.clone()
+    m.tabs[4].pinned = true
+    assert(!s.replace(move m))
+    m = prior.clone()
+    m.active = "deleted"
+    assert(!s.replace(move m))
+    assert(s.snapshot() == prior)
+    assert(!s.add(Tab { id: "1", title: "Taken" }))
+}
+
+test "new IDs avoid collisions, closing the final tab leaves an operable empty state" {
+    let s = sample(0u64)
+    assert(s.count() == 0u64 && s.active() == "")
+    assert(s.add(Tab { id: "new-1", title: "Note" }))
+    assert(key(mut s, "new") == "new" && s.active() == "new-2")
+    assert(key(mut s, "close") == "close" && s.active() == "new-1")
+    assert(key(mut s, "close") == "close" && s.active() == "")
+    let _ = s.frame(view())
+    assert(click(mut s, ":new") == "new" && s.count() == 1u64)
+}
+
+test "closing picks the next neighbor, then the last remaining one" {
+    let s = sample(5u64)
+    assert(s.request_close("0") == "close" && s.active() == "2")
+    assert(s.request_close("2") == "close" && s.active() == "3")
+    assert(s.select("4") && s.request_close("4") == "close" && s.active() == "3")
+}
+
+test "middle click on a dirty background tab never changes selection or discards without consent" {
+    let s = sample()
+    let b = s.layout.cell(1u64)
+    assert(s.set_dirty("1", true))
+    let prior = s.snapshot()
+    assert(s.handle(.Middle(point(b))) == "confirm")
+    let _ = s.frame(view())
+    assert(s.confirming() == "1" && s.focus == ":keep")
+    assert(key(mut s, "close") == "" && key(mut s, "new") == "")
+    assert(key(mut s, "enter") == "keep" && s.snapshot() == prior)
+    let _ = s.frame(view())
+    assert(s.handle(.Middle(point(b))) == "confirm")
+    let _ = s.frame(view())
+    assert(click(mut s, ":discard") == "close")
+    assert(s.active() == "2" && s.tab("1") is .None && s.count() == 8u64)
+}
+
+test "keyboard digits and wrapping navigation reveal hidden documents without reordering" {
+    let s = sample(12u64)
+    let order = s.snapshot().tabs
+    for i in 1..9u64 {
+        let _ = key(mut s, "${i}")
+        assert(s.active() == "${i - 1u64}")
+    }
+    assert(key(mut s, "9") == "select" && s.active() == "11")
+    let _ = s.frame(view(320.0))
+    assert(s.target("tab:11") is .Some(_) && s.target("tab:0") is .Some(_))
+    let _ = key(mut s, "right")
+    assert(s.active() == "0")
+    let _ = key(mut s, "left")
+    assert(s.active() == "11" && s.snapshot().tabs == order)
+}
+
+test "pinning and keyboard reorder stay within groups and preserve the active ID" {
+    let s = sample()
+    assert(key(mut s, "earlier") == "")
+    assert(key(mut s, "later") == "move" && s.index("2") == 3u64)
+    assert(s.pin("6", true) && s.index("6") == 2u64)
+    assert(!s.reorder("6", 3u64))
+    assert(s.reorder("6", 0u64) && s.pin("6", false))
+    assert(s.index("6") == 2u64 && s.active() == "2")
+    assert(s.snapshot().valid())
+}
+
+test "direct dragging displaces siblings and commits one move on release" {
+    let s = sample()
+    let a = s.layout.cell(2u64)
+    let b = s.layout.cell(3u64)
+    let version = s.revision
+    let _ = s.handle(.Pointer(.Down, point(a, -16.0), 0.0))
+    let _ = s.handle(.Pointer(.Move, point(b, -16.0), 0.2))
+    let f = s.frame(view(), 16.0)
+    assert(f.panel.dragging && f.panel.moving && s.index("2") == 2u64)
+    assert((s.slots[2].x - cx(b)).abs() < 0.01 && s.slots[3].x < cx(b) && s.slots[3].x > cx(a))
+    assert(s.handle(.Pointer(.Up, point(b, -16.0), 0.3)) == "move")
+    assert(s.revision == version + 1u64 && s.index("2") == 3u64 && s.active() == "2")
+}
+
+test "cancel, resizing and vertical drags do not commit a reorder" {
+    let s = sample()
+    let original = s.snapshot()
+    for k in 0..4u64 {
+        let _ = s.frame(view())
+        let a = point(s.layout.cell(2u64))
+        let b = point(s.layout.cell(3u64))
+        let _ = s.handle(.Pointer(.Down, a, 0.0))
+        let _ = s.handle(.Pointer(.Move, b, 0.05))
+        if k == 0u64 { let _ = s.handle(.Cancel) }
+        if k == 1u64 { let _ = s.frame(view(335.0)) }
+        if k == 2u64 { let _ = key(mut s, "escape") }
+        if k == 3u64 { b.y -= 160.0 }
+        let _ = s.handle(.Pointer(.Up, b, 0.2))
+        assert(s.snapshot() == original && !s.press.drag)
+    }
+}
+
+test "the tab switcher owns focus, changes pages and returns focus to the selected tab" {
+    let s = sample(18u64)
+    let v = view(310.0, 291.0)
+    let _ = s.frame(v)
+    assert(click(mut s, ":menu") == "menu")
+    let f = s.frame(v)
+    assert(f.pages > 1u64 && s.target("tab:2") is .None && s.focus == "pick:2")
+    assert(key(mut s, "end") == "focus")
+    let _ = s.frame(v)
+    assert(s.focus == "pick:17" && s.active() == "2")
+    assert(key(mut s, "enter") == "select")
+    let _ = s.frame(v)
+    assert(s.active() == "17" && s.focus == "tab:17" && !s.menu)
+}
+
+test "media mute acts on the playing tab and retains its dirty state" {
+    let s = sample()
+    assert(s.set_audio("2", .Playing) && s.set_dirty("2", true))
+    let _ = key(mut s, "menu")
+    let _ = s.frame(view())
+    assert(click(mut s, "audio:2") == "audio")
+    assert(s.tab("2") is .Some(t) && t.dirty && t.muted && t.playing)
+    assert(s.set_audio("2", .Silent))
+    assert(s.tab("2") is .Some(t) && !t.playing && !t.muted)
+}
+
+test "Cove retargets between compact pins and labels, settles and honors reduced motion" {
+    let s = sample()
+    let x = cx(s.layout.cell(2u64))
+    let _ = key(mut s, "1")
+    let f = s.frame(view(), 16.0)
+    assert(f.panel.moving && cx(f.panel.lenses[1].box) < x && cx(f.panel.lenses[1].box) > cx(s.layout.cell(0u64)))
+    let _ = key(mut s, "4")
+    for _ in 0..48u64 { let _ = s.frame(view(), 16.67) }
+    let g = s.frame(view())
+    assert(!g.panel.moving && (cx(g.panel.lenses[1].box) - cx(s.layout.cell(3u64))).abs() < 0.03)
+    let _ = key(mut s, "2")
+    let r = s.frame(view(), 0.0, true)
+    assert(!r.panel.moving && r.panel.lenses[1].box.w == s.layout.pin_width)
+}
+
+test "a horizontal or vertical fold never splits a tab or a popup" {
+    let s = sample(20u64)
+    for hinge in [rect(392.0, 0.0, 12.0, 710.0), rect(0.0, 392.0, 810.0, 12.0)] {
+        let v = contextmenu.View { width: 810.0, height: 710.0, hinge }
+        let _ = s.frame(v)
+        let _ = key(mut s, "menu")
+        let f = s.frame(v, 0.0, true)
+        for t in f.panel.targets.view_of() {
+            let b = t.box
+            assert(b.w >= 43.99 && b.h >= 43.99)
+            assert(b.right() <= hinge.x || b.x >= hinge.right() || b.bottom() <= hinge.y || b.y >= hinge.bottom())
+        }
+        let _ = key(mut s, "escape")
+    }
+}
+
+test "pulling beyond a single visible slot previews its hidden neighbor and commits by ID" {
+    let s = sample()
+    let v = contextmenu.View { width: 390.0, height: 700.0, touch: true }
+    let f = s.frame(v)
+    assert(f.layout.count == 1u64 && f.layout.pins == 2u64)
+    let p = point(f.layout.cell(2u64), -26.0)
+    let q = contextmenu.Point { x: p.x + 86.0, y: p.y }
+    let _ = s.handle(.Pointer(.Down, p, 0.0))
+    let _ = s.handle(.Pointer(.Move, q, 0.1))
+    assert(s.frame(v).edge_hint == "After Photo 3" && s.index("2") == 2u64)
+    let _ = s.handle(.Pointer(.Move, p, 0.2))
+    assert(s.frame(v).edge_hint == "")
+    assert(s.handle(.Pointer(.Up, q, 0.3)) == "move")
+    let g = s.frame(v)
+    assert(s.index("2") == 3u64 && g.active == "2" && g.layout.first == 3u64)
+}
+
+test "pinned tabs can be reordered without entering the document group" {
+    let s = sample()
+    let a = point(s.layout.cell(0u64))
+    let b = point(s.layout.cell(4u64))
+    let _ = s.handle(.Pointer(.Down, a, 0.0))
+    let _ = s.handle(.Pointer(.Up, b, 0.1))
+    assert(s.index("0") == 1u64 && s.model.valid())
+    assert(s.active() == "2")
+}
+
+test "an external save dismisses the corresponding warning and stale discard is harmless" {
+    let s = sample()
+    assert(s.set_dirty("2", true) && s.request_close("2") == "confirm")
+    let _ = s.frame(view())
+    assert(s.set_dirty("2", false) && !s.modal())
+    let _ = click(mut s, ":discard")
+    assert(s.count() == 9u64)
+}
+
+test "newly pinned tabs are reachable after changing pin windows" {
+    let s = sample(11u64, 6u64)
+    let v = view(320.0)
+    for i in 0..11u64 {
+        let _ = s.select("${i}")
+        let f = s.frame(v, 0.0, true)
+        assert(f.layout.pins == 2u64 && s.target("tab:${i}") is .Some(t) && t.selected)
+    }
+    assert(s.add(Tab { id: "s", title: "Sketch", pinned: true }))
+    let _ = s.frame(v)
+    assert(s.active() == "s" && s.target("tab:s") is .Some(_))
+}
+
+test "appearance changes preserve host accent, lens and ink in both transparency modes" {
+    let s = sample()
+    s.style.accent = 0xEE7332u32
+    let light = s.material(false, 0.8)
+    s.dark = true
+    let dark = s.material(false, 0.8)
+    assert(light.plate.dark_ink && !dark.plate.dark_ink)
+    assert(dark.cell.red > dark.cell.blue && light.style.accent == 0xEE7332u32)
+    assert(dark.cell.refraction > dark.plate.refraction && dark.plate.refraction > 0.0)
+    let opaque = s.material(true, 0.0)
+    assert(opaque.cell.opaque && opaque.plate.opaque && opaque.drop.opaque && opaque.plate.refraction == 0.0)
+}
+
+test "unsaved audio keeps the speaker and the full title space on a wide iPad" {
+    let s = sample()
+    let v = view(1210.0, 834.0)
+    assert(s.set_audio("2", .Playing))
+    let a = s.frame(v)
+    assert(s.set_dirty("2", true))
+    let b = s.frame(v)
+    let clean = 0.0f32
+    let dirty = 0.0f32
+    let speaker = false
+    for cmd in a.panel.ink.view_of() {
+        if cmd.text == "Photo 2" { clean = cmd.box.w }
+    }
+    for cmd in b.panel.ink.view_of() {
+        if cmd.text == "Photo 2" { dirty = cmd.box.w }
+        if cmd.text == "speaker.wave.2" { speaker = true }
+    }
+    assert(speaker && clean >= 50.0 && dirty == clean)
+    assert(s.target("tab:2") is .Some(t) && t.label == "Photo 2, unsaved changes, playing audio")
+}

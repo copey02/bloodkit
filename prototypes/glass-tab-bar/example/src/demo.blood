@@ -1,0 +1,116 @@
+namespace contactsheet
+
+/// Photos and favorite edits belong to this example, never to the tab bar.
+pub fn documents() -> harborkit.Model {
+    let m = harborkit.Model { active: "Tide" }
+    m.tabs.push(harborkit.Tab { id: "Summit", title: "Summit", icon: "mountain.2", pinned: true })
+    m.tabs.push(harborkit.Tab { id: "Stillwater", title: "Lake", icon: "photo.on.rectangle", pinned: true })
+    m.tabs.push(harborkit.Tab { id: "Tide", title: "Shore", icon: "water.waves" })
+    m.tabs.push(harborkit.Tab { id: "BlueHour", title: "Swell", icon: "water.waves", playing: true })
+    m.tabs.push(harborkit.Tab { id: "Coast", title: "Cove", icon: "sun.max", dirty: true })
+    m.tabs.push(harborkit.Tab { id: "Switchback", title: "Canyon", icon: "mountain.2" })
+    m.tabs.push(harborkit.Tab { id: "Drift", title: "Drift", icon: "water.waves" })
+    m.tabs.push(harborkit.Tab { id: "Pacific", title: "Twilight", icon: "car" })
+    m.tabs.push(harborkit.Tab { id: "River", title: "River", icon: "photo.on.rectangle" })
+    m
+}
+
+priv fn photos() -> harborkit.Strip {
+    let s = harborkit.Strip {}
+    let _ = s.replace(documents())
+    s
+}
+
+pub struct Demo {
+    pub strip: harborkit.Strip = photos()
+    pub sample: bool = true
+    liked: Set<str> = Set.new()
+    pub feedback: str = ""
+}
+
+pub fn Demo.photo(d: Demo) -> str {
+    if !d.sample { return "" }
+    let id = d.strip.active()
+    if id == "" || id.starts_with("new-") { "Coast" } else { id.clone() }
+}
+
+pub fn Demo.grade(d: Demo) -> glasscontrols.Grade {
+    if !d.sample { return glasscontrols.Grade {} }
+    let id = d.strip.active()
+    if id == "" || id.starts_with("new-") { return glasscontrols.Grade { saturation: 0.05, gain: 0.84 } }
+    glasscontrols.Grade { gain: if d.strip.dark { 0.84 } else { 1.0 } }
+}
+
+pub fn Demo.handle(mut d: Demo, e: harborkit.Event) -> str {
+    let action = d.strip.handle(e)
+    if !d.sample { return action }
+    if action == "tool:style" { return "style" }
+    let id = d.strip.active()
+    let save = e is .Key(k) && k == "save" && !d.strip.modal()
+    if action == "tool:favorite" && d.strip.tab(id) is .Some(t) {
+        let _ = d.strip.set_dirty(id, !t.dirty)
+        d.feedback = if !t.dirty { "Favorite changed, unsaved" } else { "Reverted favorite" }
+        return "favorite"
+    }
+    if (action == "tool:save" || save) && d.strip.tab(id) is .Some(t) && t.dirty {
+        // The demo's only edit is the favorite bit. Invert the saved bit
+        // on commit, keeping the visible heart stable across a save.
+        if d.liked.contains(id) { let _ = d.liked.remove(id) }
+        else { let _ = d.liked.insert(id.clone()) }
+        let _ = d.strip.set_dirty(id, false)
+        if action == "tool:save" { d.strip.focus = "tool:favorite" }
+        d.feedback = "Saved ${t.title}"
+        return "save"
+    }
+    action
+}
+
+pub fn Demo.take_announcement(mut d: Demo) -> str {
+    let notice = d.strip.take_announcement()
+    if d.feedback != "" { std.mem.take(mut d.feedback) } else { notice }
+}
+
+priv fn Demo.tools(mut d: Demo) {
+    d.strip.tools.clear()
+    let id = d.strip.active()
+    if d.strip.tab(id) is .Some(t) {
+        let liked = d.liked.contains(id) != t.dirty
+        d.strip.tools.push(harborkit.Tool { id: "favorite", label: if liked { "Remove favorite" } else { "Favorite photo" },
+            icon: if liked { "heart.fill" } else { "heart" }, selected: liked })
+        if t.dirty { d.strip.tools.push(harborkit.Tool { id: "save", label: "Save changes", icon: "checkmark" }) }
+    }
+    d.strip.tools.push(harborkit.Tool { id: "style", label: "Customize glass", icon: "slider.horizontal.3" })
+}
+
+priv fn title(id: str, fallback: str) -> str {
+    match id {
+        "Tide" => "North Shore", "Summit" => "High Sierra", "Stillwater" => "Stillwater",
+        "BlueHour" => "Blue Hour", "Coast" => "Golden Cove", "Switchback" => "Switchback",
+        "Drift" => "Sea Nettle", "Pacific" => "Pacific Drive", "River" => "Kingfisher",
+        _ => fallback.clone(),
+    }
+}
+
+priv fn subtitle(id: str) -> str {
+    match id {
+        "Tide" => "Oʻahu, Hawaiʻi", "Summit" => "Eastern Sierra, California", "Stillwater" => "Alberta, Canada",
+        "BlueHour" => "Big Sur, California", "Coast" => "Ligurian Sea, Italy", "Switchback" => "Moab, Utah",
+        "Drift" => "Monterey Bay, California", "Pacific" => "Malibu, California", "River" => "Douro Valley, Portugal",
+        _ => "New study",
+    }
+}
+
+pub fn Demo.frame(mut d: Demo, v: contextmenu.View, ms: f32, reduced: bool) -> harborkit.Frame {
+    if d.sample { d.tools() }
+    let f = d.strip.frame(v, ms, reduced)
+    let b = f.layout.caption
+    if !d.sample || d.strip.modal() || f.edge_hint != "" || b.w <= 0.0 { return f }
+    let id = f.active
+    let heading = if d.strip.tab(id) is .Some(t) { title(id, t.title) } else { "No open tabs" }
+    let place = if id == "" { "Open a new tab with +" } else { subtitle(id) }
+    let size = std.num.min(36.0f32, std.num.max(18.0f32, b.w * 0.148))
+    let y = b.y + 24.0
+    f.text(heading, harborkit.rect(b.x, y - 21.0, b.w, 42.0), size, 665u32)
+    f.text(place, harborkit.rect(b.x + 1.0, y + size * 0.5 + 2.0, b.w - 1.0, 22.0), 14.0, 520u32)
+    f
+}

@@ -1,0 +1,239 @@
+namespace harborkit
+
+@derive(Eq, std.Json)
+pub struct Tab {
+    pub id: str
+    pub title: str
+    pub icon: str = "doc"
+    pub pinned: bool = false
+    pub dirty: bool = false
+    pub playing: bool = false
+    pub muted: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub tabs: Vec<Tab> = Vec.new()
+    pub active: str = ""
+}
+
+/// Optional workspace actions. The host receives the tool ID on activation.
+@derive(Eq)
+pub struct Tool {
+    pub id: str
+    pub label: str
+    pub icon: str
+    pub selected: bool = false
+}
+
+fn Tab.valid(t: Tab) -> bool {
+    t.id != "" && t.id.trim() == t.id && t.title.trim() != "" && !t.title.contains("\n") && !t.title.contains("\r")
+}
+
+/// A pinned prefix gives each group an independent reordering range.
+pub fn Model.valid(m: Model) -> bool {
+    let keys: Set<str> = Set.new()
+    let ordinary = false
+    for t in m.tabs.view_of() {
+        if !t.valid() || !keys.insert(t.id.clone()) || (ordinary && t.pinned) { return false }
+        if !t.pinned { ordinary = true }
+    }
+    m.active == "" || keys.contains(m.active)
+}
+
+@derive(Eq)
+pub struct Strip {
+    pub style: Style = Style {}
+    pub tools: Vec<Tool> = Vec.new()
+    pub dark: bool = false
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub focus: str = ""
+    pub revision: u64 = 0u64
+    model: Model = Model {}
+    serial: u64 = 0u64
+    pins: u64 = 0u64
+    first: u64 = 0u64
+    pin_start: u64 = 0u64
+    layout: Layout = Layout {}
+    focus_visible: bool = false
+    hover: str = ""
+    targets: Vec<glasscontrols.Target> = Vec.new()
+    press: Press = Press {}
+    menu: bool = false
+    page: u64 = 0u64
+    rows: u64 = 1u64
+    pending: str = ""
+    notice: str = ""
+    panel: floatpanel.Panel = floatpanel.Panel {}
+    bar: tabbar.Bar = tabbar.Bar.new(0u32, 0u32)
+    slots: Vec<Offset> = Vec.new()
+}
+
+pub fn Strip.snapshot(s: Strip) -> Model { s.model.clone() }
+pub fn Strip.active(s: Strip) -> str { s.model.active.clone() }
+pub fn Strip.count(s: Strip) -> u64 { s.model.tabs.len() }
+pub fn Strip.confirming(s: Strip) -> str { s.pending.clone() }
+pub fn Strip.modal(s: Strip) -> bool { s.menu || s.pending != "" }
+pub fn Strip.take_announcement(mut s: Strip) -> str { std.mem.take(mut s.notice) }
+
+fn Strip.index(s: Strip, id: str) -> u64 {
+    for i in 0..s.count() {
+        if s.model.tabs[i].id == id { return i }
+    }
+    s.count()
+}
+
+pub fn Strip.tab(s: Strip, id: str) -> Option<Tab> {
+    let i = s.index(id)
+    if i < s.count() { .Some(s.model.tabs[i].clone()) } else { .None }
+}
+
+/// Invalid replacements leave focus, the current order and capture intact.
+pub fn Strip.replace(mut s: Strip, move model: Model) -> bool {
+    if !model.valid() { return false }
+    if model.tabs.len() != 0u64 && model.active == "" { model.active = model.tabs[0].id.clone() }
+    let n = 0u64
+    for t in model.tabs.view_of() {
+        if !t.pinned { break }
+        n += 1u64
+    }
+    let style = s.style
+    let dark = s.dark
+    let serial = s.serial
+    let revision = s.revision + 1u64
+    let tools = std.mem.take(mut s.tools)
+    s = Strip { model: move model, pins: n, style, dark, serial, revision, tools: move tools }
+    true
+}
+
+pub fn Strip.add(mut s: Strip, move t: Tab) -> bool {
+    if !t.valid() || s.index(t.id) != s.count() || s.pending != "" { return false }
+    s.dismiss()
+    s.model.active = t.id.clone()
+    s.notice = "Opened ${t.title}"
+    let pin = t.pinned
+    s.model.tabs.push(move t)
+    if pin {
+        s.relocate(s.count() - 1u64, s.pins)
+        s.pins += 1u64
+    }
+    s.revision += 1u64
+    true
+}
+
+fn Strip.new_tab(mut s: Strip) -> str {
+    s.serial += 1u64
+    while s.index("new-${s.serial}") < s.count() { s.serial += 1u64 }
+    let t = Tab { id: "new-${s.serial}", title: "Untitled ${s.serial}" }
+    if !s.add(move t) { return "" }
+    s.focus = "tab:${s.model.active}"
+    "new"
+}
+
+pub fn Strip.select(mut s: Strip, id: str) -> bool {
+    let i = s.index(id)
+    if i >= s.count() || s.pending != "" { return false }
+    let key = id.clone()
+    s.dismiss()
+    if s.model.active == key { return false }
+    s.model.active = move key
+    s.notice = "${s.model.tabs[i].title}, selected"
+    s.revision += 1u64
+    true
+}
+
+pub fn Strip.set_dirty(mut s: Strip, id: str, dirty: bool) -> bool {
+    let i = s.index(id)
+    if i >= s.count() || s.model.tabs[i].dirty == dirty { return false }
+    if !dirty && id == s.pending { s.dismiss() }
+    s.model.tabs[i].dirty = dirty
+    s.revision += 1u64
+    true
+}
+
+@derive(Copy, Eq)
+pub enum Audio { Silent, Playing, Muted }
+
+/// The indicator reflects host audio. A mute request also returns the new
+/// state in the model so a player can apply it to the right document.
+pub fn Strip.set_audio(mut s: Strip, id: str, audio: Audio) -> bool {
+    let playing = !(audio is .Silent)
+    let muted = audio is .Muted
+    let i = s.index(id)
+    if i >= s.count() || (s.model.tabs[i].playing == playing && s.model.tabs[i].muted == muted) { return false }
+    s.model.tabs[i].playing = playing
+    s.model.tabs[i].muted = muted
+    s.revision += 1u64
+    true
+}
+
+fn Strip.relocate(mut s: Strip, from: u64, to: u64) {
+    if from == to { return }
+    let held = s.model.tabs[from].clone()
+    let at = from
+    while at != to {
+        let next = if at < to { at + 1u64 } else { at - 1u64 }
+        s.model.tabs[at] = s.model.tabs[next].clone()
+        at = next
+    }
+    s.model.tabs[to] = move held
+}
+
+fn Strip.moved(mut s: Strip, to: u64) {
+    s.revision += 1u64
+    s.notice = "${s.model.tabs[to].title}, position ${to + 1u64} of ${s.count()}"
+    if s.menu { s.page = to / s.rows }
+}
+
+pub fn Strip.reorder(mut s: Strip, id: str, to: u64) -> bool {
+    let from = s.index(id)
+    if s.pending != "" || from == to || from >= s.count() || to >= s.count() || (from < s.pins) != (to < s.pins) {
+        return false
+    }
+    s.cancel()
+    s.relocate(from, to)
+    s.moved(to)
+    true
+}
+
+pub fn Strip.pin(mut s: Strip, id: str, pinned: bool) -> bool {
+    let i = s.index(id)
+    if s.pending != "" || i == s.count() || s.model.tabs[i].pinned == pinned { return false }
+    s.cancel()
+    if !pinned { s.pins -= 1u64 }
+    let to = s.pins
+    s.relocate(i, to)
+    s.model.tabs[to].pinned = pinned
+    if pinned { s.pins += 1u64 }
+    s.moved(to)
+    let state = if pinned { "Pinned" } else { "Unpinned" }
+    s.notice = "${state} ${s.model.tabs[to].title}"
+    true
+}
+
+fn Strip.remove(mut s: Strip, i: u64) -> str {
+    if i >= s.count() { return "" }
+    let t = s.model.tabs.remove(i) ?? return ""
+    if t.pinned { s.pins -= 1u64 }
+    if s.model.active == t.id {
+        s.model.active = if s.count() == 0u64 { "" } else { s.model.tabs[std.num.min(i, s.count() - 1u64)].id.clone() }
+    }
+    s.dismiss()
+    s.focus = if s.count() == 0u64 { ":new" } else { "tab:${s.model.active}" }
+    s.notice = "Closed ${t.title}"
+    s.revision += 1u64
+    "close"
+}
+
+/// Every close path, including middle click on a background tab, uses this
+/// guard. Confirmation binds to a stable document ID, never to a slot.
+pub fn Strip.request_close(mut s: Strip, id: str) -> str {
+    let i = s.index(id)
+    if i >= s.count() || s.pending != "" { return "" }
+    if !s.model.tabs[i].dirty { return s.remove(i) }
+    s.cancel()
+    s.pending = id.clone()
+    s.focus = ":keep"
+    s.notice = "${s.model.tabs[i].title} has unsaved changes"
+    "confirm"
+}

@@ -1,0 +1,63 @@
+namespace harbor
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u32() }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let now = app.now()
+    app.title("Harbor")
+    app.on_background(.Input(.Suspend))
+    if !win.settings {
+        app.shortcut("t", bloodkit.MOD_CMD, "New Tab", .Input(.Key("new")))
+        app.shortcut("w", bloodkit.MOD_CMD, "Close Tab", .Input(.Key("close")))
+        app.shortcut("s", bloodkit.MOD_CMD, "Save Changes", .Input(.Key("save")))
+        app.shortcut("g", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Customize Glass", .Input(.Key("style")))
+        for n in 1..10u64 {
+            let item = if n == 9u64 { "Last Tab" } else { "Tab ${n}" }
+            app.shortcut("${n}", bloodkit.MOD_CMD, item, .Input(.Key("${n}")))
+        }
+    }
+    let color = win.color
+    win.demo.strip.dark = !app.is_light_mode()
+    win.demo.strip.style.accent = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b)
+    let events = app.take_panel_events()
+    let changed = false
+    app.page("workspace", if env.touch { "" } else { "Harbor" }) { p =>
+        p.canvas("print", 0.0, "Photo workspace") { cv =>
+            let view = env.view(cv.width, cv.height)
+            changed = win.demo.strip.view != view
+            let f = win.present(view, now, env.reduced)
+            let file = win.demo.photo()
+            cv.panel_photo(std.path.join(data.media, "${file}.jpg"), glasscontrols.rect(0.0, 0.0, cv.width, cv.height), win.demo.strip.dark)
+            let shade = std.num.max(0.0f32, f.layout.caption.y - 96.0)
+            cv.glass_controls("workspace", bloodkit.GlintPanel {
+                frame: std.mem.replace(mut f.panel, glasscontrols.Frame {}), style: win.demo.strip.style,
+                grade: win.demo.grade(), dark: win.demo.strip.dark, lift: f.lift, shade, blocked: win.settings
+            }) { event => .Input(event.clone()) }
+        }
+    }
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events, changed)) }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("width", "Strip width", mut win.demo.strip.style.width, 240.0, 1280.0)
+                    s.slider("tab", "Tab width", mut win.demo.strip.style.tab, 112.0, 220.0)
+                    s.slider("radius", "Corner radius", mut win.demo.strip.style.radius, 12.0, 32.0)
+                    s.slider("bend", "Refraction", mut win.demo.strip.style.refraction, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.demo.strip.style.blur, 0.0, 24.0)
+                    s.slider("tint", "Tint", mut win.demo.strip.style.tint, 0.0, 0.8)
+                    s.slider("liquid", "Stretch", mut win.demo.strip.style.liquid, 0.0, 1.0)
+                    s.color_picker("accent", "Accent", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}
