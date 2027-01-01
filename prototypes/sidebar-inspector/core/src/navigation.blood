@@ -1,0 +1,110 @@
+namespace sidebar
+
+/// Paging keeps every action reachable in short windows and with large type.
+fn Frame.pager(mut f: Frame, body: contextmenu.Box, page: u64, total: u64, prefix: str, interactive: bool) {
+    let y = body.bottom() - 54.0
+    let name = if prefix == "info-" { "details" } else { "destinations" }
+    let prev = rect(body.x + 11.0, y, 44.0, 44.0)
+    let next = rect(body.right() - 55.0, y, 44.0, 44.0)
+    if page > 0u64 {
+        f.icon("chevron.backward", mid_x(prev), mid_y(prev), 15.0)
+        if interactive { f.hit("${prefix}earlier", prev, "Previous ${name}") }
+    }
+    if page + 1u64 < total {
+        f.icon("chevron.forward", mid_x(next), mid_y(next), 15.0)
+        if interactive { f.hit("${prefix}later", next, "More ${name}") }
+    }
+    if prefix != "info-" || !f.layout.action {
+        f.text("${page + 1u64} of ${total}", prev.right(), mid_y(prev), next.x - prev.right(), 13.0, 550u32, 0.85, "center")
+    }
+}
+
+priv fn Frame.entry(mut f: Frame, section: Section, e: Entry, b: contextmenu.Box, st: Style, interactive: bool) {
+    let cy = mid_y(b)
+    let s = f.layout.scale
+    let active = false
+    if e.item >= 0i32 { active = section.items[e.item.to_u64()].id == f.selected }
+    if f.hover == e.key && !active && !e.disabled {
+        f.fill(rect(b.x, b.y + 2.0, b.w, b.h - 4.0), smaller(st.radius - 10.0, b.h * 0.5 - 2.0), 0.095)
+    }
+    if e.item < 0i32 {
+        f.text(section.title, b.x + 13.0, cy, b.w - 49.0, 13.0 * s, 640u32, 0.84)
+        f.icon(if section.collapsed { "chevron.forward" } else { "chevron.down" }, b.right() - 21.0, cy, 12.0, 0.83)
+        let status = if section.collapsed { "Collapsed" } else { "Expanded" }
+        if interactive { f.hit(e.key, b, section.title, "section", !section.collapsed, status) }
+        return
+    }
+    let row = section.items[e.item.to_u64()]
+    let alpha = if e.disabled { 0.48f32 } else { 1.0f32 }
+    let left = b.x + 14.0
+    if row.symbol != "" {
+        f.icon(row.symbol, b.x + 23.0, cy, 17.0 * smaller(1.23, s), alpha)
+        left = b.x + 44.0 + 6.0 * (s - 1.0)
+    }
+    let end = b.right() - 13.0
+    let label = row.title.clone()
+    if row.unread > 0u32 {
+        let digits = if row.unread > 99u32 { "99+" } else { "${row.unread}" }
+        let w = if row.unread > 99u32 { 36.0f32 } else if row.unread > 9u32 { 28.0f32 } else { 22.0f32 }
+        end = end - w
+        f.fill(rect(end, cy - 10.5, w, 21.0), 10.5, 1.0, st.accent)
+        let color = contextmenu.Style { accent: st.accent }.glass(contextmenu.Backdrop {}).dark_accent_ink
+        f.ink.push(Ink { kind: "text", box: rect(end, cy - 10.5, w, 21.0), text: digits.clone(), size: 12.0,
+            color: if color { 0x121318u32 } else { 0xFFFFFFu32 }, weight: 680u32, align: "center" })
+        label.push(", ${row.unread} unread")
+        end = end - 6.0
+    }
+    f.text(row.title, left, cy, end - left, 15.0 * s, if active { 660u32 } else { 510u32 }, alpha)
+    if !e.disabled && interactive { f.hit(e.key, b, label, "item", active) }
+}
+
+fn Control.navigation(mut c: Control, mut f: Frame, list: [Entry], dt: f32, snap: bool) {
+    let l = f.layout.clone()
+    let st = c.style.resolved()
+    let b = l.sidebar
+    let visible = c.side && f.modal != "info"
+    let interactive = visible && c.motion.nav.x >= 0.995
+    if c.motion.nav.x <= 0.0 && !visible { c.motion.marked = false; return }
+    f.plate("sidebar", b, st.radius)
+    let close = rect(b.right() - 56.0, b.y + 7.0, 44.0, 44.0)
+    f.text(c.model.navigation.title, b.x + 22.0, mid_y(close), b.w - 80.0, 22.0 * smaller(1.22, l.scale), 690u32)
+    f.icon(if l.compact { "xmark" } else { "sidebar.left" }, mid_x(close), mid_y(close), 18.0)
+    if interactive { f.hit("toggle", close, "Hide sidebar", "toggle", true) }
+    let start = c.page * l.per_page
+    let end = std.num.min(start + l.per_page, list.len())
+    let marker = contextmenu.Box {}
+    for i in start..end {
+        let e = list[i]
+        if e.item >= 0i32 && e.key == "item-${c.model.selected}" { marker = l.row(i - start) }
+    }
+    if marker.w > 0.0 {
+        let reset = snap || !c.motion.marked || c.tracking()
+        let x = marker.x - b.x
+        let y = marker.y - b.y
+        if c.motion.x.step(x, dt, 31.0, reset) { f.moving = true }
+        if c.motion.y.step(y, dt, 31.0, reset) { f.moving = true }
+        // The active row can move up when an earlier group collapses.
+        // Keep both axes inside the newly measured list during retargeting.
+        let last = l.row(l.per_page - 1u64)
+        if c.motion.y.x > last.y - b.y { c.motion.y = Spring { x: last.y - b.y } }
+        if c.motion.x.x > last.x - b.x { c.motion.x = Spring { x: last.x - b.x } }
+        let tension = smaller(1.0, c.motion.y.speed.abs() / 2000.0)
+        let stretch = tension * 3.0
+        let pill = rect(b.x + c.motion.x.x, b.y + c.motion.y.x + 2.0 - stretch,
+            marker.w, marker.h - 4.0 + 2.0 * stretch)
+        f.plate("selection", pill, st.radius - 10.0, true, 0.26 + tension * 0.65)
+    }
+    c.motion.marked = marker.w > 0.0
+    for i in start..end {
+        let e = list[i]
+        f.entry(c.model.navigation.sections[e.section], e, l.row(i - start), st, interactive)
+    }
+    if l.pages > 1u64 { f.pager(b, c.page, l.pages, "", interactive) }
+    if l.grip.w > 0.0 && interactive {
+        let active = c.hover == "width" || c.holding(.Width) || c.focus == "width"
+        let w = if active { 3.5f32 } else { 2.5f32 }
+        f.fill(rect(b.right() - 5.5 - w * 0.5, mid_y(l.grip) - 16.0, w, 32.0), w * 0.5,
+            if active { 0.95 } else { 0.46 })
+        f.hit("width", l.grip, "Sidebar width", "slider", false, "${b.w.round().to_u32()} points")
+    }
+}

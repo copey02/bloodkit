@@ -1,0 +1,89 @@
+namespace vantage
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub gallery: gallery.Gallery = gallery.Gallery.demo()
+    pub settings: bool = false
+    pub saved: sidebar.Style = sidebar.Style {}
+    pub color: bloodkit.Color = bloodkit.Color.hex(0xFFAC6Bu32, 1.0)
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(sidebar.Event), Events(Vec<sidebar.Event>, bool), Close, Discard, Reset, Copy, ClearNotice }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> sidebar.Frame {
+    w.gallery.viewport(v)
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        if w.scene == "inspector" { w.gallery.control.info = true }
+        if w.scene == "sidebar" { w.gallery.control.side = true; w.gallery.control.info = false }
+        if w.scene == "closed" { w.gallery.control.side = false; w.gallery.control.info = false }
+        if w.scene == "coast" { let _ = w.gallery.handle(.Select("coast")) }
+        if w.scene == "road" { let _ = w.gallery.handle(.Select("road")) }
+        if w.scene == "wide" { w.gallery.control.style.width = 324.0 }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // An idle display link can be asleep for minutes. Start a new spring
+    // from the event that woke it, not from the last idle frame.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.gallery.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.receive(mut win: Win, event: sidebar.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    let action = win.gallery.handle(event)
+    if action == "tool-style" {
+        let _ = win.gallery.handle(.Cancel)
+        win.saved = win.gallery.control.style
+        win.settings = true
+    } else if action == "action" {
+        fx.copy_text(win.gallery.palette())
+        fx.announce("Palette copied")
+        win.gallery.copy_feedback(true)
+        fx.after("copied", 1500u32, .ClearNotice)
+    } else if action != "" {
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .ClearNotice => win.gallery.copy_feedback(false),
+        .Close => win.settings = false,
+        .Discard => {
+            win.gallery.control.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.gallery.control.style = sidebar.Style {}
+            win.color = bloodkit.Color.hex(win.gallery.control.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.gallery.control.style.literal()); fx.announce("Blood style copied") },
+    }
+}

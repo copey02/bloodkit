@@ -1,0 +1,176 @@
+namespace sidebar
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w, h }
+}
+
+fn mid_x(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+fn mid_y(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+fn smaller(x: f32, y: f32) -> f32 { std.num.min(x, y) }
+fn larger(x: f32, y: f32) -> f32 { std.num.max(x, y) }
+
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub backdrop: contextmenu.Box = contextmenu.Box {}
+    pub leading: contextmenu.Box = contextmenu.Box {}
+    pub viewer: contextmenu.Box = contextmenu.Box {}
+    pub sidebar: contextmenu.Box = contextmenu.Box {}
+    pub inspector: contextmenu.Box = contextmenu.Box {}
+    pub grip: contextmenu.Box = contextmenu.Box {}
+    pub compact: bool = false
+    pub split: bool = false
+    pub overlay: bool = false
+    pub scale: f32 = 1.0
+    pub step: f32 = 46.0
+    pub max_width: f32 = 356.0
+    pub per_page: u64 = 1u64
+    pub pages: u64 = 1u64
+    pub columns: u64 = 1u64
+    pub field_rows: u64 = 1u64
+    pub field_pages: u64 = 1u64
+    pub title_block: bool = false
+    pub palette: bool = false
+    pub action: bool = false
+}
+
+@derive(Eq)
+struct Entry {
+    section: u64
+    item: i32 = -1i32
+    key: str
+    disabled: bool = false
+}
+
+fn Navigation.entries(n: Navigation) -> Vec<Entry> {
+    let entries = Vec.new<Entry>()
+    for i in 0..n.sections.len() {
+        let s = n.sections[i]
+        entries.push(Entry { section: i, key: "section-${s.id}" })
+        if s.collapsed { continue }
+        for j in 0..s.items.len() {
+            let row = s.items[j]
+            entries.push(Entry { section: i, item: j.to_i32(), key: "item-${row.id}",
+                disabled: row.disabled || row.id == "" })
+        }
+    }
+    entries
+}
+
+fn Control.reveal(mut c: Control, key: str) {
+    let list = c.model.navigation.entries()
+    for i in 0..list.len() {
+        if list[i].key == key { c.page = i / c.layout.per_page; return }
+    }
+}
+
+fn Layout.row(l: Layout, slot: u64) -> contextmenu.Box {
+    let b = l.sidebar
+    let rows = l.per_page / l.columns
+    let w = (b.w - 20.0) / l.columns.to_f32()
+    rect(b.x + 10.0 + (slot / rows).to_f32() * w, b.y + 56.0 + (slot % rows).to_f32() * l.step, w, l.step)
+}
+
+fn Layout.measure_info(mut l: Layout, detail: Inspector) {
+    let v = l.viewer
+    let w = smaller(v.w, 242.0 + (l.scale - 1.0) * 110.0)
+    let top = if l.overlay { v.y } else { v.y + 60.0 }
+    let room = v.bottom() - top
+    if room < 150.0 || w < 176.0 { return }
+    let line = 31.0 * l.scale
+    let count = detail.fields.len()
+    // Keep commands reachable when fields paginate. The page arrows and
+    // the action can share the footer, including in a landscape drawer.
+    let first = if count > 0u64 { line } else { 0.0f32 }
+    l.action = detail.action != "" && room >= 62.0 + first + 56.0
+    let footer = if l.action { 56.0f32 } else if count > 1u64 { 46.0f32 } else { 0.0f32 }
+    let title = 68.0 + 48.0 * l.scale
+    l.title_block = detail.title != "" && room >= title + first + footer
+    let head = if l.title_block { title } else { 62.0f32 }
+    let remain = room - head
+    if l.action { remain = remain - 56.0 }
+    let fields = count.to_f32() * line
+    l.palette = detail.colors.len() > 0u64 && remain >= fields + 44.0
+    if l.palette { remain = remain - 44.0 }
+    if !l.action && count > 1u64 && fields > remain { remain = remain - 46.0 }
+    l.field_rows = std.num.max(1u64, larger(0.0, remain / line).to_u64())
+    l.field_pages = std.num.max(1u64, (count + l.field_rows - 1u64) / l.field_rows)
+    let h = head + std.num.min(count, l.field_rows).to_f32() * line
+    if !l.action && l.field_pages > 1u64 { h = h + 46.0 }
+    if l.action { h = h + 56.0 }
+    if l.palette { h = h + 44.0 }
+    l.inspector = rect(v.right() - w, top, w, smaller(h, room))
+}
+
+/// Coordinates are relative to the host canvas's leading edge. A hinge
+/// divides the navigation and the content even when the crease is horizontal.
+fn Control.measure(c: Control, count: u64) -> Layout {
+    let v = c.view
+    let a = v.lane(contextmenu.Point {})
+    let b = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let p = if smaller(v.width, v.height) < 500.0 { 3.0f32 } else { 9.0f32 }
+    let nav = rect(a.x + p, a.y + p, a.w - 2.0*p, a.h - 2.0*p)
+    let view = rect(b.x + p, b.y + p, b.w - 2.0*p, b.h - 2.0*p)
+    let split = a != b
+    let compact = !split && (v.width < 636.0 || (v.touch && smaller(v.width, v.height) < 520.0))
+    let scale = clamp(v.scale, 1.0, 1.42, 1.0)
+    let step = 46.0 + 24.0 * (scale - 1.0)
+    // Shift one continuous photograph towards the content pane. Rendering
+    // two independent cover crops would repeat the subject at the crease.
+    let photo = rect(0.0, 0.0, v.width, v.height)
+    if split {
+        if b.x > a.x { photo.w = photo.w + b.x * 0.64 }
+        else { photo.h = photo.h + b.y * 0.68 }
+    }
+    let l = Layout { backdrop: photo, leading: nav, viewer: view, compact, split, scale, step,
+        overlay: split || compact || view.h < 420.0 }
+    if nav.w < 176.0 || nav.h < 160.0 { return l }
+    let style = c.style.resolved()
+    let cap = if split || compact { nav.w } else { smaller(356.0, nav.w - 252.0) }
+    l.max_width = larger(204.0, smaller(356.0, cap))
+    let want = style.width
+    if compact { want = larger(290.0, smaller(340.0, nav.w * 0.82)) }
+    if split { want = larger(276.0, smaller(nav.w, style.width + 60.0)) }
+    let w = smaller(nav.w, smaller(want, l.max_width))
+    let room = nav.h - 68.0
+    if count.to_f32() * step > room && (split || compact) && nav.w >= 462.0 {
+        l.columns = 2u64
+        w = smaller(586.0, nav.w)
+    }
+    let need = (count + l.columns - 1u64) / l.columns
+    let pages = need.to_f32() * step > room
+    if pages { room = room - 46.0 }
+    l.step = smaller(step, larger(44.0, room))
+    let rows = std.num.max(1u64, std.num.min(need, (room / l.step).to_u64()))
+    l.per_page = rows * l.columns
+    l.pages = std.num.max(1u64, (count + l.per_page - 1u64) / l.per_page)
+    let h = smaller(nav.h, 68.0 + rows.to_f32() * l.step + (if l.pages > 1u64 { 46.0f32 } else { 0.0f32 }))
+    let x = if split { mid_x(nav) - w * 0.5 } else { nav.x }
+    let y = if split { mid_y(nav) - h * 0.5 } else { nav.y }
+    l.sidebar = rect(x, y, w, h)
+    if !split && !compact {
+        l.grip = rect(x + w - 10.0, y + 50.0, 44.0, h - 62.0)
+        if c.side {
+            l.viewer.x = l.grip.right() + 4.0
+            l.viewer.w = view.right() - l.viewer.x
+            if l.viewer.w < 312.0 { l.overlay = true }
+        }
+    }
+    if c.model.details is .Some(detail) { l.measure_info(detail) }
+    l
+}
+
+pub fn Control.viewport(mut c: Control, v: contextmenu.View) {
+    if c.view == v { return }
+    c.cancel()
+    c.view = v
+    c.hover = ""
+    let l = c.measure(c.model.navigation.entries().len())
+    if !c.motion.ready || c.layout.compact != l.compact || c.layout.split != l.split {
+        c.side = l.split || (!l.compact && c.wide_open)
+        c.info = false
+        c.focus = ""
+    }
+    c.layout = move l
+    c.motion.ready = false
+    c.reveal(if c.focus == "" { "item-${c.model.selected}" } else { c.focus.clone() })
+}

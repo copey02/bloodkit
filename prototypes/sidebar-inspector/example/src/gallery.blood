@@ -1,0 +1,186 @@
+namespace gallery
+
+/// The example keeps its collection filters outside the sidebar package.
+struct Photo {
+    file: str
+    title: str
+    place: str
+    album: str
+    kb: u32
+    palette: [u32; 6]
+    focal_x: f32 = 0.5
+    focal_y: f32 = 0.51
+    favorite: bool = false
+    shared: bool = false
+}
+
+fn library() -> Vec<Photo> {
+    let a = Vec.new<Photo>()
+    a.push(Photo { file: "Stillwater", title: "Stillwater", place: "Dolomites, Italy", album: "Alpine", kb: 570u32, focal_x: 0.59,
+        palette: [0x152120u32, 0x334951u32, 0x5A5F67u32, 0xA9A9B8u32, 0xDAA7A8u32, 0xA26B5Fu32] })
+    a.push(Photo { file: "Tide", title: "High Tide", place: "Black Sand Beach", album: "Coast", kb: 770u32, focal_x: 0.47, focal_y: 0.31,
+        favorite: true, shared: true,
+        palette: [0x23272Bu32, 0x45515Au32, 0x0C615Cu32, 0x168A73u32, 0x609398u32, 0xAABDC9u32] })
+    a.push(Photo { file: "Switchback", title: "Switchback", place: "Utah, USA", album: "Road Trips", kb: 521u32, focal_x: 0.57, focal_y: 0.60,
+        palette: [0x22120Eu32, 0x592819u32, 0x9D4F2Au32, 0xB2582Cu32, 0xDA8E5Fu32, 0xF7C89Au32] })
+    a.push(Photo { file: "BlueHour", title: "Blue Hour", place: "South Iceland", album: "Alpine", kb: 651u32, focal_x: 0.45, focal_y: 0.65,
+        shared: true, palette: [0x0C1B2Fu32, 0x142F53u32, 0x224776u32, 0x28619Bu32, 0x4D8AD0u32, 0xA07A9Du32] })
+    a.push(Photo { file: "Pacific", title: "Pacific Run", place: "California, USA", album: "Road Trips", kb: 410u32,
+        favorite: true, palette: [0x171519u32, 0x29314Eu32, 0x533A54u32, 0x9E4D5Bu32, 0xCE462Eu32, 0xF3993Bu32] })
+    move a
+}
+
+fn navigation() -> sidebar.Navigation {
+    let nav = sidebar.Navigation { title: "Photos" }
+    let group = sidebar.Section { id: "library", title: "Library" }
+    group.items.push(sidebar.Item { id: "all", title: "All Photos", symbol: "photo.on.rectangle" })
+    group.items.push(sidebar.Item { id: "favorites", title: "Favorites", symbol: "heart" })
+    group.items.push(sidebar.Item { id: "shared", title: "Shared", symbol: "person.2", unread: 2u32 })
+    nav.sections.push(move group)
+    let albums = sidebar.Section { id: "albums", title: "Albums" }
+    albums.items.push(sidebar.Item { id: "alpine", title: "Alpine", symbol: "mountain.2" })
+    albums.items.push(sidebar.Item { id: "coast", title: "Coast", symbol: "water.waves" })
+    albums.items.push(sidebar.Item { id: "road", title: "Road Trips", symbol: "car", unread: 1u32 })
+    nav.sections.push(move albums)
+    move nav
+}
+
+pub struct Gallery {
+    pub control: sidebar.Control
+    pub artwork: str = ""
+    photos: Vec<Photo> = Vec.new()
+    collection: Vec<u64> = Vec.new()
+    index: u64 = 0u64
+}
+
+pub fn Gallery.host(move model: sidebar.Model) -> Gallery {
+    Gallery { control: sidebar.Control.new(move model) }
+}
+
+pub fn Gallery.demo() -> Gallery {
+    let g = Gallery { control: sidebar.Control.new(sidebar.Model { navigation: navigation() }), photos: library() }
+    g.filter()
+    g.sync()
+    move g
+}
+
+fn Gallery.filter(mut g: Gallery) {
+    let key = g.control.selected()
+    g.collection.clear()
+    for i in 0..g.photos.len() {
+        let p = g.photos[i]
+        if key == "all" || (key == "favorites" && p.favorite) || (key == "shared" && p.shared) ||
+            (key == "road" && p.album == "Road Trips") || (key == "alpine" && p.album == "Alpine") ||
+            (key == "coast" && (p.album == "Coast" || p.file == "Pacific")) {
+            g.collection.push(i)
+        }
+    }
+    if g.index >= g.collection.len() { g.index = 0u64 }
+}
+
+fn Gallery.sync(mut g: Gallery) {
+    let n = g.collection.len()
+    let content = sidebar.Content {}
+    if n == 0u64 {
+        g.artwork = ""
+        g.control.model.details = .None
+        g.control.info = false
+        content.title = "No favorites"
+        content.subtitle = "Choose a heart in All Photos"
+    } else {
+        let p = g.photos[g.collection[g.index]]
+        g.artwork = p.file.clone()
+        content.title = p.title.clone()
+        content.subtitle = "${g.index + 1u64} of ${n}"
+        content.paging = n > 1u64
+        content.tools.push(sidebar.Tool { id: "favorite", selected: p.favorite,
+            label: if p.favorite { "Remove from favorites" } else { "Add to favorites" },
+            symbol: if p.favorite { "heart.fill" } else { "heart" } })
+        let d = sidebar.Inspector { heading: "Photo info", title: p.title.clone(), subtitle: p.place.clone(), action: "Copy palette" }
+        d.fields.push(sidebar.Field { label: "Album", value: p.album.clone() })
+        d.fields.push(sidebar.Field { label: "Pixels", value: "1536 × 1024" })
+        d.fields.push(sidebar.Field { label: "JPEG", value: "${p.kb} KB" })
+        for swatch in p.palette { d.colors.push(swatch) }
+        g.control.model.details = .Some(move d)
+    }
+    content.tools.push(sidebar.Tool { id: "style", symbol: "slider.horizontal.3", label: "Customize glass" })
+    g.control.model.content = move content
+}
+
+pub fn Gallery.palette(g: Gallery) -> str {
+    let letters = "0123456789ABCDEF"
+    let out = ""
+    if g.control.model.details is .Some(d) {
+        for color in d.colors.view_of() {
+            if out != "" { out.push(" ") }
+            out.push("#")
+            for i in 0u32..6u32 {
+                let at = ((color >> (20u32 - 4u32*i)) & 15u32).to_u64()
+                out.push(letters[at..at+1u64])
+            }
+        }
+    }
+    out
+}
+
+pub fn Gallery.handle(mut g: Gallery, event: sidebar.Event) -> str {
+    let action = g.control.handle(event)
+    if g.photos.len() == 0u64 { return move action }
+    let n = g.collection.len()
+    if action == "select" {
+        let key = g.control.selected()
+        for i in 0..g.control.model.navigation.sections.len() {
+            for j in 0..g.control.model.navigation.sections[i].items.len() {
+                if g.control.model.navigation.sections[i].items[j].id == key {
+                    g.control.model.navigation.sections[i].items[j].unread = 0u32
+                }
+            }
+        }
+        g.index = 0u64
+        g.filter()
+    } else if action == "next" && n > 0u64 { g.index = (g.index + 1u64) % n }
+    else if action == "previous" && n > 0u64 { g.index = (g.index + n - 1u64) % n }
+    else if action == "tool-favorite" && n > 0u64 {
+        let i = g.collection[g.index]
+        g.photos[i].favorite = !g.photos[i].favorite
+        g.filter()
+    } else { return move action }
+    g.sync()
+    move action
+}
+
+/// Let a desktop show both panels on first presentation. A resize
+/// preserves the user's choice until the presentation mode changes.
+pub fn Gallery.viewport(mut g: Gallery, view: contextmenu.View) {
+    let first = g.control.view.width == 0.0 && g.photos.len() > 0u64
+    g.control.viewport(view)
+    if first && view.width >= 900.0 && view.height >= 480.0 && view.hinge.w == 0.0 && view.hinge.h == 0.0 {
+        g.control.info = true
+    }
+}
+
+/// Move the crop, never the component. On a narrow cover display a
+/// center crop would cut the cabin in half. Each source is a 3:2 photo.
+pub fn Gallery.frame(mut g: Gallery, view: contextmenu.View, ms: f32, reduced: bool) -> sidebar.Frame {
+    g.viewport(view)
+    let f = g.control.frame(view, ms, reduced)
+    if g.collection.len() == 0u64 { return move f }
+    let photo = g.photos[g.collection[g.index]]
+    if f.layout.split && view.hinge.w > view.hinge.h {
+        // Keep the subject in the lower display when the hinge is horizontal.
+        f.layout.backdrop.h = view.height * std.num.clamp(0.705 / photo.focal_y, 1.0, 2.15)
+    } else if !f.layout.split && view.width < view.height {
+        let offset = (photo.focal_x - 0.5) * view.height * 3.0
+        f.layout.backdrop.x = std.num.min(-offset, 0.0)
+        f.layout.backdrop.w = view.width + offset.abs()
+    }
+    f
+}
+
+pub fn Gallery.copy_feedback(mut g: Gallery, copied: bool) {
+    if g.photos.len() == 0u64 { return }
+    if g.control.model.details.take() is .Some(d) {
+        d.action = if copied { "Copied" } else { "Copy palette" }
+        g.control.model.details = .Some(move d)
+    }
+}

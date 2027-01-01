@@ -1,0 +1,180 @@
+namespace sidebar
+
+fn Control.open_nav(mut c: Control, open: bool) {
+    c.side = open
+    if !c.layout.compact && !c.layout.split { c.wide_open = open }
+    if c.layout.compact && open { c.info = false }
+    if open { c.reveal("item-${c.model.selected}") }
+    c.hover = ""
+    c.focus = ""
+}
+
+fn Control.open_info(mut c: Control, open: bool) {
+    if open && c.model.details is .None { return }
+    c.info = open
+    if c.layout.compact && open { c.side = false }
+    c.inspect_page = 0u64
+    c.hover = ""
+    c.focus = ""
+}
+
+fn Control.activate(mut c: Control, id: str) -> str {
+    if id == "toggle" { c.open_nav(!c.side); return "" }
+    if id == "info" || id == "close-info" { c.open_info(id == "info" && !c.info); return "" }
+    if id == "earlier" { if c.page > 0u64 { c.page -= 1u64 }; return "" }
+    if id == "later" { if c.page + 1u64 < c.layout.pages { c.page += 1u64 }; return "" }
+    if id == "info-earlier" { if c.inspect_page > 0u64 { c.inspect_page -= 1u64 }; return "" }
+    if id == "info-later" { if c.inspect_page + 1u64 < c.layout.field_pages { c.inspect_page += 1u64 }; return "" }
+    if id == "width" { return "" }
+    for i in 0..c.model.navigation.sections.len() {
+        let section = c.model.navigation.sections[i]
+        if id == "section-${section.id}" {
+            c.model.navigation.sections[i].collapsed = !section.collapsed
+            c.reveal(id)
+            c.hover = ""
+            return ""
+        }
+        if section.collapsed { continue }
+        for item in section.items.view_of() {
+            if id == "item-${item.id}" {
+                if item.disabled || item.id == "" { return "" }
+                c.model.selected = item.id.clone()
+                c.inspect_page = 0u64
+                if c.layout.compact { c.open_nav(false) }
+                return "select"
+            }
+        }
+    }
+    if id == "previous" || id == "next" || id == "action" { return id.clone() }
+    for tool in c.model.content.tools.view_of() { if id == "tool-${tool.id}" { return id.clone() } }
+    ""
+}
+
+priv fn Control.seek(mut c: Control, key: str) {
+    let entries = c.model.navigation.entries()
+    let n = entries.len()
+    if n == 0u64 { return }
+    let forward = key == "down" || key == "home"
+    let at = if forward { n - 1u64 } else { 0u64 }
+    if key != "home" && key != "end" {
+        let from = if c.focus.starts_with("item-") || c.focus.starts_with("section-") { c.focus.clone() }
+            else { "item-${c.model.selected}" }
+        for i in 0..n { if entries[i].key == from { at = i; break } }
+    }
+    for _ in 0..n {
+        at = (at + if forward { 1u64 } else { n - 1u64 }) % n
+        if !entries[at].disabled {
+            c.focus = entries[at].key.clone()
+            c.page = at / c.layout.per_page
+            return
+        }
+    }
+}
+
+priv fn Control.tab(mut c: Control, forward: bool) {
+    let n = c.targets.len()
+    if n == 0u64 { return }
+    let at = if forward { n - 1u64 } else { 0u64 }
+    for i in 0..n { if c.targets[i].id == c.focus { at = i; break } }
+    at = (at + if forward { 1u64 } else { n - 1u64 }) % n
+    c.focus = c.targets[at].id.clone()
+}
+
+priv fn Control.key(mut c: Control, key: str) -> str {
+    c.hover = ""
+    c.motion.immediate = true
+    let inspector = c.layout.overlay && c.info
+    if key == "tab" || key == "backtab" { c.tab(key == "tab"); return "" }
+    if key == "escape" {
+        if c.info { c.open_info(false); c.focus = "info" }
+        else if c.side && c.layout.compact { c.open_nav(false); c.focus = "toggle" }
+        else { c.focus = "" }
+        return ""
+    }
+    if key == "enter" || key == "space" {
+        if c.focus == "" { return "" }
+        return c.activate(c.focus.clone())
+    }
+    if key == "sidebar" {
+        if inspector { c.open_info(false) }
+        c.open_nav(!c.side)
+        c.focus = if c.side { "item-${c.model.selected}" } else { "toggle" }
+        return ""
+    }
+    if key == "inspector" && c.model.details is .Some(_) {
+        c.open_info(!c.info)
+        c.focus = if c.info { "close-info" } else { "info" }
+        return ""
+    }
+    if inspector && !c.layout.split {
+        if key == "up" || key == "down" { c.tab(key == "down") }
+        return ""
+    }
+    if key == "wider" || key == "narrower" || (c.focus == "width" && (key == "left" || key == "right")) {
+        if c.side && c.layout.grip.w > 0.0 {
+            let delta = if key == "right" || key == "wider" { 12.0f32 } else { -12.0f32 }
+            c.style.width = clamp(smaller(c.style.resolved().width, c.layout.max_width) + delta, 204.0, c.layout.max_width)
+            c.focus = "width"
+        }
+        return ""
+    }
+    if key == "up" || key == "down" || key == "home" || key == "end" {
+        if !c.side { c.open_nav(true) }
+        c.seek(key)
+    } else if key == "left" || key == "right" {
+        for s in c.model.navigation.sections.view_of() {
+            if c.focus == "section-${s.id}" {
+                if s.collapsed == (key == "right") { return c.activate(c.focus.clone()) }
+                return ""
+            }
+            for item in s.items.view_of() {
+                if c.focus == "item-${item.id}" {
+                    if key == "left" { c.focus = "section-${s.id}"; c.reveal(c.focus.clone()); return "" }
+                    return c.activate(c.focus.clone())
+                }
+            }
+        }
+        if c.model.content.paging && !(c.layout.compact && c.side) {
+            return if key == "left" { "previous" } else { "next" }
+        }
+    } else if key == "favorite" && !(c.layout.compact && c.side) { return c.activate("tool-favorite") }
+    ""
+}
+
+/// Returns "select" for an enabled destination or the activated host
+/// action. Empty means the component handled the event internally.
+pub fn Control.handle(mut c: Control, event: Event) -> str {
+    match event {
+        .Pointer(phase, at, now) => return c.pointer(phase, at, now),
+        .Cancel => c.cancel(),
+        .Suspend => {
+            c.cancel()
+            c.hover = ""
+            c.focus = ""
+            if c.layout.compact { c.open_nav(false) }
+            if c.layout.overlay { c.open_info(false) }
+        },
+        .Focus(id) => {
+            c.focus = ""
+            for t in c.targets.view_of() { if id == t.id { c.focus = id.clone(); break } }
+        },
+        .Select(id) => {
+            c.cancel()
+            if c.select(id) { return "select" }
+        },
+        .Activate(id) => {
+            c.cancel()
+            for t in c.targets.view_of() { if t.id == id { return c.activate(id) } }
+        },
+        .SetWidth(n) => {
+            c.cancel()
+            c.style.width = clamp(n, 204.0, c.layout.max_width, c.style.resolved().width)
+        },
+        .Key(key) => {
+            let captured = c.tracking()
+            c.cancel()
+            if !captured || key != "escape" { return c.key(key) }
+        },
+    }
+    ""
+}
