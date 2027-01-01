@@ -1,0 +1,123 @@
+namespace ledgerkit
+
+fn offset(b: contextmenu.Box, delta: contextmenu.Point) -> contextmenu.Box {
+    box(b.x + delta.x, b.y + delta.y, b.w, b.h)
+}
+
+/// Give Glint a private one-row viewport. Move its drawing and hit boxes
+/// together, removing only the outer plate. The inverse translation sends
+/// the original pointer stream to Lumen, Prism and Glint.
+priv fn Entry.control(mut e: Entry, mut p: Frame, r: contextmenu.Box, style: glasscontrols.Style, touch: bool,
+    ms: f32, snap: bool) {
+    let scale = p.layout.scale
+    let b = r
+    if e.row.kind == "segments" {
+        let side = side_label(r.w, scale)
+        let label = if side { std.num.min(148.0f32, r.w * 0.325) } else { r.w }
+        let h = if side { r.h } else { 28.0f32 + (scale - 1.0) * 5.0 }
+        p.text(e.row.label, box(r.x + 20.0, r.y + if side { 0.0 } else { 4.0 }, label - 25.0, h), 15.5 * scale, 540u32)
+        if side { b.x += label - 12.0; b.w -= label - 12.0 }
+        else { b.y += h; b.h -= h }
+    }
+    e.kit.style = style
+    e.kit.style.width = b.w
+    let v = contextmenu.View { width: b.w + 28.0, height: 216.0, scale, touch }
+    let frame = e.kit.frame(v, ms, snap)
+    let delta = contextmenu.Point { x: cx(b) - cx(frame.layout.body), y: cy(b) - cy(frame.layout.body) }
+    e.shift = delta
+    if frame.moving { p.panel.moving = true }
+    if frame.dragging { p.panel.dragging = true }
+    // One continuous rail carries the moving Prism lens. Keep Glint's
+    // option hit boxes and radio semantics without separate radio dots.
+    let segmented = e.row.kind == "segments"
+    if segmented && frame.targets.len() > 0u64 {
+        let first = offset(frame.targets[0u64].box, delta)
+        let last = offset(frame.targets[frame.targets.len() - 1u64].box, delta)
+        let rail = box(first.x, first.y + 3.0, last.right() - first.x, last.bottom() - first.y - 6.0)
+        p.fill(rail, rail.h * 0.5, 0x061427u32, 0.24)
+    }
+    for lens in frame.lenses.view_of() {
+        if lens.kind == "plate" || (segmented && lens.id != e.row.id) { continue }
+        let l = lens.clone()
+        l.box = offset(lens.box, delta)
+        if segmented { p.fill(inset(l.box, 0.7), l.radius - 0.7, p.accent, 0.18) }
+        p.panel.lenses.push(move l)
+    }
+    for mark in frame.ink.view_of() {
+        if segmented || mark.kind == "focus" { continue }
+        let m = mark.clone()
+        m.box = offset(m.box, delta)
+        if e.row.kind == "slider" && m.kind == "text" { m.box.y += 7.0 }
+        p.panel.ink.push(move m)
+    }
+    for target in frame.targets.view_of() {
+        let t = target.clone()
+        t.box = offset(target.box, delta)
+        // At accessibility sizes a short row can be a few points shorter
+        // than Glint's preferred track. Keep the entire hit inside the row.
+        if t.role == "slider" && t.box.h > b.h { t.box.y = b.y; t.box.h = b.h }
+        if segmented {
+            let font = std.num.min(14.5 * scale, std.num.max(12.0f32, (t.box.w - 10.0) / 3.8))
+            p.text(t.label, inset(t.box, 4.0), font, if t.selected { 650u32 } else { 510u32 },
+                if t.selected { 1.0 } else { 0.88 }, "center")
+        }
+        p.panel.targets.push(move t)
+    }
+}
+
+fn Entry.stepper(e: Entry, mut p: Frame, b: contextmenu.Box) {
+    let r = e.row
+    let value = "${r.value.to_i32()}${r.unit}"
+    let y = cy(b)
+    let scale = p.layout.scale
+    let inline = b.w >= 323.0 * scale
+    let right = b.right() - 17.0
+    let x = right - 96.0
+    let slot = box(x, y - 22.0, 96.0, 44.0)
+    let left = b.x + 20.0
+    let width = x - left - 10.0
+    if inline {
+        p.text(r.label, box(left, b.y, width - 82.0, b.h), 16.0 * scale)
+        p.text(value, box(x - 91.0, b.y, 78.0, b.h), 15.0 * scale, 590u32, 0.93, "right")
+    } else {
+        p.text(r.label, box(left, y - 23.0, width, 23.0), std.num.min(18.0f32, 15.0 * scale), 560u32)
+        p.text(value, box(left, y, width, 21.0), 14.0 * scale, 530u32, 0.84)
+    }
+    p.lens("${r.id}:stepper", inset(slot, 3.0), 19.0)
+    p.fill(box(cx(slot) - 0.4, y - 9.0, 0.8, 18.0), 0.4, 0xFFFFFFu32, 0.38)
+    for j in 0u64..2u64 {
+        let minus = j == 0u64
+        let off = r.disabled || (if minus { r.value <= r.min } else { r.value >= r.max })
+        let action = if minus { "Decrease" } else { "Increase" }
+        let icon = if minus { "minus" } else { "plus" }
+        let hit = box(slot.x + 48.0 * j.to_f32(), slot.y, 48.0, slot.h)
+        p.button("${r.id}:${icon}", "${action} ${r.label}, ${value}", hit, r.id, State { disabled: off })
+        p.symbol(icon, cx(hit), y, 18.0, 0xFFFFFFu32, if off { 0.39 } else { 1.0 })
+    }
+}
+
+fn Entry.field(e: Entry, mut p: Frame, b: contextmenu.Box) {
+    let r = e.row
+    let v = box(b.x + 15.0, b.bottom() - if b.h < 70.0 { 44.0 } else { 47.0 }, b.w - 30.0, 44.0)
+    p.text(r.label, box(b.x + 20.0, b.y, b.w - 40.0, b.h - 43.0), std.num.min(b.h - 46.0, 15.0 * p.layout.scale), 570u32)
+    p.fill(v, 14.0, 0x081727u32, 0.34)
+    p.editor(r.id, e.editor, box(v.x + 12.0, v.y, v.w - 24.0, v.h), box(b.x + 2.0, b.y, b.w - 4.0, b.h), r.disabled)
+}
+
+fn Entry.draw(mut e: Entry, mut p: Frame, r: contextmenu.Box, style: glasscontrols.Style, view: contextmenu.View,
+    ms: f32, snap: bool) {
+    let b = r
+    if e.issue != "" {
+        let h = std.num.clamp(r.h - 63.0, 19.0f32, 25.0 * p.layout.scale)
+        b.h -= h
+        p.symbol("exclamationmark.circle", b.x + 25.0, b.bottom() + h * 0.5, 15.5, 0xFFBC9Du32)
+        p.text(e.issue, box(b.x + 39.0, b.bottom(), b.w - 54.0, h), 13.5 * p.layout.scale, 600u32, 1.0, "left", 0xFFDAC5u32)
+    }
+    let before = p.panel.targets.len()
+    if e.row.kind == "stepper" { e.stepper(mut p, b) }
+    else if e.row.kind == "text" { e.field(mut p, b) }
+    else { e.control(mut p, b, style, view.touch, ms, snap) }
+    if e.issue != "" && e.row.kind != "text" {
+        for i in before..p.panel.targets.len() { p.panel.targets[i].label.push(", ${e.issue}") }
+    }
+}

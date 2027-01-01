@@ -1,0 +1,144 @@
+namespace ledger_web
+
+struct Host {
+    room: summit.Demo
+    viewport: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    result: str = ""
+    opaque: bool = false
+}
+
+@export("ledger_open")
+pub fn open(data: [u8], demo: bool) -> u64 {
+    let room = summit.Demo { form: ledgerkit.Form {}, sample: demo }
+    if demo { room.form = ledgerkit.Form.new(summit.settings()) }
+    else {
+        let model = try { std.json.decode<ledgerkit.Model>(std.text.from_utf8_lossy(data))? }
+            catch { std.json.Bad { .. } => return 0u64 }
+        if !room.form.replace(move model) { return 0u64 }
+    }
+    // The web host can override a single token and retain the same
+    // starting style as a native Form, without duplicating it in JS.
+    let result = std.json.encode(room.form.style)
+    std.hot.box_new<Host>(Host { room: move room, result: move result })
+}
+
+@export("ledger_close")
+pub fn close(h: u64) { let _ = std.hot.try_box_drop<Host>(h) }
+
+/// Return the buffered result, never replaying an action on buffer growth.
+@export("ledger_read")
+pub fn read(h: u64, mut out: [u8]) -> u32 {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return 0u32 }
+    let n = s.result.len()
+    if n <= out.len() { let _ = std.slice.copy_from(mut out, s.result) }
+    let _ = std.hot.try_box_put(h, move s)
+    n.to_u32()
+}
+
+@export("ledger_replace")
+pub fn replace(h: u64, data: [u8]) -> bool {
+    let model = try { std.json.decode<ledgerkit.Model>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let ok = s.room.form.replace(move model)
+    if ok {
+        s.room.sample = false
+    }
+    let _ = std.hot.try_box_put(h, move s)
+    ok
+}
+
+@export("ledger_view")
+pub fn view(h: u64, width: f32, height: f32, flags: u32, scale: f32,
+    x: f32, y: f32, w: f32, h_fold: f32) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    s.opaque = (flags & 2u32) != 0u32
+    s.viewport = contextmenu.View { width, height, touch: (flags & 1u32) != 0u32, scale,
+        hinge: contextmenu.Box { x, y, w, h: h_fold } }
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@export("ledger_style")
+pub fn configure(h: u64, data: [u8]) -> bool {
+    let style = try { std.json.decode<glasscontrols.Style>(std.text.from_utf8_lossy(data))? }
+        catch { std.json.Bad { .. } => return false }
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let _ = s.room.form.handle(.Cancel)
+    s.room.form.style = style.resolved()
+    s.result = std.json.encode(s.room.form.style)
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Result { action: str, message: str, revision: u64, focus: str }
+
+@derive(std.Json)
+struct Edit { id: str, text: str }
+
+@export("ledger_send")
+pub fn send(h: u64, code: u32, key: [u8], x: f32, y: f32, time: f64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let id = std.text.from_utf8_lossy(key)
+    let p = contextmenu.Point { x, y }
+    let event: ledgerkit.Event = match code {
+        0u32 => .Activate(id.clone()), 1u32 => .Key(id.clone()), 2u32 => .Focus(id.clone()),
+        3u32 => .Pointer(.Down, p, time), 4u32 => .Pointer(.Move, p, time), 5u32 => .Pointer(.Up, p, time),
+        6u32 => .Pointer(.Hover, p, time), 7u32 => .Cancel, 8u32 => .Suspend,
+        9u32 => .Set(id.clone(), x), 10u32 => .Adjust(id.clone(), std.num.clamp(x, -1000.0f32, 1000.0f32).to_i32()),
+        11u32 => {
+            let edit = try { std.json.decode<Edit>(id)? }
+                catch { std.json.Bad { .. } => { let _ = std.hot.try_box_put(h, move s); return false } }
+            .Edit(edit.id.clone(), edit.text.clone())
+        },
+        12u32 => .Blur(id.clone()),
+        _ => .Cancel,
+    }
+    let action = s.room.form.handle(event)
+    let message = s.room.form.take_announcement()
+    s.result = std.json.encode(Result { action: move action, message: move message, revision: s.room.form.revision,
+        focus: s.room.form.focus.clone() })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct Snapshot {
+    draft: Vec<ledgerkit.Value>
+    saved: Vec<ledgerkit.Value>
+    revision: u64
+    section: str
+    search: str
+    changed: u64
+    undo: bool
+}
+
+@export("ledger_snapshot")
+pub fn inspect(h: u64) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let f = s.room.form
+    s.result = std.json.encode(Snapshot { draft: f.draft(), saved: f.committed(), revision: f.revision,
+        section: f.section(), search: f.search.model.value.clone(), changed: f.dirty(), undo: f.can_undo() })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}
+
+@derive(std.Json)
+struct State {
+    frame: ledgerkit.Frame
+    finish: glasscontrols.Finish
+    grade: glasscontrols.Grade
+    literal: str
+}
+
+@export("ledger_frame")
+pub fn frame(h: u64, ms: f32, reduced: bool) -> bool {
+    let .Some(s) = std.hot.try_box_take<Host>(h) else { return false }
+    let f = s.room.frame(s.viewport, ms, reduced)
+    let style = s.room.form.style
+    let finish = style.finish(s.opaque)
+    s.result = std.json.encode(State { frame: move f, finish: move finish, grade: s.room.grade(), literal: style.literal() })
+    let _ = std.hot.try_box_put(h, move s)
+    true
+}

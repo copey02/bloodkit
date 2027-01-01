@@ -1,0 +1,241 @@
+namespace ledgerkit
+
+/// Rows with the same group share one glass surface. IDs are stable across
+/// filtering, paging and changes of posture. A colon separates child targets.
+@derive(Eq, std.Json)
+pub struct Row {
+    pub id: str
+    pub label: str
+    pub kind: str
+    pub group: str = ""
+    pub keywords: str = ""
+    pub disabled: bool = false
+    pub value: f32 = 0.0
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub steps: u32 = 0u32
+    pub unit: str = ""
+    pub choices: Vec<str> = Vec.new()
+    pub text: str = ""
+    pub hint: str = ""
+    pub required: bool = false
+    pub limit: u64 = 0u64
+}
+
+@derive(Eq, std.Json)
+pub struct Section {
+    pub id: str
+    pub title: str
+    pub symbol: str = "slider.horizontal.3"
+    pub color: u32 = 0x3878EEu32
+    pub rows: Vec<Row> = Vec.new()
+}
+
+/// A value in this row must stay below the other value. Report a failure
+/// beside the first row even if the second is in another section.
+@derive(Eq, std.Json)
+pub struct Order {
+    pub lower: str
+    pub upper: str
+    pub hint: str
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub title: str = "Settings"
+    pub sections: Vec<Section> = Vec.new()
+    pub rules: Vec<Order> = Vec.new()
+}
+
+fn Row.is_kit(r: Row) -> bool { r.kind == "switch" || r.kind == "segments" || r.kind == "slider" }
+
+priv fn valid_key(k: str) -> bool { k != "" && k == k.trim() && !k.contains(":") }
+
+priv fn Row.valid(r: Row) -> bool {
+    if !valid_key(r.id) || r.label.trim() == "" || !std.f32.is_finite(r.value) { return false }
+    match r.kind {
+        "text" => !r.text.contains("\n") && !r.text.contains("\r") && !r.text.contains("\t"),
+        "switch" => r.value == 0.0 || r.value == 1.0,
+        "segments" => {
+            let n = r.choices.len()
+            if n < 2u64 || n > 4u64 { return false }
+            let labels: Set<str> = Set.new()
+            for label in r.choices.view_of() {
+                if label.trim() == "" || !labels.insert(label.trim().lower()) { return false }
+            }
+            r.value >= 0.0 && r.value < n.to_f32() && r.value == r.value.round()
+        },
+        "stepper" | "slider" => {
+            if !std.f32.is_finite(r.max - r.min) || r.max <= r.min || r.value < r.min || r.value > r.max ||
+                r.min < -1000000.0 || r.max > 1000000.0 { return false }
+            r.kind == "slider" || (r.value.round() == r.value && r.min.round() == r.min && r.max.round() == r.max)
+        },
+        _ => false,
+    }
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    if m.sections.len() == 0u64 || m.title.trim() == "" { return false }
+    let sections: Set<str> = Set.new()
+    let ids: Set<str> = Set.new()
+    let numbers: Set<str> = Set.new()
+    for s in m.sections.view_of() {
+        if !valid_key(s.id) || s.title.trim() == "" || s.rows.len() == 0u64 || !sections.insert(s.id.clone()) {
+            return false
+        }
+        for r in s.rows.view_of() {
+            if !r.valid() || !ids.insert(r.id.clone()) { return false }
+            if r.kind == "stepper" || r.kind == "slider" { let _ = numbers.insert(r.id.clone()) }
+        }
+    }
+    for rule in m.rules.view_of() {
+        if rule.lower == rule.upper || rule.hint.trim() == "" ||
+            !numbers.contains(rule.lower) || !numbers.contains(rule.upper) { return false }
+    }
+    true
+}
+
+@derive(Eq, std.Json)
+pub struct Value {
+    pub id: str
+    pub number: f32 = 0.0
+    pub text: str = ""
+}
+
+struct Entry {
+    row: Row
+    section: u64
+    search: str
+    kit: glasscontrols.Kit
+    editor: quillkit.Editor
+    shift: contextmenu.Point = contextmenu.Point {}
+    issue: str = ""
+}
+
+fn Entry.new(move r: Row, section: u64, title: str) -> Entry {
+    let q = quillkit.Editor.new(quillkit.Model { label: r.label.clone(), value: r.text.clone(),
+        placeholder: r.hint.clone(), required: r.required, limit: r.limit })
+    let terms = "${title} ${r.label} ${r.keywords}".lower()
+    let m = glasscontrols.Model {}
+    if r.is_kit() {
+        let field = glasscontrols.Field { id: r.id.clone(), label: r.label.clone(), value: r.value,
+            kind: if r.kind == "segments" { "radio" } else { r.kind.clone() },
+            disabled: r.disabled, min: r.min, max: r.max, steps: r.steps, unit: r.unit.clone() }
+        for label in r.choices.view_of() {
+            field.choices.push(clearsegs.Item { label: label.clone() })
+            terms.push(" ${label.lower()}")
+        }
+        m.fields.push(move field)
+    }
+    Entry { row: move r, section, search: move terms, kit: glasscontrols.Kit.new(move m), editor: move q }
+}
+
+fn Entry.number(e: Entry) -> f32 {
+    if e.row.is_kit() { e.kit.get(e.row.id) } else { e.row.value }
+}
+
+fn Entry.read(e: Entry) -> Value {
+    Value { id: e.row.id.clone(), number: e.number(), text: e.editor.model.value.clone() }
+}
+
+@derive(Eq)
+struct Checkpoint {
+    draft: Vec<Value>
+    saved: Vec<Value>
+}
+
+pub struct Form {
+    pub style: glasscontrols.Style = defaults()
+    pub revision: u64 = 0u64
+    pub focus: str = ""
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub search: quillkit.Editor = quillkit.Editor.new(quillkit.Model { kind: "search", label: "Search settings", placeholder: "Search" })
+    title: str = ""
+    sections: Vec<Section> = Vec.new()
+    rules: Vec<Order> = Vec.new()
+    entries: Vec<Entry> = Vec.new()
+    selected: u64 = 0u64
+    saved: Vec<Value> = Vec.new()
+    past: Vec<Checkpoint> = Vec.new()
+    editing: str = ""
+    notice: str = ""
+    message: str = ""
+    list: bool = false
+    page: u64 = 0u64
+    nav_page: u64 = 0u64
+    pages: u64 = 1u64
+    nav_pages: u64 = 1u64
+    reveal: str = ""
+    targets: Vec<glasscontrols.Target> = Vec.new()
+    held: str = ""
+    hover: str = ""
+    reveal_section: bool = true
+    dock: f32 = 0.0
+}
+
+pub fn defaults() -> glasscontrols.Style {
+    glasscontrols.Style { width: 454.0, radius: 29.0, tint: 0.135, blur: 6.0, refraction: 0.98,
+        accent: 0x6FE4FFu32, thumb: 23.0, track: 6.0, response: 225.0 }
+}
+
+pub fn Form.new(move model: Model) -> Form {
+    if !model.valid() { return Form {} }
+    let f = Form { title: model.title.clone(), rules: std.mem.take(mut model.rules) }
+    for s in model.sections.view_of() {
+        let i = f.sections.len()
+        for r in s.rows.view_of() {
+            let entry = Entry.new(r.clone(), i, s.title)
+            f.saved.push(entry.read())
+            f.entries.push(move entry)
+        }
+        f.sections.push(Section { id: s.id.clone(), title: s.title.clone(), symbol: s.symbol.clone(), color: s.color })
+    }
+    f
+}
+
+pub fn Form.replace(mut f: Form, move model: Model) -> bool {
+    if !model.valid() { return false }
+    let next = Form.new(move model)
+    next.style = f.style
+    next.view = f.view
+    next.revision = f.revision
+    f = move next
+    true
+}
+
+pub fn Form.section(f: Form) -> str {
+    if f.selected < f.sections.len() { f.sections[f.selected].id.clone() } else { "" }
+}
+
+pub fn Form.query(f: Form) -> str { f.search.model.value.trim().lower() }
+pub fn Form.take_announcement(mut f: Form) -> str { std.mem.take(mut f.message) }
+
+fn Form.index(f: Form, id: str) -> u64 {
+    for i in 0..f.entries.len() { if f.entries[i].row.id == id { return i } }
+    f.entries.len()
+}
+
+pub fn Form.preview(f: Form, id: str) -> f32 {
+    let i = f.index(id)
+    if i >= f.entries.len() { return 0.0 }
+    let e = f.entries[i]
+    if e.row.is_kit() { e.kit.preview(id) } else { e.number() }
+}
+
+pub fn Form.draft(f: Form) -> Vec<Value> {
+    let result: Vec<Value> = Vec.new()
+    for e in f.entries.view_of() { result.push(e.read()) }
+    result
+}
+
+pub fn Form.committed(f: Form) -> Vec<Value> { f.saved.clone() }
+
+fn Form.changed(f: Form, i: u64) -> bool {
+    f.entries[i].number() != f.saved[i].number || f.entries[i].editor.model.value != f.saved[i].text
+}
+
+pub fn Form.dirty(f: Form) -> u64 {
+    let n = 0u64
+    for i in 0..f.entries.len() { if f.changed(i) { n += 1u64 } }
+    n
+}

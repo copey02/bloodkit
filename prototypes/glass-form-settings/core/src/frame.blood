@@ -1,0 +1,121 @@
+namespace ledgerkit
+
+fn Form.detail(mut f: Form, mut p: Frame, style: glasscontrols.Style, ms: f32, reduced: bool) {
+    let b = p.layout.detail
+    let scale = p.layout.scale
+    let top = if b.h < 207.0 { 48.0f32 } else if b.h < 434.0 { 56.0f32 } else { 62.0f32 + (scale - 1.0) * 12.0 }
+    let items = f.arrange(b, top, scale)
+    p.results = items.len()
+    p.page = f.page
+    p.pages = f.pages
+    let n = items.len()
+    let group = 0u64
+    for i in 0..n {
+        let slot = items[i]
+        if slot.page != f.page { continue }
+        let first = slot.y == top
+        if slot.first {
+            let bottom = slot.y + slot.height
+            let j = i + 1u64
+            while j < n && !items[j].first {
+                bottom = items[j].y + items[j].height
+                j += 1u64
+            }
+            let y = if first { 0.0f32 } else { slot.y - 10.0 }
+            p.lens(":group:${group}", box(b.x, b.y + y, b.w, std.num.min(b.h, bottom + 10.0) - y), style.radius, "plate")
+            group += 1u64
+        }
+    }
+    if n == 0u64 {
+        p.lens(":group:0", box(b.x, b.y, b.w, std.num.min(184.0f32, b.h)), style.radius, "plate")
+    }
+    let y = b.y + top * 0.52
+    let end = b.right() - 10.0
+    let left = b.x + 21.0
+    let small = !p.layout.split && p.layout.search.w == 0.0
+    let inline_search = small && (f.focus == ":search" || f.search.model.value != "")
+    if small && !inline_search {
+        p.tool(":nav", "Show sections", "sidebar.left", b.x + 28.0, y)
+        left = b.x + 55.0
+    }
+    if f.pages > 1u64 {
+        let w = if b.w >= 326.0 { 130.0f32 } else { 88.0f32 }
+        end -= w
+        p.pager(box(end, y - 22.0, w, 44.0), false, f.page, f.pages)
+    }
+    let title = if p.searching {
+        if n == 1u64 { "1 result" } else { "${n} results" }
+    } else { f.sections[f.selected].title.clone() }
+    let font = std.num.min(28.0f32, 22.0 * scale)
+    if inline_search {
+        // Keep the editor mounted when a software keyboard shortens
+        // the viewport enough to displace the search bar.
+        p.search_box(f.search, box(b.x + 8.0, y - 22.0, end - b.x - 8.0, 44.0))
+    } else { p.text(title, box(left, y - 21.0, end - left, 42.0), font, 675u32) }
+    if n == 0u64 {
+        let row = box(b.x + 12.0, b.y + top, b.w - 24.0, 34.0)
+        p.text("No matching settings", row, 15.0 * scale, 540u32, 0.91, "center")
+        if b.h >= top + 85.0 {
+            let reset = box(cx(b) - 75.0, row.bottom() + 2.0, 150.0, 44.0)
+            p.button(":show-all", "Show all settings", reset)
+            p.text("Clear search", reset, 15.0, 600u32, 1.0, "center", p.accent)
+        }
+        return
+    }
+    for slot in items.view_of() {
+        if slot.page != f.page { continue }
+        let r = box(b.x, b.y + slot.y, b.w, slot.height)
+        if !slot.first || slot.y == top { p.divider(b, r.y) }
+        f.entries[slot.i].draw(mut p, r, style, f.view, ms, reduced)
+    }
+}
+
+fn Form.finish(mut f: Form, mut p: Frame) {
+    f.targets = p.panel.targets.clone()
+    if f.focus != "" && f.target(f.focus) is .None { f.move_focus("") }
+    p.panel.focus = f.focus.clone()
+    p.panel.pressed = f.held.clone()
+    if f.target(f.focus) is .Some(t) {
+        let b = inset(t.box, 1.5)
+        if t.role == "search" { b.w += if f.search.model.value == "" { 7.0 } else { 44.0 } }
+        let radius = if t.role == "radio" || t.role == "search" || t.role == "button" { 20.0f32 } else { 13.0f32 }
+        p.panel.ink.push(glasscontrols.Ink { kind: "focus", box: b, size: radius })
+    }
+}
+
+/// Hosts supply elapsed milliseconds. The same input and animation path runs
+/// for the native canvas, Wasm and a host that draws the display list itself.
+pub fn Form.frame(mut f: Form, view: contextmenu.View, elapsed: f32 = 0.0, reduced: bool = false) -> Frame {
+    let style = f.style.resolved()
+    let l = layout(view, style)
+    let ms = if std.f32.is_finite(elapsed) { std.num.clamp(elapsed, 0.0, 500.0) } else { 0.0f32 }
+    if view != f.view {
+        f.cancel()
+        f.hover = ""
+        f.view = view
+        f.reveal_section = true
+        if f.focus != "" && f.target(f.focus) is .Some(t) && t.field != "" { f.reveal = t.field.clone() }
+    }
+    if l.split { f.list = false }
+    let p = Frame { layout: l.clone(), section: f.section(), dirty: f.dirty(), notice: f.notice.clone(), accent: style.accent,
+        hover: f.hover.clone(), list: f.list, searching: f.query() != "" }
+    p.panel.pressed = f.held.clone()
+    p.panel.revision = f.revision
+    if l.detail.w == 0.0 || f.sections.len() == 0u64 { f.targets.clear(); return p }
+    if l.search.w > 0.0 { p.compact(f.search) }
+    if l.split || f.list { f.navigation(mut p, style.radius) }
+    if !f.list { f.detail(mut p, style, ms, reduced) }
+    let visible = p.dirty > 0u64 || f.notice != ""
+    if visible && l.dock.w > 0.0 {
+        if reduced || style.response == 0.0 { f.dock = 1.0 }
+        else { f.dock = std.num.min(1.0f32, f.dock + ms / (style.response * 0.74)) }
+        let rest = 1.0 - f.dock
+        let amount = 1.0 - rest * rest * rest
+        let d = l.dock
+        d.y += 6.0 * (1.0 - amount)
+        p.footer(d, 0.68 + 0.32 * amount)
+        if f.dock < 1.0 { p.panel.moving = true }
+    } else { f.dock = 0.0 }
+    f.finish(mut p)
+    p
+}

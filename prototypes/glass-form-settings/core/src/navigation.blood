@@ -1,0 +1,115 @@
+namespace ledgerkit
+
+fn Form.section_status(f: Form, index: u64) -> str {
+    let change = false
+    for i in 0..f.entries.len() {
+        if f.entries[i].section != index { continue }
+        if f.entries[i].issue != "" { return "Check settings" }
+        if f.changed(i) { change = true }
+    }
+    if change { "Unsaved changes" } else { "" }
+}
+
+fn Form.navigation(mut f: Form, mut p: Frame, radius: f32) {
+    let b = p.layout.nav
+    let scale = p.layout.scale
+    let search = p.layout.search.w == 0.0
+    let small = search && !p.layout.split && b.h < 136.0
+    let top = if small { 48.0f32 } else if search { std.num.clamp(b.h - 48.0, 88.0f32, 108.0f32) } else { 56.0f32 }
+    let space = b.h - top - 4.0
+    if space < 44.0 { return }
+    let count = f.sections.len()
+    let capacity = if small { 1u64 } else { std.num.max(1u64, (space / (47.0 + (scale - 1.0) * 12.0)).to_u64()) }
+    f.nav_pages = (count + capacity - 1u64) / capacity
+    if f.reveal_section { f.nav_page = f.selected / capacity; f.reveal_section = false }
+    f.nav_page = std.num.min(f.nav_page, f.nav_pages - 1u64)
+    p.nav_page = f.nav_page
+    p.nav_pages = f.nav_pages
+    let first = capacity * f.nav_page
+    let n = std.num.min(capacity, count - first)
+    let h = std.num.min(56.0f32 + 12.0 * (scale - 1.0), space / n.to_f32())
+    let height = std.num.min(b.h, top + n.to_f32() * h + 13.0)
+    p.lens(":navigation", box(b.x, b.y, b.w, height), radius, "plate")
+    let mid = b.y + if top < 100.0 && search { 22.0 } else { 31.0 }
+    let end = b.right() - if search { 55.0f32 } else { 9.0f32 }
+    if small && f.nav_pages > 1u64 {
+        p.pager(box(b.right() - 95.0, b.y + top + (h - 44.0) * 0.5, 88.0, 44.0), true, f.nav_page, f.nav_pages)
+    } else if f.nav_pages > 1u64 {
+        let w = if p.layout.split && b.w < 304.0 { end - b.x - 10.0 }
+            else if b.w >= 304.0 { 130.0f32 } else { 88.0f32 }
+        p.pager(box(end - w, mid - 22.0, w, 44.0), true, f.nav_page, f.nav_pages)
+        end -= w
+    }
+    if search && !p.layout.split {
+        p.tool(":nav", "Back to settings", "chevron.backward", b.x + 24.0, mid)
+    } else if end - b.x > 110.0 {
+        p.text(f.title, box(b.x + 20.0, mid - 22.0, end - b.x - 23.0, 44.0), 22.0 * scale, 680u32)
+    }
+    if search {
+        p.tool(":style", "Customize glass", "slider.horizontal.3", b.right() - 32.0, mid)
+        if small { p.search_box(f.search, box(b.x + 48.0, b.y, b.w - 102.0, 44.0)) }
+        else { p.search_box(f.search, box(b.x + 11.0, b.y + std.num.max(44.0f32, top - 49.0), b.w - 22.0, 44.0)) }
+    }
+    for j in 0..n {
+        let i = first + j
+        let s = f.sections[i]
+        let id = ":section:${s.id}"
+        let selected = i == f.selected && !p.searching
+        let slot = box(b.x + 9.0, b.y + top + j.to_f32() * h, b.w - 18.0, h)
+        if small && f.nav_pages > 1u64 { slot.w -= 88.0 }
+        let y = cy(slot)
+        if selected {
+            p.lens(":selection", inset(slot, 2.5), std.num.min(21.0f32, radius - 3.0))
+            p.fill(inset(slot, 3.5), std.num.min(20.0f32, radius - 4.0), p.accent, 0.08)
+        }
+        let status = f.section_status(i)
+        let label = if status == "" { s.title.clone() } else { "${s.title}, ${status}" }
+        p.button(id, label, slot, "", State { selected })
+        if small {
+            p.text(s.title, inset(slot, 4.0), 15.0, 590u32, 1.0, "center")
+            continue
+        }
+        let icon = box(slot.x + 11.0, y - 14.5, 29.0, 29.0)
+        p.fill(inset(icon, -0.7), 9.3, 0xFFFFFFu32, 0.32)
+        p.fill(icon, 8.6, s.color)
+        p.symbol(s.symbol, cx(icon), y, 18.0)
+        p.text(s.title, box(slot.x + 51.0, slot.y, slot.w - 73.0, h),
+            16.0 * scale, if selected { 620u32 } else { 510u32 })
+        if status != "" {
+            p.fill(box(slot.right() - 18.0, y - 3.5, 7.0, 7.0), 3.5,
+                if status == "Unsaved changes" { p.accent } else { 0xFFA28Au32 })
+        }
+    }
+}
+
+fn Frame.footer(mut p: Frame, b: contextmenu.Box, alpha: f32) {
+    let dirty = p.dirty > 0u64
+    let count = if p.dirty == 1u64 { "1 change" } else { "${p.dirty} changes" }
+    let action = if dirty { count.clone() } else { p.notice.clone() }
+    let width = std.num.min(b.w, if dirty { 354.0f32 } else { 288.0f32 })
+    let r = box(cx(b) - width * 0.5, b.y, width, 56.0)
+    p.lens(":actions", r, 28.0, "plate", alpha)
+    let y = cy(r)
+    if dirty {
+        let a = if width >= 284.0 { 86.0f32 } else { 70.0f32 }
+        let reset = box(r.right() - 2.0 * a - 7.0, y - 22.0, a, 44.0)
+        let apply = box(reset.right(), y - 22.0, a, 44.0)
+        p.tool(":undo", "Undo last edit", "arrow.uturn.backward", r.x + 28.0, y)
+        if reset.x - r.x > 116.0 {
+            p.text(action, box(r.x + 53.0, r.y, reset.x - r.x - 53.0, r.h), 14.0, 560u32, 0.92)
+        }
+        p.button(":reset", "Reset changes", reset)
+        p.text("Reset", reset, 15.0, 570u32, 1.0, "center")
+        p.button(":apply", "Apply ${count}", apply)
+        let face = inset(apply, if p.panel.pressed == ":apply" { 3.2 } else { 1.5 })
+        p.fill(face, face.h * 0.5, p.accent)
+        let dark = contextmenu.Style { accent: p.accent }.glass(contextmenu.Backdrop {}).dark_accent_ink
+        p.text("Apply", apply, 15.0, 660u32, 1.0, "center", if dark { 0x061626u32 } else { 0xFFFFFFu32 })
+    } else {
+        let undo = box(r.right() - 113.0, y - 22.0, 64.0, 44.0)
+        p.text(action, box(r.x + 18.0, r.y, r.w - 131.0, r.h), 15.0, 590u32)
+        p.button(":undo", "Undo", undo)
+        p.text("Undo", undo, 15.0, 660u32, 1.0, "center", p.accent)
+        p.tool(":dismiss", "Dismiss confirmation", "xmark", r.right() - 27.0, y)
+    }
+}

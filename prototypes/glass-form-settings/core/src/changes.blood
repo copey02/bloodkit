@@ -1,0 +1,179 @@
+namespace ledgerkit
+
+/// Store committed values as well as edits. A host only needs to persist
+/// committed() when revision advances, including an Undo of Apply.
+fn Form.remember(mut f: Form, move before: Vec<Value>) {
+    if f.past.len() >= 32u64 { let _ = f.past.remove(0u64) ?? return }
+    f.past.push(Checkpoint { draft: move before, saved: f.saved.clone() })
+    f.notice = ""
+    f.editing = ""
+}
+
+pub fn Form.can_undo(f: Form) -> bool { f.past.len() > 0u64 }
+
+fn Form.restore(mut f: Form, values: [Value]) {
+    for i in 0..f.entries.len() {
+        let a = values[i]
+        let row = f.entries[i].row
+        if row.is_kit() { f.entries[i].kit.set(a.id, a.number) }
+        else if row.kind == "text" {
+            let m = f.entries[i].editor.model.clone()
+            m.value = a.text.clone()
+            f.entries[i].editor = quillkit.Editor.new(move m)
+        } else { f.entries[i].row.value = a.number }
+        f.entries[i].issue = ""
+    }
+    f.editing = ""
+    f.focus = ""
+    f.search.focus(false)
+}
+
+fn Form.clear_search(mut f: Form) {
+    f.search.dismiss()
+    f.page = 0u64
+    f.list = false
+}
+
+fn Form.check_order(mut f: Form, all: bool) {
+    for i in 0..f.entries.len() {
+        if !all && f.entries[i].issue == "" { continue }
+        let row = f.entries[i].row
+        if row.disabled || (row.kind != "stepper" && row.kind != "slider") { continue }
+        f.entries[i].issue = ""
+        for rule in f.rules.view_of() {
+            if row.id != rule.lower && row.id != rule.upper { continue }
+            let lo = f.index(rule.lower)
+            let hi = f.index(rule.upper)
+            let fix = if f.entries[lo].row.disabled { hi } else { lo }
+            if fix == i && f.entries[lo].number() >= f.entries[hi].number() {
+                f.entries[i].issue = rule.hint.clone()
+                break
+            }
+        }
+    }
+}
+
+pub fn Form.issue(f: Form, id: str) -> str {
+    let i = f.index(id)
+    if i == f.entries.len() { "" } else { f.entries[i].issue.clone() }
+}
+
+fn Form.validate(mut f: Form) -> bool {
+    f.check_order(true)
+    let first = f.entries.len()
+    for i in 0..f.entries.len() {
+        if f.entries[i].row.disabled { continue }
+        if f.entries[i].row.kind == "text" {
+            let _ = f.entries[i].editor.validate()
+            f.entries[i].issue = f.entries[i].editor.issue.clone()
+        }
+        if first == f.entries.len() && f.entries[i].issue != "" { first = i }
+    }
+    if first == f.entries.len() { return true }
+    // A filtered row with a problem must be reachable without clearing the
+    // query by hand. Page selection happens on the next layout pass.
+    f.clear_search()
+    f.selected = f.entries[first].section
+    f.reveal_section = true
+    let id = f.entries[first].row.id.clone()
+    f.reveal = id.clone()
+    let row = f.entries[first].row
+    f.focus = id.clone()
+    if row.kind == "stepper" { f.focus = if row.value > row.min { "${id}:minus" } else { "${id}:plus" } }
+    f.message = "${f.entries[first].row.label}. ${f.entries[first].issue}"
+    if f.entries[first].row.kind == "text" { f.entries[first].editor.focus(true) }
+    false
+}
+
+fn Form.commit(mut f: Form) -> str {
+    if f.dirty() == 0u64 { return "" }
+    if !f.validate() { return "invalid" }
+    // Undo of Apply restores the previous committed settings in one
+    // transaction, even when several sections were edited.
+    f.past.clear()
+    let previous = f.saved.clone()
+    f.remember(move previous)
+    f.saved = f.draft()
+    f.revision += 1u64
+    f.notice = "Changes applied"
+    f.message = f.notice.clone()
+    "apply"
+}
+
+fn Form.reset(mut f: Form) -> str {
+    if f.dirty() == 0u64 { return "" }
+    let before = f.draft()
+    f.remember(move before)
+    let saved = f.saved.clone()
+    f.restore(saved.view_of())
+    f.notice = "Changes reset"
+    f.message = f.notice.clone()
+    "reset"
+}
+
+fn Form.undo(mut f: Form) -> str {
+    let snapshot = f.past.pop() ?? return ""
+    let changed = f.saved != snapshot.saved
+    if changed { f.revision += 1u64 }
+    f.saved = std.mem.take(mut snapshot.saved)
+    f.restore(snapshot.draft.view_of())
+    f.notice = ""
+    f.message = if changed { "Apply undone" } else { "Edit undone" }
+    "undo"
+}
+
+fn Form.edit(mut f: Form, id: str, text: str) -> str {
+    if id == ":search" {
+        if text == f.search.model.value { return "" }
+        f.search.edit(text)
+        f.page = 0u64
+        f.list = false
+        f.reveal = ""
+        return "search"
+    }
+    let i = f.index(id)
+    if i == f.entries.len() || f.entries[i].row.disabled || f.entries[i].row.kind != "text" { return "" }
+    if f.entries[i].editor.model.value == text { return "" }
+    if f.editing != id {
+        let before = f.draft()
+        f.remember(move before)
+        f.editing = id.clone()
+    }
+    f.entries[i].editor.edit(text)
+    f.entries[i].issue = f.entries[i].editor.issue.clone()
+    "edit"
+}
+
+fn Form.step(mut f: Form, i: u64, value: f32) -> str {
+    if !std.f32.is_finite(value) { return "" }
+    let r = f.entries[i].row.clone()
+    let v = std.num.clamp(value.round(), r.min, r.max)
+    if v == r.value || r.disabled { return "" }
+    let before = f.draft()
+    f.remember(move before)
+    f.entries[i].row.value = v
+    if v == r.max && f.focus == "${r.id}:plus" { f.focus = "${r.id}:minus" }
+    if v == r.min && f.focus == "${r.id}:minus" { f.focus = "${r.id}:plus" }
+    f.check_order(false)
+    f.message = "${f.entries[i].row.label}, ${v.to_i32()}${f.entries[i].row.unit}"
+    "edit"
+}
+
+/// A slider drag can emit hundreds of previews but only a release changes
+/// its value. Keep that release as one undo step.
+fn Form.update(mut f: Form, i: u64, e: glasscontrols.Event) -> str {
+    let prior = f.entries[i].number()
+    let changed = f.entries[i].kit.handle(e)
+    if changed == "" || f.entries[i].number() == prior { return "" }
+    let before = f.draft()
+    before[i].number = prior
+    f.remember(move before)
+    f.check_order(false)
+    // VoiceOver may still be reading the previous Metal frame during
+    // activation. Announce the committed option, never a drag preview.
+    if f.entries[i].kit.current(changed) is .Some(t) {
+        if t.role == "switch" { f.message = if t.selected { "${t.label}, on" } else { "${t.label}, off" } }
+        if t.role == "radio" { f.message = "${t.label}, selected" }
+    }
+    "edit"
+}

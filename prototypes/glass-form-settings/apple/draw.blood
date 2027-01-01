@@ -1,0 +1,75 @@
+namespace ledger
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u32() }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let now = app.now()
+    app.title("Ledger")
+    app.on_background(.Input(.Suspend))
+    if !win.settings {
+        app.shortcut("f", bloodkit.MOD_CMD, "Find settings", .Input(.Key("search")))
+        app.shortcut("s", bloodkit.MOD_CMD, "Apply changes", .Input(.Key("apply")))
+        // UIKit caches responder commands. AppKit rebuilds Edit when the field changes.
+        if env.touch || (win.demo.form.can_undo() && !win.demo.form.text_field(win.demo.form.focus)) {
+            app.shortcut_when_not_typing("z", bloodkit.MOD_CMD, "Undo change", .Input(.Key("undo")))
+        }
+        app.shortcut("r", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Reset changes", .Input(.Key("reset")))
+        app.shortcut("g", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Customize glass", .Input(.Key("style")))
+    }
+    let color = win.color
+    win.demo.form.style.accent = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b)
+    let events = app.take_panel_events()
+    let changed = false
+    app.page("settings", if env.touch { "" } else { "Ledger" }) { p =>
+        let wires: Vec<bloodkit.QuillWire> = Vec.new()
+        wires.push(p.quill_field(":search", win.demo.form.search.model.value, win.settings) { ev => text_event(ev) })
+        for value in win.demo.form.draft() {
+            if win.demo.form.text_field(value.id) {
+                wires.push(p.quill_field(value.id, value.text, win.settings) { ev => text_event(ev) })
+            }
+        }
+        p.canvas("photo", 0.0, "Settings") { cv =>
+            let view = env.view(cv.width, cv.height)
+            changed = win.demo.form.view != view
+            let f = win.present(view, now, env.reduced)
+            let fields: Vec<bloodkit.QuillWire> = Vec.new()
+            for wire in wires.view_of() {
+                for field in f.fields.view_of() {
+                    if wire.name == field.id { fields.push(wire.clone()) }
+                }
+            }
+            cv.panel_photo(data.media, glasscontrols.rect(0.0, 0.0, cv.width, cv.height))
+            cv.glass_controls("settings", bloodkit.GlintPanel { frame: std.mem.replace(mut f.panel, glasscontrols.Frame {}),
+                fields: move fields, editors: std.mem.take(mut f.fields), style: win.demo.form.style,
+                grade: win.demo.grade(), blocked: win.settings }) { event => .Input(event.clone()) }
+        }
+    }
+    // A release in the same poll as rotation belongs to the old canvas.
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events, changed)) }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("width", "Width", mut win.demo.form.style.width, 288.0, 610.0)
+                    s.slider("radius", "Corner radius", mut win.demo.form.style.radius, 12.0, 44.0)
+                    s.slider("bend", "Refraction", mut win.demo.form.style.refraction, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.demo.form.style.blur, 0.0, 24.0)
+                    s.slider("tint", "Tint", mut win.demo.form.style.tint, 0.0, 0.8)
+                    s.slider("thumb", "Thumb", mut win.demo.form.style.thumb, 18.0, 30.0)
+                    s.slider("track", "Track", mut win.demo.form.style.track, 3.0, 12.0)
+                    s.slider("elasticity", "Stretch", mut win.demo.form.style.elasticity, 0.0, 1.0)
+                    s.slider("response", "Settle (ms)", mut win.demo.form.style.response, 0.0, 650.0)
+                    s.color_picker("accent", "Accent", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}
