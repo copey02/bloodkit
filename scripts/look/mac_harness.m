@@ -19,6 +19,7 @@
 typedef CGImageRef (*TakePicture)(CGRect, uint32_t, uint32_t, uint32_t);
 
 static BOOL g_was_active;
+static NSHashTable<NSPopover *> *g_openingPopovers;
 static char kPresented;                             // of a canvas: when it showed a frame last
 static const double REFRESH = 1.0 / 60.0;
 static const double QUIET = 0.04, QUIET_FIRST = 0.15; // without a frame; when the app starts it may still read its data
@@ -150,6 +151,10 @@ static void look(void) {
                 double shown = presented(canvas), now = CACurrentMediaTime();
                 BOOL rests = ![master respondsToSelector:@selector(isDisplayLinkPaused)] || master.isDisplayLinkPaused;
                 if (shown <= before || !rests || now - MAX(shown, master.bkLastPresentTime) < quiet) { last = nil; return; }
+                // The window server can repeat a frame while the popover is still opening.
+                for (NSPopover *pop in g_openingPopovers) {
+                    if (pop.contentViewController.isViewLoaded && pop.contentViewController.view.window == w) { last = nil; return; }
+                }
                 [CATransaction flush];
                 NSBitmapImageRep *next = picture(w, take);
                 still = same(last, next);
@@ -182,7 +187,15 @@ static void look(void) {
 
 __attribute__((constructor)) static void start(void) {
     unsetenv("DYLD_INSERT_LIBRARIES");  // not for what the app starts itself
-    [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
-                                                usingBlock:^(NSNotification *n) { (void)n; g_was_active = YES; }];
+    g_openingPopovers = [NSHashTable weakObjectsHashTable];
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    for (NSNotificationName name in @[NSPopoverWillShowNotification, NSPopoverDidShowNotification, NSPopoverDidCloseNotification]) {
+        [nc addObserverForName:name object:nil queue:nil usingBlock:^(NSNotification *n) {
+            if ([n.name isEqual:NSPopoverWillShowNotification]) [g_openingPopovers addObject:n.object];
+            else [g_openingPopovers removeObject:n.object];
+        }];
+    }
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil
+               usingBlock:^(NSNotification *n) { (void)n; g_was_active = YES; }];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ look(); });
 }
