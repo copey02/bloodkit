@@ -1,0 +1,164 @@
+namespace halokit
+
+priv fn draw(mut i: Indicator, ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    i.frame(contextmenu.View { width: 248.0, height: 218.0 }, ms, Style {}, reduced)
+}
+
+priv fn activity() -> Model {
+    let m = Model { kind: "activity", label: "Studio" }
+    m.bands.push(Band { label: "Film", value: 0.92 })
+    m.bands.push(Band { label: "Audio", value: 0.62 })
+    m.bands.push(Band { label: "Data", value: 0.35 })
+    m
+}
+
+test "a half-filled gauge bisects the disk and a quarter accounts for the curvature" {
+    assert(liquid_height(0.0) == 0.0 && liquid_height(0.5) == 0.5 && liquid_height(1.0) == 1.0)
+    assert((liquid_height(0.25) - 0.298).abs() < 0.001)
+    let last = 0.0f32
+    for n in 1u32..1001u32 {
+        let v = n.to_f32() * 0.001
+        let h = liquid_height(v)
+        assert(h > last && (h + liquid_height(1.0 - v) - 1.0).abs() < 0.0003)
+        last = h
+    }
+}
+
+test "a centered ring uses the short side of the host" {
+    let i = Indicator.new(Model { label: "Track", kind: "ring", value: 0.25 })
+    let f = draw(mut i)
+    assert(f.lenses[0].box == rect(15.0, 0.0, 218.0, 218.0))
+    assert(f.lenses[0].amount == 0.25 && f.targets[0].value == "25%" && !f.moving)
+}
+
+test "the spring is independent of refresh rate" {
+    let a = Indicator.new(Model { label: "A" })
+    let b = Indicator.new(Model { label: "B" })
+    assert(a.set(0.7) && b.set(0.7))
+    for _ in 0u32..10u32 { let _ = a.tick(10.0, Style {}, false) }
+    let _ = b.tick(100.0, Style {}, false)
+    assert((a.displayed() - b.displayed()).abs() <= 0.00001 && b.displayed() > 0.0)
+}
+
+test "a reversal keeps momentum but cannot spill outside the track" {
+    let i = Indicator.new(Model { label: "Signal" })
+    let _ = i.set(1.0)
+    let _ = i.tick(58.0, Style {}, false)
+    let last = i.displayed()
+    let _ = i.set(0.0)
+    let _ = i.tick(2.0, Style {}, false)
+    assert(i.displayed() > last)
+    for k in 1u32..80u32 {
+        let _ = i.set(if k % 3u32 == 0u32 { -3.0 } else { 9.0 })
+        let _ = i.tick(k.to_f32(), Style {}, false)
+        assert(i.displayed() >= 0.0 && i.displayed() <= 1.0)
+    }
+    assert(!i.tick(1500.0, Style {}, false) && i.displayed() == i.fraction())
+}
+
+test "progress is accessible before pixels catch up" {
+    let i = Indicator.new(Model { label: "Assets" })
+    assert(i.set(0.39))
+    let f = draw(mut i, 16.0)
+    assert(f.moving && f.lenses[0].amount < 0.39)
+    assert(f.message == "Assets, 39%" && f.targets[0].value == "39%")
+    assert(draw(mut i).message == "")
+}
+
+test "only milestones and transitions speak" {
+    let i = Indicator.new(Model { label: "Render" })
+    let reports = 0u32
+    for n in 0u32..101u32 {
+        let _ = i.set(n.to_f32() / 100.0, if n == 100u32 { "complete" } else { "active" })
+        if i.take_announcement() != "" { reports += 1u32 }
+    }
+    assert(reports == 4u32)
+    let _ = i.set(0.35, "error")
+    assert(i.take_announcement() == "Render, Error, 35%")
+    let _ = i.set(0.35, "error")
+    assert(i.take_announcement() == "")
+}
+
+test "one through four bands fit a very small host" {
+    let m = Model { label: "All", kind: "activity" }
+    assert(!m.valid())
+    for _ in 0u32..4u32 {
+        m.bands.push(Band { label: "Sample", value: 0.23 })
+        assert(m.valid())
+        let i = Indicator.new(m.clone())
+        let v = contextmenu.View { width: 34.0, height: 40.0 }
+        let f = i.frame(v, 10.0, Style { width: 36.0, gap: 14.0 }, true)
+        let available = 35.0f32
+        for l in f.lenses.view_of() {
+            assert(l.box.w < available && l.width > 0.0)
+            available = l.box.w - 2.0 * l.width
+        }
+        assert(available >= 14.0)
+    }
+    m.bands.push(Band { label: "One too many", value: 0.0 })
+    assert(!m.valid())
+}
+
+test "activity keeps every band's value and identity" {
+    let i = Indicator.new(activity())
+    let f = draw(mut i)
+    assert(f.lenses.len() == 3u64 && f.targets.len() == 1u64)
+    assert(f.targets[0].value == "63%, Film 92%, Audio 62%, Data 35%")
+    assert(!i.set(0.2))
+    let model = activity()
+    model.bands[1].value = 0.5
+    assert(i.update(move model))
+    let changed = draw(mut i, 20.0)
+    assert(changed.lenses[1].amount < 0.62 && changed.lenses[0].amount == 0.92)
+}
+
+test "a failed update leaves the previous state intact" {
+    let i = Indicator.new(Model { label: "Files", value: 0.25 })
+    assert(!i.set(0.7, "unknown"))
+    assert(!i.update(Model { label: "", value: 0.9 }))
+    assert(!i.update(Model { label: "Files", kind: "other" }))
+    assert(i.fraction() == 0.25)
+}
+
+test "reduced motion keeps an indeterminate shape but no clock" {
+    let i = Indicator.new(Model { label: "Sync", kind: "spinner" })
+    let a = draw(mut i, 56.0, true)
+    let b = draw(mut i, 345.0, true)
+    assert(a.targets[0].busy && a.targets[0].value == "In progress")
+    assert(!a.moving && a == b && a.lenses[0].amount > 0.0)
+    assert(draw(mut i, 95.0).moving)
+}
+
+test "an indeterminate bar reverses inside its own pill" {
+    let i = Indicator.new(Model { label: "Fetch", state: "busy" })
+    for step in 0u32..160u32 {
+        let a = draw(mut i, step.to_f32()).lenses[0]
+        assert(a.amount > 0.0 && a.start >= 0.0 && a.start + a.amount <= 1.0)
+    }
+}
+
+test "completion seals the ring once and goes idle" {
+    let i = Indicator.new(Model { kind: "spinner", label: "Loading" })
+    let _ = draw(mut i, 800.0)
+    assert(i.set(0.39, "complete"))
+    let f = draw(mut i, 120.0)
+    assert(f.moving && f.lenses[0].pulse > 0.5 && f.ink[1].text == "checkmark")
+    let idle = draw(mut i, 980.0)
+    assert(!idle.moving && idle.lenses[0].amount == 1.0 && !idle.targets[0].busy)
+}
+
+test "error retains the previous amount and uses an icon" {
+    let i = Indicator.new(Model { label: "File", kind: "gauge" })
+    assert(i.set(0.78, "error"))
+    let f = draw(mut i, 0.0, true)
+    assert(f.lenses[0].amount == liquid_height(0.78) && f.ink[0].text == "exclamationmark")
+    assert(!f.moving)
+}
+
+test "solid glass and copied settings use the same resolved style" {
+    let s = Style { width: 900.0, accent: 0xAF001122u32, response: -5.0 }
+    let g = s.finish(true)
+    assert(g.tube.opaque && g.cell.opaque && g.plate.opaque)
+    assert(g.style.accent == 0x1122u32 && s.literal().contains("width: 36.000"))
+    assert(g.style.response == 0.0 && g.tube.refraction == 0.0)
+}

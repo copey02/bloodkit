@@ -1,0 +1,138 @@
+namespace downlink
+
+fn Transfer.button(mut t: Transfer, id: str, b: contextmenu.Box, label: str, disabled: bool = false) {
+    t.targets.push(halokit.Target { id: id.clone(), label: label.clone(), box: b, role: "button", disabled })
+}
+
+fn Transfer.details(mut t: Transfer, b: contextmenu.Box) {
+    t.button("details", b, if t.detail { "Show transfer controls" } else { "Show indicator" })
+}
+
+fn Transfer.rebuild(mut t: Transfer) {
+    t.targets.clear()
+    let l = t.layout
+    let p = l.panel
+    if p.w <= 0.0 { return }
+    if !l.mini || t.detail {
+        let b = l.modes
+        let w = (b.w - 8.0 - if l.mini { 44.0 } else { 0.0 }) / 3.0
+        for n in 0u32..3u32 {
+            t.targets.push(halokit.Target { id: mode_id(n), label: mode(n), value: "Indicator",
+                role: "radio", selected: n == t.mode, box: rect(b.x + 4.0 + n.to_f32() * w, b.y, w, b.h) })
+        }
+        if l.mini {
+            t.details(rect(b.right() - 48.0, b.y, 44.0, b.h))
+            return
+        }
+    }
+    let pad = l.pad
+    let edge = p.right() - pad
+    let top = p.y + (l.header - 44.0) * 0.5
+    if l.mini { t.details(rect(edge - 92.0, top, 44.0, 44.0)) }
+    t.button("style", rect(edge - 44.0, top, 44.0, 44.0), "Customize glass")
+    let w = p.w - pad * 2.0
+    let gap = halokit.limit((w - 202.0) * 0.087, 3.0, 12.0)
+    let y = p.bottom() - (l.footer + 44.0) * 0.5
+    let primary = w - (44.0 + gap) * 3.0
+    t.button("main", rect(p.x + pad, y, primary, 44.0), "${t.primary()} transfer")
+    t.button("loss", rect(edge - 132.0 - gap * 2.0, y, 44.0, 44.0), "Simulate signal loss",
+        t.state == "complete" || t.state == "error")
+    t.button("finish", rect(edge - 88.0 - gap, y, 44.0, 44.0), "Complete transfer", t.state == "complete")
+    t.button("reset", rect(edge - 44.0, y, 44.0, 44.0), "Reset transfer")
+    if t.focus != "" && t.target(t.focus) is .None { t.focus = "main" }
+    if t.held != "" && t.target(t.held) is .None { t.cancel() }
+}
+
+pub fn Transfer.viewport(mut t: Transfer, v: contextmenu.View) {
+    if t.view == v { return }
+    t.view = v
+    t.cancel()
+    t.hover = ""
+    t.layout = layout(v)
+    if !t.layout.mini { t.detail = false }
+    t.rebuild()
+    if t.focus != "" && t.target(t.focus) is .None { t.focus = "" }
+}
+
+fn Transfer.cancel(mut t: Transfer) {
+    t.inside = false
+    t.held = ""
+}
+
+fn Transfer.target(t: Transfer, id: str) -> Option<halokit.Target> {
+    for a in t.targets.view_of() {
+        if a.id == id && !a.disabled { return .Some(a.clone()) }
+    }
+    .None
+}
+
+fn Transfer.hit(t: Transfer, p: contextmenu.Point) -> str {
+    for a in t.targets.view_of() {
+        if !a.disabled && a.box.contains(p) { return a.id.clone() }
+    }
+    ""
+}
+
+fn Transfer.tab(mut t: Transfer, back: bool) {
+    let len = t.targets.len()
+    if len == 0u64 { return }
+    let index = if back { 0u64 } else { len - 1u64 }
+    for i in 0..len { if t.targets[i].id == t.focus { index = i; break } }
+    for _ in 0..len {
+        index = if back { (index + len - 1u64) % len } else { (index + 1u64) % len }
+        let a = t.targets[index]
+        if !a.disabled && (a.role != "radio" || a.selected) { t.focus = a.id.clone(); return }
+    }
+}
+
+fn Transfer.key(mut t: Transfer, key: str) -> str {
+    if key == "tab" || key == "backtab" { t.tab(key == "backtab"); return "" }
+    if key == "escape" { t.focus = ""; return "" }
+    let .Some(a) = t.target(t.focus) else { return "" }
+    if key == "space" || key == "enter" { return t.action(a.id) }
+    if a.role != "radio" { return "" }
+    let n = match key {
+        "up" | "left" => (t.mode + 2u32) % 3u32,
+        "down" | "right" => (t.mode + 1u32) % 3u32,
+        "home" => 0u32, "end" => 2u32, _ => return "",
+    }
+    t.focus = mode_id(n)
+    t.action(mode_id(n))
+}
+
+fn Transfer.pointer(mut t: Transfer, phase: halokit.Phase, p: contextmenu.Point) -> str {
+    if !p.valid() { t.cancel(); return "" }
+    let over = t.hit(p)
+    if phase is .Hover { t.hover = over.clone(); return "" }
+    if phase is .Down {
+        if t.held != "" { t.cancel(); return "" }
+        t.focus = ""
+        t.held = over.clone()
+    }
+    if t.held == "" { return "" }
+    if t.held.starts_with("view:") && over.starts_with("view:") { t.held = over.clone() }
+    t.inside = over == t.held
+    if phase is .Up {
+        let commit = t.inside
+        t.cancel()
+        if commit { return t.action(over) }
+    }
+    ""
+}
+
+pub fn Transfer.handle(mut t: Transfer, ev: halokit.Event) -> str {
+    let id = ""
+    match ev {
+        .Cancel => t.cancel(),
+        .Suspend => { t.cancel(); t.hover = "" },
+        .Focus(key) => t.focus = if t.target(key) is .Some(_) { key.clone() } else { "" },
+        .Key(key) => { t.cancel(); id = t.key(key) },
+        .Activate(key) => {
+            t.cancel()
+            if t.target(key) is .Some(_) { id = t.action(key) }
+        },
+        .Pointer(phase, p, _) => id = t.pointer(phase, p),
+    }
+    if id != "" { t.revision += 1u64 }
+    id
+}

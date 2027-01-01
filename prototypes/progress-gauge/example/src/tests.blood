@@ -1,0 +1,156 @@
+namespace downlink
+
+priv fn test_center(b: contextmenu.Box) -> contextmenu.Point {
+    contextmenu.Point { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+}
+
+priv fn desktop() -> contextmenu.View { contextmenu.View { width: 904.0, height: 612.0 } }
+
+priv fn transfer() -> Transfer {
+    let t = Transfer.new()
+    t.viewport(desktop())
+    t
+}
+
+priv fn timeslice(mut t: Transfer, ms: f32) -> halokit.Frame { t.frame(desktop(), ms, false) }
+
+test "streams conserve the total all the way to the endpoints" {
+    let t = transfer()
+    for n in 0u32..101u32 {
+        t.seek(n.to_f32() * 0.01)
+        let sum = t.part(0u32) + t.part(1u32) + t.part(2u32)
+        assert((sum - t.amount * 3.0).abs() < 0.00001)
+        assert(t.part(0u32) <= 1.0 && t.part(2u32) >= 0.0)
+    }
+}
+
+test "the three glass charts are independent views of one transfer" {
+    let t = transfer()
+    let rings = timeslice(mut t, 0.0)
+    assert(rings.targets.len() == 12u64)
+    assert(rings.targets[0].value == "Paused, 68%" && rings.targets[3].value == "Paused, 45%")
+    assert(!rings.moving && rings.lenses[1].kind == "ring")
+    assert(t.handle(.Activate("view:1")) == "view:1")
+    let liquid = timeslice(mut t, 0.0)
+    assert(liquid.lenses[0].kind == "gauge" && liquid.lenses[0].amount == halokit.liquid_height(t.amount))
+    assert(t.handle(.Activate("view:2")) == "view:2")
+    let orbit = timeslice(mut t, 150.0)
+    assert(orbit.moving && orbit.lenses[1].start > 0.0 && orbit.targets[0].value == "Paused, 68%")
+    assert(!t.frame(desktop(), 150.0, true).moving)
+}
+
+test "connection latency is removed exactly once across frame boundaries" {
+    let t = transfer()
+    let _ = t.handle(.Activate("main"))
+    assert(t.take_announcement() == "Downlink, Connecting, 68%")
+    let busy = timeslice(mut t, 1399.0)
+    assert(t.state == "busy" && busy.targets[0].busy && busy.targets[1].busy)
+    let live = timeslice(mut t, 361.0)
+    assert(!live.targets[0].busy && t.state == "active" && (t.amount - 0.69).abs() < 0.00001)
+    assert(t.take_announcement() == "Downlink, Receiving, 69%")
+    assert(t.take_announcement() == "")
+}
+
+test "pause and retry preserve bytes, finish and replay reset correctly" {
+    let t = transfer()
+    let _ = t.handle(.Activate("main"))
+    let _ = timeslice(mut t, 2900.0)
+    let _ = t.handle(.Activate("main"))
+    let old = t.amount
+    assert(!timeslice(mut t, 8000.0).moving && old == t.amount)
+    assert(t.handle(.Activate("loss")) == "loss")
+    assert(t.handle(.Activate("loss")) == "" && t.amount == old)
+    let _ = t.handle(.Activate("main"))
+    assert(t.state == "busy" && t.amount == old)
+    let _ = timeslice(mut t, 60000.0)
+    assert(t.state == "complete" && t.amount == 1.0)
+    assert(t.handle(.Activate("finish")) == "" && t.handle(.Activate("loss")) == "")
+    let _ = t.handle(.Activate("main"))
+    assert(t.state == "busy" && t.amount == 0.0)
+    let _ = t.handle(.Activate("reset"))
+    assert(t.state == "paused" && t.status() == "Ready")
+}
+
+test "an active transfer announces a boundary once and then stays quiet" {
+    let t = transfer()
+    let _ = t.handle(.Activate("main"))
+    let _ = timeslice(mut t, 1400.0)
+    let _ = t.take_announcement()
+    let _ = timeslice(mut t, 2200.0)
+    assert(t.take_announcement() == "")
+    let _ = timeslice(mut t, 350.0)
+    assert(t.take_announcement() == "Downlink, Receiving, 75%")
+    let _ = timeslice(mut t, 350.0)
+    assert(t.take_announcement() == "")
+    let _ = timeslice(mut t, 20000.0)
+    assert(t.take_announcement() == "Downlink, Complete, 100%")
+    assert(!timeslice(mut t, 2000.0).moving && t.take_announcement() == "")
+}
+
+test "radio keys wrap and tab skips the disabled actions" {
+    let t = transfer()
+    let _ = t.handle(.Key("tab"))
+    assert(t.focus == "view:0")
+    assert(t.handle(.Key("left")) == "view:2")
+    assert(t.handle(.Key("right")) == "view:0")
+    assert(t.handle(.Key("end")) == "view:2")
+    assert(t.handle(.Key("home")) == "view:0")
+    let _ = t.handle(.Focus("finish"))
+    assert(t.handle(.Key("space")) == "finish" && t.focus == "main")
+    let _ = t.handle(.Key("tab"))
+    assert(t.focus == "reset")
+    let _ = t.handle(.Key("backtab"))
+    assert(t.focus == "main")
+    let _ = t.handle(.Key("escape"))
+    assert(t.focus == "" && t.handle(.Key("enter")) == "")
+}
+
+test "capture can slide across the mode selector and commit only at release" {
+    let t = transfer()
+    let start = test_center(t.targets[0].box)
+    let end = test_center(t.targets[1].box)
+    let _ = t.handle(.Pointer(.Down, start, 0.0))
+    let _ = t.handle(.Pointer(.Move, end, 0.1))
+    assert(t.mode == 0u32)
+    assert(t.handle(.Pointer(.Up, end, 0.2)) == "view:1")
+    assert(t.revision == 1u64 && t.mode == 1u32)
+}
+
+test "stale clicks cannot survive a cancel, a resize, or loss of focus" {
+    let t = transfer()
+    let p = test_center(t.targets[4].box)
+    let _ = t.handle(.Pointer(.Down, p, 0.0))
+    let _ = t.handle(.Cancel)
+    assert(t.handle(.Pointer(.Up, p, 0.1)) == "")
+    let _ = t.handle(.Pointer(.Down, p, 0.2))
+    let _ = t.handle(.Suspend)
+    assert(t.handle(.Pointer(.Up, p, 0.3)) == "")
+    let _ = t.handle(.Pointer(.Down, p, 0.4))
+    t.viewport(contextmenu.View { width: 414.0, height: 808.0 })
+    assert(t.handle(.Pointer(.Up, p, 0.5)) == "" && t.state == "paused")
+}
+
+test "short windows preserve keyboard access and a spoken total in either view" {
+    let t = transfer()
+    let v = contextmenu.View { width: 275.0, height: 255.0, scale: 1.6, touch: true }
+    let panel = t.frame(v, 0.0, true)
+    assert(panel.targets[0].id == "total" && panel.targets.len() == 10u64)
+    let _ = t.handle(.Activate("details"))
+    let chart = t.frame(v, 0.0, true)
+    assert(chart.targets.len() == 5u64 && chart.targets[0].value == "Paused, 68%")
+    assert(t.handle(.Key("down")) == "view:1" && t.handle(.Activate("main")) == "")
+    let _ = t.handle(.Key("tab"))
+    assert(t.handle(.Key("enter")) == "details")
+    assert(t.mode == 1u32 && t.focus == "details")
+}
+
+test "reduced motion snaps the requested value but the job keeps advancing" {
+    let t = transfer()
+    let _ = t.handle(.Activate("main"))
+    let live = t.frame(desktop(), 5000.0, true)
+    assert(live.moving && t.state == "active")
+    assert(live.lenses[2].amount == t.amount && live.lenses[2].wave == 0.0)
+    let _ = t.handle(.Activate("loss"))
+    let error = t.frame(desktop(), 16.0, true)
+    assert(!error.moving && error.lenses[1].pulse < 0.0001)
+}
