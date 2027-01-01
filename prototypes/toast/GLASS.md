@@ -35,6 +35,8 @@ Apply a continuous curve to the whole face. Use the distance to white for dark i
 
 The [light](../../docs/images/glass-light.png) and [dark](../../docs/images/glass-dark.png) captures show the same 2× crops in three columns. The first column uses an inactive [NSGlassEffectView](https://developer.apple.com/documentation/appkit/nsglasseffectview) on macOS 27.2. The next two show BloodKit before and after the change. The Mac kept its existing system appearance settings. Clear deliberately retains finer detail than the inactive reference, with extra contrast for labels.
 
+The [light](../../docs/images/glass-ramp-light.png) and [dark](../../docs/images/glass-ramp-dark.png) test charts use gray ramps in the top two rows and solid fills in the bottom two. In the middle column, look for a flat patch across the gradient and a stripe across the even background.
+
 To check Regular, put a 400 × 148 pt panel with a 30 pt corner radius over a horizontal gray ramp. Across the center 330 pt, BloodKit Metal’s mean absolute difference from AppKit dropped from 15.25 to 1.62 levels in light appearance and from 24.68 to 3.62 in dark appearance, on a scale of 0 to 255. On a black-to-white step, the distance from 10% to 90% brightness measured 40 and 30 pt, compared with AppKit’s 39.5 and 30 pt.
 
 The Metal pixel test checks tone order and uniformity. The [browser test](tests/browser.cjs) compares 940 samples between WebGPU and Canvas on ramps and solid panels, including odd image sizes.
