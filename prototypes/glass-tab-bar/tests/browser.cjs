@@ -47,6 +47,13 @@ async function exercise(browser,renderer,phone){
   await key("ArrowLeft");assert.equal((await snapshot()).active,"Summit");
   await key("Meta+9");assert.equal((await snapshot()).active,"River");
   await key("Meta+3");assert.equal((await snapshot()).active,"Tide");
+  const before=await snapshot();
+  await key("Control+Tab");assert.equal((await snapshot()).active,"BlueHour");
+  await key("Control+Shift+Tab");assert.equal((await snapshot()).active,"Tide");
+  await key("Shift+ArrowRight");
+  assert.equal((await snapshot()).tabs[3].id,"Tide");
+  assert.equal((await snapshot()).active,"Tide");
+  await key("Shift+ArrowLeft");assert.deepEqual(await snapshot(),before);
   const n=(await snapshot()).tabs.length;
   // Window commands and reopen-closed-tab belong to the browser.
   assert.deepEqual(await page.evaluate(()=>["t","w"].map(key=>document.activeElement.dispatchEvent(

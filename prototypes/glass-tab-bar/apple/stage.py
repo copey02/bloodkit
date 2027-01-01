@@ -31,7 +31,8 @@ def input_hooks(kit):
             if rtl { "earlier" } else { "later" }
         } else if rtl { "left" } else { "right" },''')
     marker = "    if ev.kind == EV_KEY_DOWN"
-    replace(path, marker, """    if ev.kind == EV_KEY_DOWN && ev.a == 48u32 && (ev.mods & MOD_CTRL) != 0u32 {
+    replace(path, marker, """    if ev.kind == EV_KEY_DOWN && ev.a == 48u32 && !ctx_is_text_focused(ctx)
+        && (ev.mods & (MOD_CTRL | MOD_CMD | MOD_ALT)) == MOD_CTRL {
         rt.panel_capture = false
         inp.panel_events.push(.Key(if (ev.mods & MOD_SHIFT) != 0u32 { "previous" } else { "next" }))
         return true
@@ -106,9 +107,28 @@ def input_hooks(kit):
 
 
 def commands(kit):
+    PANELS["SHEET"]["hardware"](kit)
+    private = kit / "ios/private"
+    marker = "    _scrollToTopSentinel.isAccessibilityElement = NO;"
+    replace(private / "22_root_controller_and_scene.inc", marker,
+            marker + "\n    _scrollToTopSentinel.accessibilityElementsHidden = YES;")
+    # Forward Shift+Left/Right and Control+[Shift+]Tab only on the canvas.
+    # Leave text selection, VoiceOver chords and sheets on UIKit's path.
+    keys = private / "20_control_sync_and_events.inc"
+    replace(keys, "                case UIKeyboardHIDUsageKeyboardDeleteOrBackspace: code = 51; break;",
+            """                case UIKeyboardHIDUsageKeyboardPageUp: code = 116; break;
+                case UIKeyboardHIDUsageKeyboardPageDown: code = 121; break;""")
+    replace(keys, "        if ((!(mods & UIKeyModifierShift) || keyCode == UIKeyboardHIDUsageKeyboardTab) && "
+            "!(mods & (UIKeyModifierAlternate | UIKeyModifierControl | UIKeyModifierCommand)) &&",
+            """        BOOL tab = keyCode == UIKeyboardHIDUsageKeyboardTab;
+        BOOL horizontal = keyCode == UIKeyboardHIDUsageKeyboardLeftArrow || keyCode == UIKeyboardHIDUsageKeyboardRightArrow;
+        if (!(mods & UIKeyModifierAlternate) && (!(mods & UIKeyModifierControl) || tab) &&
+            (!hasShift || tab || horizontal) &&""")
+    replace(keys, "                ev.mods = (mods & UIKeyModifierShift) ? 1 : 0;",
+            """                ev.mods = (hasShift ? BK_MOD_SHIFT : 0) | ((mods & UIKeyModifierControl) ? BK_MOD_CTRL : 0);""")
     # Publish the same declared shortcuts on the canvas responder. On
     # iPhone the app's menu builder alone does not install its key commands.
-    menu = kit / "ios/private/16_context_menus_and_keyboard.inc"
+    menu = private / "16_context_menus_and_keyboard.inc"
     replace(menu, "k.wantsPriorityOverSystemBehavior = NO;",
             "k.wantsPriorityOverSystemBehavior = (mods & UIKeyModifierCommand) != 0;")
     marker = "- (void)bkInvokeCommand:(UICommand *)command {"
@@ -182,7 +202,6 @@ def stage(packages, target, panel_optics, art):
     PANELS["geometry"](kit)
     PANELS["controls"](kit)
     input_hooks(kit)
-    LOOM["keyboard"](kit)
     commands(kit)
     PANELS["metal"](kit, panel_optics)
     LOOM["surfaces"](kit)
