@@ -1,0 +1,63 @@
+namespace quillkit
+
+/// edit and paste supply the full value after the replacement. A key
+/// is already normalized for reading direction by the platform editor.
+@derive(Eq, std.Json)
+pub struct Event {
+    pub kind: str
+    pub id: str = ""
+    pub text: str = ""
+}
+
+@derive(Eq, std.Json)
+pub struct Change {
+    pub action: str = ""
+    pub focus: str = ""
+    pub handled: bool = false
+}
+
+pub fn action(name: str, focus: str = "") -> Change {
+    Change { action: name.clone(), focus: focus.clone(), handled: true }
+}
+
+pub fn Editor.handle(mut e: Editor, id: str, event: Event) -> Change {
+    let key = event.id
+    if key == id {
+        if event.kind == "focus" || event.kind == "press" {
+            e.focus(true)
+            return action("focus", if event.kind == "press" { id } else { "" })
+        }
+        if event.kind == "blur" { e.focus(false); return action("blur") }
+        if event.kind == "edit" || event.kind == "paste" {
+            e.edit(event.text, event.kind == "paste")
+            return action("edit")
+        }
+        if event.kind == "validate" { return action(if e.validate() { "valid" } else { "invalid" }) }
+        if event.kind == "key" {
+            if e.key(event.text) {
+                if e.model.kind == "search" && !e.expanded { return action("close", "-") }
+                return action("key")
+            }
+            if event.text == "enter" && e.model.kind != "area" {
+                return action(if e.validate() { "submit" } else { "invalid" })
+            }
+        }
+    }
+    if event.kind != "press" { return Change {} }
+    if e.model.kind == "search" {
+        if key == "${id}:open" { e.focus(true); return action("open", id) }
+        if key == "${id}:clear" { e.edit(""); e.focus(true); return action("clear", id) }
+        if key == "${id}:close" { e.dismiss(); return action("close", "-") }
+    } else if e.model.kind == "tokens" {
+        for i in 0..e.model.tags.len() {
+            if key == "${id}:remove:${i}" && e.remove(i) { return action("remove", id) }
+            if key == "${id}:more:${i}" {
+                e.first = i
+                e.selected = -1i32
+                e.message = "Tags starting with ${e.model.tags[i]}"
+                return action("more", id)
+            }
+        }
+    }
+    Change {}
+}

@@ -1,0 +1,245 @@
+namespace quillkit
+
+/// User-visible limits count graphemes, not the bytes in the backing string.
+pub fn length(text: str) -> u64 {
+    let count = 0u64
+    let p = 0u64
+    while p < text.len() {
+        p = std.text.cluster_at(text, p).end
+        count += 1u64
+    }
+    count
+}
+
+priv fn one_line(text: str) -> str {
+    text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+}
+
+priv fn delimiters(text: str) -> str {
+    text.replace("\r", ",").replace("\n", ",").replace("\t", ",").replace(";", ",").replace("，", ",")
+}
+
+priv fn index_of(items: [str], text: str) -> i32 {
+    let needle = text.lower()
+    for i in 0..items.len() { if items[i].lower() == needle { return i.to_i32() } }
+    -1i32
+}
+
+@derive(Eq, std.Json)
+pub struct Model {
+    pub kind: str = "field"
+    pub label: str
+    pub placeholder: str = ""
+    pub value: str = ""
+    pub tags: Vec<str> = Vec.new()
+    pub required: bool = false
+    pub limit: u64 = 0u64
+    pub capacity: u64 = 12u64
+    pub tag_limit: u64 = 32u64
+}
+
+pub fn Model.valid(m: Model) -> bool {
+    if m.label.trim() == "" { return false }
+    if m.kind != "tokens" {
+        return m.tags.len() == 0u64 && (m.kind == "field" || m.kind == "area" || m.kind == "search")
+    }
+    if m.capacity == 0u64 || m.capacity > 256u64 || m.tags.len() > m.capacity || m.tag_limit == 0u64 { return false }
+    let seen: Set<str> = Set.new()
+    for tag in m.tags.view_of() {
+        if tag.trim() == "" || tag != tag.trim() || delimiters(tag).contains(",") ||
+            length(tag) > m.tag_limit || !seen.insert(tag.lower()) { return false }
+    }
+    true
+}
+
+priv fn Model.collect(m: Model, mut items: Vec<str>, mut duplicate: i32) -> str {
+    for part in delimiters(m.value).split(",") {
+        let item = part.trim()
+        if item == "" { continue }
+        if length(item) > m.tag_limit {
+            return "Up to ${m.tag_limit} characters"
+        }
+        let i = index_of(items.view_of(), item)
+        if i >= 0i32 { duplicate = i; continue }
+        if items.len() >= m.capacity {
+            return "Up to ${m.capacity} tags"
+        }
+        items.push(item.clone())
+    }
+    ""
+}
+
+pub fn Model.problem(m: Model) -> str {
+    if m.kind == "tokens" {
+        let items = m.tags.clone()
+        let duplicate = -1i32
+        let problem = m.collect(mut items, mut duplicate)
+        if problem != "" { return problem }
+        if m.required && items.len() == 0u64 { return "Add a tag" }
+    } else {
+        if m.required && m.value.trim() == "" { return "Required" }
+        if m.limit > 0u64 && length(m.value) > m.limit { return "Up to ${m.limit} characters" }
+    }
+    ""
+}
+
+pub struct Editor {
+    pub model: Model
+    pub focused: bool = false
+    pub expanded: bool = false
+    pub selected: i32 = -1i32
+    pub issue: str = ""
+    pub message: str = ""
+    pub motion: Motion = Motion {}
+    pub first: u64 = 0u64
+    observed: bool = false
+}
+
+pub fn Editor.new(move model: Model) -> Editor {
+    if !model.valid() { model = Model { label: "Text" } }
+    if model.kind != "area" && model.kind != "tokens" { model.value = one_line(model.value) }
+    let field = Editor { model: move model }
+    field.motion.label = if field.raised() { 1.0 } else { 0.0 }
+    field
+}
+
+pub fn Editor.replace(mut f: Editor, move model: Model) -> bool {
+    if !model.valid() { return false }
+    let same = f.model.kind == model.kind
+    let focused = f.focused
+    let open = f.expanded
+    let motion = f.motion
+    f = Editor.new(move model)
+    if same {
+        f.focused = focused
+        f.expanded = open
+        f.motion = motion
+    }
+    true
+}
+
+pub fn Editor.take_announcement(mut f: Editor) -> str { std.mem.take(mut f.message) }
+
+pub fn Editor.raised(f: Editor) -> bool {
+    f.focused || f.model.value != "" || f.model.tags.len() > 0u64 || f.issue != ""
+}
+
+pub fn Editor.error(mut f: Editor, message: str) {
+    if f.issue != message && message != "" { f.message = "${f.model.label}, ${message}" }
+    f.issue = message.clone()
+}
+
+pub fn Editor.validate(mut f: Editor) -> bool {
+    f.observed = true
+    f.error(f.model.problem())
+    f.issue == ""
+}
+
+pub fn Editor.focus(mut f: Editor, active: bool) {
+    if !active && f.focused {
+        f.selected = -1i32
+        if f.model.kind != "search" { let _ = f.validate() }
+    }
+    f.focused = active
+    if active && f.model.kind == "search" { f.expanded = true }
+}
+
+pub fn Editor.dismiss(mut f: Editor) {
+    f.focus(false)
+    if f.model.kind == "search" {
+        f.model.value = ""
+        f.expanded = false
+    }
+}
+
+/// Parse a batch atomically. If any item fails, leave the original paste in
+/// the editor so it can be corrected. A duplicate never admits a second tag.
+pub fn Editor.commit(mut f: Editor) -> bool {
+    if f.model.kind != "tokens" { return false }
+    let items = f.model.tags.clone()
+    let start = items.len()
+    let duplicate = -1i32
+    let problem = f.model.collect(mut items, mut duplicate)
+    if problem != "" {
+        // Single-line hosts would otherwise silently join adjacent rows.
+        f.model.value = f.model.value.replace("\r\n", ",").replace("\r", ",").replace("\n", ",").replace("\t", ",")
+        f.error(problem)
+        return false
+    }
+    f.selected = -1i32
+    let count = items.len() - start
+    if count == 0u64 && duplicate >= 0i32 {
+        f.selected = duplicate
+        f.message = "${items[duplicate.to_u64()]} already added"
+    } else if count == 1u64 { f.message = "Added ${items[start]}" }
+    else if count > 1u64 { f.message = "Added ${count} tags" }
+    if count > 0u64 { f.first = items.len() - 1u64 }
+    f.model.tags = move items
+    f.model.value = ""
+    if f.observed || f.issue != "" { return f.validate() }
+    true
+}
+
+/// Pass the whole committed text after an edit. The native host keeps
+/// ownership of marked text, the insertion point and replacement ranges.
+pub fn Editor.edit(mut f: Editor, text: str, pasted: bool = false) {
+    f.selected = -1i32
+    if f.model.kind == "tokens" {
+        let split = delimiters(text)
+        let batch = pasted || text.len() > f.model.value.len() + 1u64
+        f.model.value = text.clone()
+        if split.contains(",") && (batch || split.ends_with(",")) {
+            let _ = f.commit()
+            return
+        }
+    } else {
+        f.model.value = if f.model.kind == "area" { text.clone() } else { one_line(text) }
+    }
+    if f.observed || f.issue != "" { f.error(f.model.problem()) }
+}
+
+pub fn Editor.remove(mut f: Editor, i: u64) -> bool {
+    if i >= f.model.tags.len() { return false }
+    try {
+        let item = f.model.tags.remove(i)?
+        f.message = "Removed ${item}"
+    } catch { std.NotFound { .. } => return false }
+    f.selected = -1i32
+    if f.first > i { f.first -= 1u64 }
+    if f.first >= f.model.tags.len() { f.first = 0u64 }
+    if f.observed || f.issue != "" { f.error(f.model.problem()) }
+    true
+}
+
+pub fn Editor.select(mut f: Editor, at: i32) {
+    f.selected = if at >= 0i32 && at < f.model.tags.len().to_i32() { at } else { -1i32 }
+    let n = f.selected
+    if n >= 0i32 {
+        f.message = "${f.model.tags[n.to_u64()]}, selected, ${n + 1i32} of ${f.model.tags.len()}"
+    } else { f.message = "${f.model.label}, insertion point" }
+}
+
+/// Only consume navigation at an empty editor. The host handles ordinary
+/// text selection, composition, shortcuts and modified arrow keys.
+pub fn Editor.key(mut f: Editor, key: str) -> bool {
+    if f.model.kind == "search" && key == "escape" { f.dismiss(); return true }
+    if f.model.kind != "tokens" { return false }
+    if key == "enter" { let _ = f.commit(); return true }
+    if f.model.value != "" { return false }
+    let n = f.model.tags.len().to_i32()
+    let at = f.selected
+    if n == 0i32 { return false }
+    if key == "backspace" || key == "delete" {
+        if at >= 0i32 { return f.remove(at.to_u64()) }
+        if key == "delete" { return false }
+        f.select(n - 1i32)
+    } else if key == "left" || key == "up" {
+        f.select(if at < 0i32 { n - 1i32 } else { std.num.max(0i32, at - 1i32) })
+    } else if key == "right" || key == "down" {
+        if at < 0i32 { return false }
+        f.select(at + 1i32)
+    } else if key == "home" { f.select(0i32) }
+    else if (key == "escape" || key == "end") && at >= 0i32 { f.select(-1i32) }
+    else { return false }
+    true
+}

@@ -1,0 +1,166 @@
+namespace quillkit
+
+priv fn tags() -> Editor { Editor.new(Model { kind: "tokens", label: "Tags", capacity: 4u64 }) }
+
+test "validate after the first exit and remove the error while typing" {
+    let e = Editor.new(Model { label: "Title", required: true, limit: 3u64 })
+    e.focus(true)
+    e.edit("  ")
+    assert(e.issue == "")
+    e.focus(false)
+    assert(e.issue == "Required")
+    e.edit("A")
+    assert(e.issue == "")
+    e.edit("ABCD")
+    assert(e.issue != "")
+    e.edit("A👩‍💻é")
+    assert(e.issue == "" && length(e.model.value) == 3u64)
+}
+
+test "paste accepts whole words and skips folded case duplicates" {
+    let e = tags()
+    e.edit("Sea blue, Bay; dune\nBAY，空", true)
+    assert(e.model.tags.len() == 4u64 && e.model.tags[0] == "Sea blue" && e.model.tags[3] == "空")
+    assert(e.take_announcement() == "Added 4 tags")
+    assert(e.take_announcement() == "")
+}
+
+test "a batch that cannot fit stays editable" {
+    let e = tags()
+    e.edit("Sky,Clouds,Sun", true)
+    e.edit("Tide,River", true)
+    assert(e.model.tags.len() == 3u64 && e.model.value == "Tide,River" && e.issue != "")
+    e.edit("Tide")
+    assert(e.key("enter") && e.model.tags.len() == 4u64 && e.issue == "")
+}
+
+test "backspace selects first and deletes only the current selection" {
+    let e = tags()
+    e.edit("One,Two,Three", true)
+    assert(e.key("backspace") && e.selected == 2i32 && e.model.tags.len() == 3u64)
+    assert(e.key("left") && e.selected == 1i32)
+    assert(e.key("backspace") && e.model.tags.len() == 2u64 && e.model.tags[1] == "Three")
+    assert(e.selected == -1i32 && e.take_announcement() == "Removed Two")
+}
+
+test "native editing owns arrows while there is text" {
+    let e = tags()
+    e.edit("Night,")
+    e.edit("owl")
+    assert(!e.key("left") && !e.key("backspace"))
+    assert(e.key("enter") && e.key("left") && e.selected == 1i32)
+    assert(e.key("right") && e.selected == -1i32)
+    assert(e.key("home") && e.selected == 0i32)
+    assert(e.key("escape") && e.selected == -1i32)
+}
+
+test "search can reverse before it finishes expanding" {
+    let e = Editor.new(Model { kind: "search", label: "Find" })
+    e.focus(true)
+    assert(e.tick(40.0, Style {}, false))
+    let open = e.motion.open
+    e.dismiss()
+    assert(e.tick(1.0, Style {}, false) && (e.motion.open - open).abs() < 0.02)
+    assert(!e.tick(800.0, Style {}, false) && e.motion.open == 0.0)
+    e.focus(true)
+    assert(!e.tick(0.0, Style {}, true) && e.motion.open == 1.0 && e.motion.rim == 1.0)
+}
+
+test "the failed paste is readable in a single line and still invalid on exit" {
+    let e = tags()
+    e.focus(true)
+    e.edit("Peach, Mint, Pine", true)
+    e.edit("Dawn\r\nDusk", true)
+    assert(e.model.value == "Dawn,Dusk" && e.model.tags.len() == 3u64)
+    e.focus(false)
+    assert(e.issue == "Up to 4 tags")
+    assert(e.remove(1u64) && e.issue == "")
+    assert(e.commit() && e.model.tags.len() == 4u64)
+}
+
+test "a repeated tag is selected and announced without a second copy" {
+    let e = tags()
+    e.edit("Blue jay,Robin,Egret,Wren", true)
+    e.edit(" BLUE JAY ")
+    assert(e.commit() && e.selected == 0i32 && e.model.tags.len() == 4u64)
+    assert(e.take_announcement() == "Blue jay already added")
+    assert(e.key("delete") && e.model.tags[0] == "Robin")
+    assert(!e.key("delete"))
+}
+
+test "mandatory tag validation handles only delimiters and whitespace" {
+    let e = Editor.new(Model { kind: "tokens", label: "Birds", required: true })
+    assert(!e.validate())
+    e.edit(" ; \n", true)
+    assert(e.issue == "Add a tag" && e.model.tags.len() == 0u64)
+    e.edit("Jay,")
+    assert(e.issue == "" && e.model.tags.len() == 1u64)
+}
+
+test "a paste cannot partly replace the set when its last tag is too long" {
+    let e = Editor.new(Model { kind: "tokens", label: "Palette", tag_limit: 4u64 })
+    e.edit("Red,Blue,Orange", true)
+    assert(e.model.tags.len() == 0u64 && e.issue == "Up to 4 characters")
+    e.edit("Red,Blue,🦉", true)
+    assert(e.model.tags.len() == 3u64 && e.issue == "")
+}
+
+test "show more cycles through all tags and the newest is visible immediately" {
+    let e = tags()
+    let v = contextmenu.View { width: 232.0, height: 100.0 }
+    e.edit("Rose,Tulip,Lilac,Lily", true)
+    let f = e.frame(v, 0.0, Style {}, true)
+    assert(f.targets[0].id == "input:remove:3")
+    for i in 0..4u64 {
+        let key = f.targets[f.targets.len() - 1u64].id.clone()
+        assert(e.handle("input", Event { kind: "press", id: move key }).focus == "input")
+        f = e.frame(v, 0.0, Style {}, true)
+        assert(f.targets[0].id == "input:remove:${i}")
+    }
+}
+
+test "search clears while open then dismisses with Escape" {
+    let e = Editor.new(Model { kind: "search", label: "Find" })
+    assert(e.handle("s", Event { kind: "press", id: "s:open" }).focus == "s")
+    e.edit("Birds")
+    assert(e.handle("s", Event { kind: "press", id: "s:clear" }).action == "clear")
+    assert(e.expanded && e.focused && e.model.value == "")
+    assert(e.key("escape") && !e.expanded && !e.focused)
+}
+
+test "changing editor types resets focus without carrying a stale error" {
+    let e = Editor.new(Model { label: "Title", required: true })
+    e.focus(true)
+    assert(!e.validate())
+    assert(!e.replace(Model { label: " " }) && e.issue == "Required")
+    assert(e.replace(Model { label: "Title", value: "Full" }) && e.focused && e.issue == "")
+    assert(e.replace(Model { kind: "search", label: "Find" }) && !e.focused && !e.expanded)
+}
+
+test "single line fields flatten newlines and areas keep them" {
+    let e = Editor.new(Model { label: "Title" })
+    e.edit("Small\r\nbird\tat\ndawn")
+    assert(e.model.value == "Small bird at dawn")
+    assert(e.replace(Model { label: "Notes", kind: "area" }))
+    e.edit("Blue\nOrange")
+    assert(e.model.value == "Blue\nOrange" && !e.key("enter"))
+}
+
+test "style clamps outliers and opaque surfaces disable refraction" {
+    let s = Style { radius: 2.0, tint: -9.0, blur: 400.0, response: -5.0, glow: 5.0, accent: 0xFF113355u32 }.resolved()
+    assert(s.radius == 6.0 && s.tint == 0.0 && s.blur == 22.0 && s.response == 0.0 && s.glow == 1.0)
+    assert(s.accent == 0x113355u32 && s.literal().contains("radius: 6.000"))
+    let g = s.finish(true)
+    assert(g.plate.opaque && g.cell.opaque && g.plate.refraction == 0.0 && g.cell.blur == 0.0)
+}
+
+test "labels settle at rest and reduced motion settles in one draw" {
+    let e = tags()
+    assert(!e.tick(0.0, Style {}, false))
+    e.focus(true)
+    assert(e.tick(12.0, Style {}, false))
+    assert(!e.tick(0.0, Style {}, true) && e.motion.label == 1.0 && e.motion.rim == 1.0)
+    e.focus(false)
+    assert(!e.tick(1.0, Style { floating: false, response: 0.0 }, false))
+    assert(e.motion.label == 1.0 && e.motion.rim == 0.0)
+}

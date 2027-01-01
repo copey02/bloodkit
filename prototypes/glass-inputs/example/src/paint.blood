@@ -1,0 +1,174 @@
+namespace fieldnotes
+
+fn round_button(mut f: quillkit.Frame, id: str, label: str, symbol: str, b: contextmenu.Box) {
+    f.lens(id, b, b.h * 0.5, true)
+    f.icon(symbol, b.x + b.w * 0.5, b.y + b.h * 0.5, 19.0)
+    f.button(id, label, b)
+}
+
+fn Book.header(b: Book, mut f: quillkit.Frame, l: Layout, s: quillkit.Style) {
+    let r = l.header
+    if l.shallow && !b.search.expanded { r.w = 97.0 }
+    let gap = 9.0f32
+    let edge = r.right() - r.h
+    let x = edge - r.h - gap
+    let fade = 1.0 - std.num.min(1.0f32, b.search.motion.open * 4.5)
+    if fade > 0.0 && x - r.x > 29.0 {
+        let w = x - r.x - 7.0
+        let full = w >= 135.0
+        let size = std.num.min(if full { w / 5.0 } else { w / 2.72 }, 28.0 + (l.scale - 1.0) * 9.0)
+        f.label(if full { "Field notes" } else { "Notes" }, rect(r.x + 2.0, r.y, w, r.h), size, 690u32, "left", fade)
+    }
+    b.search.paint(mut f, "search", rect(r.x, r.y, r.w - r.h - gap, r.h), s, l.scale)
+    round_button(mut f, "style", "Customize glass", "slider.horizontal.3", rect(edge, r.y, r.h, r.h))
+}
+
+fn Book.results(mut b: Book, mut f: quillkit.Frame, l: Layout, s: quillkit.Style) {
+    let w = l.panel.w
+    let x = l.panel.x
+    let top = l.title.y
+    let h = l.panel.bottom() - top
+    let n = b.matches.len()
+    let size = quillkit.point_size(l.scale)
+    let ideal = 66.0 + (size - 17.0) * 1.4
+    let pager = n.to_f32() * 44.0 + 12.0 > h
+    let inline = pager && h < 100.0
+    if inline { w -= 98.0 }
+    let room = h - (if pager && !inline { 48.0f32 } else { 0.0f32 })
+    b.rows = std.num.max(1u64, ((room - 8.0) / 44.0).floor().to_u64())
+    if b.cursor < b.start { b.start = b.cursor }
+    if b.cursor >= b.start + b.rows { b.start = b.cursor + 1u64 - b.rows }
+    if b.start + b.rows > n { b.start = if n > b.rows { n - b.rows } else { 0u64 } }
+    let count = std.num.max(1u64, std.num.min(n, b.rows))
+    let row = std.num.min(ideal, (room - 8.0) / count.to_f32())
+    let body = rect(x, top, w, row * count.to_f32() + 8.0)
+    f.lens("results", body, s.radius)
+    if n == 0u64 {
+        f.label("No matching notes", body, size, 540u32, "center", 0.84)
+        return
+    }
+    for j in 0..count {
+        let i = j + b.start
+        let y = top + 4.0 + j.to_f32() * row
+        let target = rect(x + 4.0, y, w - 8.0, row)
+        let selected = i == b.cursor
+        let key = "result:${i}"
+        let page = b.pages[b.matches[i]]
+        let name = page.name()
+        if selected {
+            f.fill(target, std.num.min(s.radius, row * 0.5) - 3.0, s.accent, 0.21)
+            f.active = key.clone()
+        }
+        let detail = row >= 55.0 && size < 22.0
+        let cy = y + row * 0.5
+        if w < 177.0 {
+            f.label(name, rect(x + 10.0, y, w - 20.0, row), size, 570u32)
+            f.button(key, name, target, selected)
+            continue
+        }
+        f.icon("text.alignleft", x + 27.0, cy, 17.0, 0.85)
+        f.label(name, rect(x + 48.0, y - (if detail { 9.0f32 } else { 0.0f32 }), w - 91.0, row),
+            size, 570u32)
+        if detail {
+            f.label(page.note.model.value.replace("\n", " "), rect(x + 48.0, cy + 3.0, w - 88.0, 18.0), 13.0, 450u32, "left", 0.75)
+        }
+        f.icon(if selected { "return" } else { "chevron.forward" }, x + w - 25.0, cy, 14.0, if selected { 1.0 } else { 0.50 })
+        f.button(key, name, target, selected)
+    }
+    if pager {
+        if inline {
+            let cy = body.y + (body.h - 44.0) * 0.5
+            round_button(mut f, "previous", "Previous match", "chevron.up", rect(x + w + 5.0, cy, 44.0, 44.0))
+            round_button(mut f, "next", "Next match", "chevron.down", rect(x + w + 54.0, cy, 44.0, 44.0))
+            return
+        }
+        let y = l.panel.bottom() - 44.0
+        f.label("${b.cursor + 1u64} of ${n}", rect(x + 6.0, y, w - 108.0, 44.0), 14.0, 550u32)
+        round_button(mut f, "previous", "Previous match", "chevron.up", rect(x + w - 96.0, y, 44.0, 44.0))
+        round_button(mut f, "next", "Next match", "chevron.down", rect(x + w - 44.0, y, 44.0, 44.0))
+    }
+}
+
+fn Book.footer(b: Book, mut f: quillkit.Frame, l: Layout) {
+    let r = l.footer
+    let size = std.num.min(20.0f32, quillkit.point_size(l.scale))
+    let small = l.compact || r.w < 264.0 || (l.scale > 1.22 && r.w < 320.0)
+    let new_w = if small { r.h } else { r.w * 0.40 }
+    let left = r.x
+    if !l.shallow || r.w >= 191.0 {
+        new_button(mut f, r, new_w, size, small)
+        left += new_w + (if l.compact { 5.0f32 } else { 11.0f32 })
+    }
+    if l.compact {
+        if r.right() - left >= 142.0 {
+            round_button(mut f, "back", "Previous field", "chevron.backward", rect(left, r.y, 44.0, 44.0))
+            left += 49.0
+        }
+        round_button(mut f, "forward", "Next field", "chevron.forward", rect(left, r.y, 44.0, 44.0))
+        left += 48.0
+    }
+    b.save_button(mut f, r, left, size)
+}
+
+fn new_button(mut f: quillkit.Frame, r: contextmenu.Box, new_w: f32, size: f32, small: bool) {
+    let cy = r.y + r.h * 0.5
+    let add = rect(r.x, r.y, new_w, r.h)
+    f.lens("new", add, r.h * 0.5, true)
+    f.icon("plus", add.x + (if small { add.w * 0.5 } else { add.w * 0.5 - size * 1.45 }), cy, 17.0)
+    if !small { f.label("New", rect(add.x + 22.0, r.y, new_w - 22.0, r.h), size, 580u32, "center") }
+    f.button("new", "New note", add)
+}
+
+fn Book.save_button(b: Book, mut f: quillkit.Frame, r: contextmenu.Box, left: f32, size: f32) {
+    let cy = r.y + r.h * 0.5
+    let saved = b.pages[b.current].saved
+    let save = rect(left, r.y, r.right() - left, r.h)
+    let label = if saved { "Saved" } else if save.w >= size * 6.5 { "Save note" } else { "Save" }
+    let color = 0x092523u32
+    f.fill(save, r.h * 0.5, if saved { 0xB6F6DFu32 } else { 0xF2FBF8u32 }, 0.98)
+    let icon = save.w >= size * 5.35 || save.w < 60.0
+    if icon {
+        let offset = if save.w < 60.0 { 0.0f32 } else if label == "Save note" { size * 2.4 } else { size * 1.55 }
+        f.icon("checkmark", left + save.w * 0.5 - offset, cy, 17.0, 1.0, color)
+    }
+    if save.w >= 60.0 {
+        let pad = if icon { 25.0f32 } else { 0.0f32 }
+        f.label(label, rect(left + pad, r.y, save.w - pad, r.h), size, 630u32, "center", 1.0, color)
+    }
+    f.button("save", if saved { "Saved" } else { "Save note" }, save)
+}
+
+fn Book.order_fields(mut b: Book, f: quillkit.Frame) {
+    b.order.clear()
+    b.order.push(if b.search.expanded { "search" } else { "search:open" })
+    b.order.push("style")
+    for field in f.fields.view_of() { if field.kind != "search" { b.order.push(field.id.clone()) } }
+    for button in f.targets.view_of() {
+        if button.id == "style" || button.id == "search:open" || button.id.starts_with("result:") { continue }
+        b.order.push(button.id.clone())
+    }
+}
+
+pub fn Book.frame(mut b: Book, v: contextmenu.View, ms: f32, style: quillkit.Style, reduced: bool) -> quillkit.Frame {
+    let l = layout(v)
+    let f = quillkit.Frame { focus: b.focus.clone() }
+    if l.panel.w <= 0.0 { return f }
+    let s = style.resolved()
+    let i = b.current
+    b.compact = l.compact
+    f.moving = b.search.tick(ms, s, reduced)
+    b.header(mut f, l, s)
+    if b.search.expanded {
+        b.results(mut f, l, s)
+    } else {
+        if b.pages[i].title.tick(ms, s, reduced) { f.moving = true }
+        if b.pages[i].note.tick(ms, s, reduced) { f.moving = true }
+        if b.pages[i].tags.tick(ms, s, reduced) { f.moving = true }
+        if !l.compact || b.compact_page == 0u32 { b.pages[i].title.paint(mut f, "title", l.title, s, l.scale) }
+        if !l.compact || b.compact_page == 1u32 { b.pages[i].note.paint(mut f, "note", l.note, s, l.scale) }
+        if !l.compact || b.compact_page == 2u32 { b.pages[i].tags.paint(mut f, "tags", l.tags, s, l.scale) }
+        b.footer(mut f, l)
+    }
+    b.order_fields(f)
+    f
+}

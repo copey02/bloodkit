@@ -1,0 +1,114 @@
+@derive(Eq)
+pub struct QuillWire {
+    pub name: str
+    pub key: str
+    pub rev: u32 = 0u32
+}
+
+@derive(Eq)
+pub struct QuillPanel {
+    pub frame: quillkit.Frame
+    pub fields: Vec<QuillWire>
+    pub style: quillkit.Style
+    pub blocked: bool = false
+}
+
+/// Forward a tap in the surrounding padding to the real field. Chips
+/// and the native editor own their regions, including drag selection.
+priv fn quill_padding(f: quillkit.Frame, p: contextmenu.Point) -> str {
+    let name = f.hit(p)
+    for field in f.fields.view_of() {
+        if name == field.id && !field.box.contains(p) { return name.clone() }
+    }
+    ""
+}
+
+/// Forward focus changes without taking ownership of the field editor.
+/// The regular text delivery queue owns native revisions and ordered commands.
+fn ui_panel_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if rt.panel_blocked || rt.panel_area.w < 1.0 { return false }
+    if ev.kind == EV_NATIVE_TEXT_FOCUSED {
+        for wire in rt.quill_fields.view_of() {
+            if fnv1a_u32(wire.key) == ev.a {
+                inp.panel_events.push(quillkit.Event { kind: if ev.b != 0u32 { "focus" } else { "blur" }, id: wire.name.clone() })
+                break
+            }
+        }
+    }
+    if ev.kind == EV_TOUCH_CANCELLED || ev.kind == EV_FOCUS_CHANGED { rt.quill_pad = "" }
+    if ev.kind == EV_MOUSE_DOWN || ev.kind == EV_MOUSE_DRAGGED || ev.kind == EV_MOUSE_UP {
+        if ev.d != 0u32 && ev.d.to_u64() != ctx.handle { return false }
+        let b = rt.panel_area
+        let p = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+        let pad = quill_padding(rt.quill_hit, p)
+        if ev.kind == EV_MOUSE_DOWN {
+            rt.quill_pad = pad.clone()
+            return pad != ""
+        }
+        if rt.quill_pad == "" { return false }
+        if ev.kind == EV_MOUSE_UP && pad == rt.quill_pad {
+            inp.panel_events.push(quillkit.Event { kind: "press", id: pad.clone() })
+        }
+        if ev.kind == EV_MOUSE_UP || pad != rt.quill_pad { rt.quill_pad = "" }
+        return true
+    }
+    if ev.kind != EV_KEY_DOWN || ctx_is_text_focused(ctx) || (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) != 0u32 {
+        return false
+    }
+    let key = panel_key(ev.a, (ev.mods & MOD_SHIFT) != 0u32, ctx_is_rtl(ctx))
+    if key == "" { return false }
+    if ev.b == 0u32 || key == "up" || key == "down" || key == "left" || key == "right" {
+        inp.panel_events.push(quillkit.Event { kind: "key", text: move key })
+    }
+    true
+}
+
+pub fn App.take_panel_events<Msg>(mut app: App<Msg>) -> Vec<quillkit.Event> {
+    std.mem.take(mut app.inputs.panel_events)
+}
+
+pub fn Page.quill_field<Msg>(mut p: Page<Msg>, id: str, editor: quillkit.Editor, blocked: bool,
+    emit: (quillkit.Event) -> Msg from { emit }) -> QuillWire {
+    let kind = if editor.model.kind == "area" { UI_CTRL_TEXT_AREA } else { UI_CTRL_TEXT_FIELD }
+    let wire = QuillWire { name: id.clone(), key: ui_key(p.inputs, kind, id) }
+    if blocked || p.inputs.consumed { return wire }
+    if ui_find_text_ev(p.inputs, wire.key) is .Some(ev) {
+        wire.rev = ev.edit_rev
+        if editor.model.value != ev.text {
+            p.emitted.push(emit(quillkit.Event { kind: "edit", id: id.clone(), text: ev.text.clone() }))
+        }
+        if ev.submitted {
+            p.emitted.push(emit(quillkit.Event { kind: "key", id: id.clone(), text: "enter" }))
+            return wire
+        }
+    }
+    if p.inputs.list_key is .Some(k) && k.id_hash == fnv1a_u32(wire.key) &&
+        ui_owns_edit(p.inputs, ui_edit_pane(p.inputs.pane), k.surface_id) {
+        let key = if k.key == "return" { "enter" } else { k.key.clone() }
+        if p.inputs.is_rtl && (key == "left" || key == "right") { key = if key == "left" { "right" } else { "left" } }
+        p.emitted.push(emit(quillkit.Event { kind: "key", id: id.clone(), text: move key }))
+    }
+    wire
+}
+
+pub fn CanvasScope.panel_photo<Msg>(mut cv: CanvasScope<Msg>, path: str, b: contextmenu.Box) {
+    cv.image(path, b.x, b.y, b.w, b.h, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].tint = .Custom(Color.hex(0x102725u32, 1.0))
+}
+
+/// Only actual buttons are added to the canvas. The host publishes
+/// the accessible label and value of each native text control.
+pub fn CanvasScope.quill<Msg>(mut cv: CanvasScope<Msg>, id: str, move part: QuillPanel,
+    emit: (quillkit.Event) -> Msg from { emit }) {
+    if !part.blocked {
+        for t in part.frame.targets.view_of() {
+            let b = t.box
+            cv.tap_region("${id}-${t.id}", b.x, b.y, b.w, b.h, t.label,
+                emit(quillkit.Event { kind: "press", id: t.id.clone() }))
+            let j = cv.regions.len() - 1u64
+            cv.regions[j].chosen = t.selected
+            cv.regions[j].key_focus = part.frame.focus == t.id
+        }
+    }
+    cv.panels.push(move part)
+}

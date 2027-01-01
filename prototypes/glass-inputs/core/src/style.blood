@@ -1,0 +1,90 @@
+namespace quillkit
+
+pub fn limit(x: f32, a: f32, b: f32, fallback: f32 = 0.0) -> f32 {
+    if std.f32.is_finite(x) { std.num.clamp(x, a, b) } else { fallback }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub radius: f32 = 22.0
+    pub tint: f32 = 0.18
+    pub blur: f32 = 3.2
+    pub refraction: f32 = 0.94
+    pub glow: f32 = 0.8
+    pub response: f32 = 260.0
+    pub accent: u32 = 0x78EAD5u32
+    pub floating: bool = true
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style { radius: limit(s.radius, 6.0, 34.0, 22.0), tint: limit(s.tint, 0.0, 0.85, 0.18),
+        blur: limit(s.blur, 0.0, 22.0, 3.2), refraction: limit(s.refraction, 0.0, 1.0, 0.94),
+        glow: limit(s.glow, 0.0, 1.0, 0.8), response: limit(s.response, 0.0, 650.0, 260.0),
+        accent: s.accent & 0xFFFFFFu32, floating: s.floating }
+}
+
+priv fn decimal(n: f32) -> str {
+    let v = (n * 1000.0).round().to_u32()
+    "${v / 1000u32}.${v / 100u32 % 10u32}${v / 10u32 % 10u32}${v % 10u32}"
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    "quillkit.Style {\n    radius: ${decimal(v.radius)}, tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    refraction: ${decimal(v.refraction)}, glow: ${decimal(v.glow)}, response: ${decimal(v.response)},\n    accent: ${v.accent}u32, floating: ${v.floating},\n}"
+}
+
+@derive(Eq, std.Json)
+pub struct Finish { pub style: Style, pub plate: contextmenu.Glass, pub cell: contextmenu.Glass }
+
+pub fn Style.finish(s: Style, solid: bool) -> Finish {
+    let v = s.resolved()
+    let plate = contextmenu.Style {}.glass(contextmenu.Backdrop { dark: true, opaque: solid })
+    plate.red = 0.034
+    plate.green = 0.079
+    plate.blue = 0.087
+    plate.amount = if solid { 1.0 } else { 0.13 + v.tint }
+    plate.blur = if solid { 0.0 } else { v.blur }
+    plate.saturation = 1.15
+    plate.refraction = if solid { 0.0 } else { v.refraction }
+    let cell = plate
+    cell.red = if solid { 0.11 } else { 0.53 }
+    cell.green = if solid { 0.19 } else { 0.66 }
+    cell.blue = if solid { 0.19 } else { 0.65 }
+    cell.amount = if solid { 1.0 } else { 0.14 + v.tint * 0.45 }
+    cell.blur = plate.blur * 0.55
+    Finish { style: v, plate, cell }
+}
+
+@derive(Copy)
+pub struct Motion {
+    pub open: f32 = 0.0
+    pub label: f32 = 0.0
+    pub rim: f32 = 0.0
+    velocity: f32 = 0.0
+}
+
+/// Critically damped, including the velocity at a direction change.
+pub fn Editor.tick(mut e: Editor, ms: f32, s: Style, reduced: bool) -> bool {
+    let target = if e.expanded { 1.0f32 } else { 0.0f32 }
+    let label = if e.raised() || !s.floating { 1.0f32 } else { 0.0f32 }
+    let rim = if e.focused || e.issue != "" { 1.0f32 } else { 0.0f32 }
+    let a = e.motion
+    if reduced || s.response <= 0.0 {
+        e.motion = Motion { open: target, label, rim }
+        return false
+    }
+    let dt = limit(ms, 0.0, 2000.0) / std.num.max(32.0f32, s.response)
+    let delta = a.open - target
+    let k = a.velocity + 7.5 * delta
+    let decay = (-7.5 * dt).exp()
+    a.open = limit(target + (delta + k * dt) * decay, 0.0, 1.0, target)
+    a.velocity = (a.velocity - k * 7.5 * dt) * decay
+    let quick = (-10.0 * dt).exp()
+    a.label = label + (a.label - label) * quick
+    a.rim = rim + (a.rim - rim) * quick
+    if (a.open - target).abs() < 0.001 && a.velocity.abs() < 0.02 { a.open = target; a.velocity = 0.0 }
+    if (a.label - label).abs() < 0.001 { a.label = label }
+    if (a.rim - rim).abs() < 0.001 { a.rim = rim }
+    e.motion = a
+    a.open != target || a.rim != rim || a.label != label || a.velocity != 0.0
+}

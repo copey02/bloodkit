@@ -1,0 +1,72 @@
+/// Native editors keep the selection, marked range, undo manager and keyboard.
+/// Only the plate, floating label, icons and validation are Metal content.
+priv fn quill_editor(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, r: Rect,
+    field: quillkit.Field, wire: QuillWire, blocked: bool) needs { BkHost } {
+    let area = field.kind == "area"
+    let label = field.label.clone()
+    if field.required && field.issue != "Required" { label.push(", required") }
+    if field.issue != "" { label.push(", ${field.issue}") }
+    let c = ui_ctrl_base(if area { UI_CTRL_TEXT_AREA } else { UI_CTRL_TEXT_FIELD }, wire.key, label)
+    c.text = field.text.clone()
+    c.placeholder = field.hint.clone()
+    c.edit_rev = wire.rev
+    c.disabled = blocked
+    let ret = match field.kind {
+        "tokens" => RET_DONE, "search" => RET_SEARCH, "area" => RET_DEFAULT, _ => RET_NEXT,
+    }
+    c.text_options = TextAreaOptions.new().with_lists(!area).with_plain(field.kind == "tokens" || field.kind == "search")
+        .with_return_key(ret).with_font_size(field.size)
+    c.text_options.bare = true
+    c.text_options.docked = true
+    let k = ui_chat_look(ctx, r.w)
+    k.body = field.size
+    let theme = ctx.palette
+    let light = ctx.is_light_mode
+    ctx.is_light_mode = false
+    ctx.palette.text_primary = Color.white(1.0)
+    ctx.palette.text_tertiary = Color.white(0.76)
+    ctx.palette.accent = Color.white(1.0)
+    let hint = ctx.palette.text_tertiary
+    ctx_push_layer(mut ctx, LAYER_GLASS_CHROME)
+    if !ctx.is_ios_platform && !area {
+        ui_mac_form_text(mut rt, mut ctx, LAYER_GLASS_CHROME, c, r)
+    } else {
+        let box = r
+        if area && !ctx.is_ios_platform { box.x -= 5.0; box.w += 10.0 }
+        ui_chat_draw_field(mut rt, mut ctx, win, k, c, box, hint)
+    }
+    ctx_pop_layer(mut ctx)
+    ctx.palette = theme
+    ctx.is_light_mode = light
+}
+
+priv fn ui_draw_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, cr: Rect, part: QuillPanel) needs { BkHost } {
+    let area = ctx_dir_rect(ctx, cr)
+    let before = rt.panel_area
+    if part.blocked || area.x != before.x || area.y != before.y || area.w != before.w || area.h != before.h {
+        rt.quill_pad = ""
+    }
+    rt.panel_area = area
+    rt.quill_hit = quillkit.Frame { fields: part.frame.fields.clone(), targets: part.frame.targets.clone() }
+    rt.panel_blocked = part.blocked
+    rt.quill_fields = part.fields.clone()
+    let f = part.frame
+    if f.moving { rt.motion.moves = true }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let glass = part.style.finish(opaque)
+    ctx_push_decorative(mut ctx)
+    for lens in f.lenses.view_of() {
+        let rim = Color.hex(lens.color, lens.rim * (0.72 + glass.style.glow * 0.28))
+        ui_panel_surface(mut ctx, panel_bounds(cr, lens.box), if lens.cell { glass.cell } else { glass.plate },
+            lens.radius, lens.rim * 0.21, rim)
+    }
+    for mark in f.ink.view_of() { panel_ink(mut ctx, panel_bounds(cr, mark.box), mark) }
+    ctx_pop_decorative(mut ctx)
+    for field in f.fields.view_of() {
+        for wire in part.fields.view_of() {
+            if field.id == wire.name {
+                quill_editor(mut rt, mut ctx, win, panel_bounds(cr, field.box), field, wire, part.blocked)
+            }
+        }
+    }
+}
