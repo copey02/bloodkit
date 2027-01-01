@@ -1,0 +1,287 @@
+namespace cairnkit
+
+pub fn row_target(id: str) -> bool {
+    id.starts_with("row:") || id.starts_with("check:") || id.starts_with("mark:")
+}
+
+priv fn Table.target_index(t: Table, id: str) -> u64 {
+    // Split once so a record key may itself contain colons.
+    try { t.position(std.text.split_once(id, ":")?.after) } catch { std.NotFound { .. } => t.order.len() }
+}
+
+pub fn Table.summary(t: Table) -> str {
+    if t.count == t.shown { return "${t.count} selected" }
+    "${t.count} selected, ${t.count - t.shown} hidden"
+}
+
+pub fn Table.sort_name(t: Table, col: u64) -> str {
+    if col.to_i32() != t.sort { return "none" }
+    if t.descending { "descending" } else { "ascending" }
+}
+
+priv fn Table.clear(mut t: Table) {
+    for i in 0..t.chosen.len() { t.chosen[i] = false }
+    t.anchor = ""
+}
+
+priv fn Table.selected(mut t: Table) -> Change {
+    t.recount()
+    if row_target(t.focus) { t.reveal = true }
+    t.feedback = ""
+    t.undo.clear()
+    t.message = if t.count == 0u64 { "Selection cleared" } else { t.summary() }
+    t.revision += 1u64
+    change("selection")
+}
+
+priv fn Table.select(mut t: Table, pos: u64, extend: bool, toggle: bool, additive: bool) -> Change {
+    let i = t.order[pos]
+    let a = t.position(t.anchor)
+    if extend && a < t.order.len() {
+        if !additive {
+            for k in 0..t.chosen.len() { t.chosen[k] = false }
+        }
+        for j in std.num.min(pos, a)..(std.num.max(pos, a) + 1u64) { t.chosen[t.order[j]] = true }
+    } else {
+        if !toggle { t.clear() }
+        t.chosen[i] = !t.chosen[i]
+        t.anchor = t.model.rows[i].id.clone()
+    }
+    t.cursor = t.model.rows[i].id.clone()
+    t.selected()
+}
+
+priv fn Table.all(mut t: Table, toggle: bool) -> Change {
+    if t.order.len() == 0u64 { return Change {} }
+    let on = !toggle || t.shown != t.order.len()
+    for i in t.order.view_of() { t.chosen[i] = on }
+    t.anchor = ""
+    t.selected()
+}
+
+priv fn plain(text: str) -> str {
+    text.replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
+}
+
+/// Copy in source order, including selected rows hidden by a filter.
+priv fn Table.clipboard(t: Table) -> Change {
+    if t.count == 0u64 { return Change {} }
+    let buf: Vec<u8> = Vec.new()
+    for c in 0..t.model.columns.len() {
+        if c > 0u64 { buf.push_str("\t") }
+        buf.push_str(plain(t.model.columns[c].label))
+    }
+    for i in 0..t.chosen.len() {
+        if !t.chosen[i] { continue }
+        buf.push_str("\n")
+        for c in 0..t.model.columns.len() {
+            if c > 0u64 { buf.push_str("\t") }
+            buf.push_str(plain(t.model.rows[i].cells[c].text))
+        }
+    }
+    Change { action: "copy", handled: true, text: std.text.from_utf8_lossy(buf.view_of()) }
+}
+
+priv fn Table.save(mut t: Table) -> Change {
+    if t.count == 0u64 { return Change {} }
+    let save = t.marked != t.count
+    t.undo.clear()
+    for i in 0..t.chosen.len() {
+        if t.chosen[i] && t.model.rows[i].saved != save {
+            t.model.rows[i].saved = save
+            t.undo.push(i)
+        }
+    }
+    let n = t.undo.len()
+    t.feedback = if save { "Saved ${n}" } else { "Removed ${n}" }
+    t.message = "${t.feedback}. Undo available"
+    t.clear()
+    t.rebuild()
+    if t.focus != "" { t.focus = "undo" }
+    change("save")
+}
+
+priv fn Table.project(mut t: Table, sort: bool, keyboard: bool) -> Change {
+    t.motion.rows = if keyboard { 1.0 } else { 0.0 }
+    t.motion.direction = if t.descending && sort { -1.0 } else { 1.0 }
+    t.top = true
+    t.reveal = false
+    t.cursor = ""
+    t.rebuild()
+    let n = t.order.len()
+    let status = if sort {
+        if t.sort < 0i32 { "Original order" }
+        else { "${t.model.columns[t.sort.to_u64()].label}, ${t.sort_name(t.sort.to_u64())}" }
+    } else if t.filter == 0u64 { "All" } else { t.model.filters[t.filter - 1u64].clone() }
+    let group = if t.saved_only { " saved" } else { "" }
+    t.message = "${status}, ${n}${group} rows"
+    if t.count > 0u64 { t.message = "${t.message}, ${t.summary()}" }
+    change(if sort { "sort" } else { "filter" })
+}
+
+priv fn Table.press(mut t: Table, id: str, e: Event) -> Change {
+    if id == "style" { return change("style") }
+    if id == "saved" || id == "reset" {
+        t.saved_only = id == "saved" && !t.saved_only
+        if id == "reset" {
+            t.filter = 0u64
+            if t.focus != "" { t.focus = "saved" }
+        }
+        return t.project(false, e.keyboard)
+    }
+    for i in 0..t.model.columns.len() {
+        if id != "sort:${i}" { continue }
+        if t.sort != i.to_i32() { t.sort = i.to_i32(); t.descending = false }
+        else if !t.descending { t.descending = true }
+        else { t.sort = -1i32; t.descending = false }
+        return t.project(true, e.keyboard)
+    }
+    if t.model.filters.len() > 0u64 {
+        for i in 0..(t.model.filters.len() + 1u64) {
+            if id == "filter:${i}" {
+                if t.filter == i { return change("focus") }
+                t.filter = i
+                return t.project(false, e.keyboard)
+            }
+        }
+    }
+    if id == "all" { return t.all(true) }
+    if id == "copy" { return t.clipboard() }
+    if id == "save" { return t.save() }
+    if id == "clear" && (t.count > 0u64 || t.feedback != "") {
+        let dismiss = t.count == 0u64
+        t.clear()
+        let c = t.selected()
+        if dismiss { t.message = "" }
+        if t.focus != "" { t.focus = if t.cursor == "" { "saved" } else { "row:${t.cursor}" }; t.reveal = true }
+        return c
+    }
+    if id == "undo" && t.undo.len() > 0u64 {
+        for i in t.undo.view_of() { t.model.rows[i].saved = !t.model.rows[i].saved }
+        t.undo.clear()
+        t.feedback = ""
+        t.rebuild()
+        if t.focus != "" { t.focus = "saved" }
+        t.message = "Saved rows restored"
+        return change("undo")
+    }
+    if !row_target(id) { return Change {} }
+    let pos = t.target_index(id)
+    if pos >= t.order.len() { return Change {} }
+    if id.starts_with("mark:") {
+        let i = t.order[pos]
+        t.undo.clear()
+        t.feedback = ""
+        t.model.rows[i].saved = !t.model.rows[i].saved
+        let verb = if t.model.rows[i].saved { "Saved" } else { "Removed" }
+        t.message = "${verb} ${t.model.rows[i].cells[0].text}"
+        t.cursor = t.model.rows[i].id.clone()
+        t.rebuild()
+        if t.saved_only {
+            t.reveal = e.keyboard
+            if t.order.len() > 0u64 {
+                t.cursor = t.model.rows[t.order[std.num.min(pos, t.order.len() - 1u64)]].id.clone()
+                if t.focus != "" { t.focus = "mark:${t.cursor}" }
+            }
+        }
+        return change("bookmark")
+    }
+    t.select(pos, e.shift, e.command || id.starts_with("check:"), e.command)
+}
+
+priv fn Table.tab(mut t: Table, back: bool) -> Change {
+    let stops: Vec<str> = Vec.new()
+    if t.model.filters.len() > 0u64 { stops.push("filter:${t.filter}") }
+    stops.push("saved")
+    stops.push("style")
+    if t.order.len() > 0u64 { stops.push("all") }
+    for i in 0..t.model.columns.len() { stops.push("sort:${i}") }
+    if t.cursor != "" {
+        stops.push("check:${t.cursor}")
+        stops.push("row:${t.cursor}")
+        stops.push("mark:${t.cursor}")
+    } else if t.saved_only || t.filter > 0u64 { stops.push("reset") }
+    if t.count > 0u64 { stops.push("copy"); stops.push("save"); stops.push("clear") }
+    else if t.feedback != "" { stops.push("undo"); stops.push("clear") }
+    let n = stops.len()
+    let index = if back { n - 1u64 } else { 0u64 }
+    for i in 0..n {
+        if stops[i] == t.focus { index = (i + (if back { n - 1u64 } else { 1u64 })) % n }
+    }
+    t.focus = stops[index].clone()
+    t.reveal = row_target(t.focus)
+    change("focus")
+}
+
+priv fn Table.key(mut t: Table, e: Event) -> Change {
+    let k = e.key
+    if e.command && k == "a" { return t.all(false) }
+    if e.command && k == "c" { return t.clipboard() }
+    if k == "tab" { return t.tab(e.shift) }
+    if k == "escape" {
+        if t.count > 0u64 || t.feedback != "" { return t.press("clear", e) }
+        if t.filter > 0u64 || t.saved_only { return t.press("reset", e) }
+        if t.focus == "" { return Change {} }
+        t.focus = ""
+        return change("blur")
+    }
+    if k == "enter" || k == "space" {
+        if t.focus == "" && t.cursor != "" { t.focus = "row:${t.cursor}" }
+        let focused = t.focus.clone()
+        if k == "space" && focused.starts_with("row:") { return t.press("check:${t.cursor}", e) }
+        return t.press(focused, e)
+    }
+    if k == "left" || k == "right" {
+        if t.focus.starts_with("filter:") && t.model.filters.len() > 0u64 {
+            let n = t.model.filters.len() + 1u64
+            let f = (t.filter + (if k == "left" { n - 1u64 } else { 1u64 })) % n
+            t.focus = "filter:${f}"
+            return t.press("filter:${f}", e)
+        }
+        return t.tab(k == "left")
+    }
+    let n = t.order.len()
+    if n == 0u64 || (k != "up" && k != "down" && k != "home" && k != "end" && k != "pageup" && k != "pagedown") {
+        return Change {}
+    }
+    let pos = std.num.min(t.position(t.cursor), n - 1u64)
+    let step = if k == "pageup" || k == "pagedown" { t.page } else { 1u64 }
+    if e.shift && t.anchor == "" { t.anchor = t.cursor.clone() }
+    if k == "home" || (e.command && k == "up") { pos = 0u64 }
+    else if k == "end" || (e.command && k == "down") { pos = n - 1u64 }
+    else if row_target(t.focus) || e.shift || k == "pageup" || k == "pagedown" {
+        if k == "down" || k == "pagedown" { pos = std.num.min(pos + step, n - 1u64) }
+        else { pos -= std.num.min(pos, step) }
+    }
+    t.cursor = t.model.rows[t.order[pos]].id.clone()
+    let part = if t.focus.starts_with("check:") { "check" } else if t.focus.starts_with("mark:") { "mark" } else { "row" }
+    t.focus = "${part}:${t.cursor}"
+    t.reveal = true
+    if e.shift { return t.select(pos, true, false, e.command) }
+    t.message = t.model.rows[t.order[pos]].cells[0].text.clone()
+    change("focus")
+}
+
+pub fn Table.handle(mut t: Table, e: Event) -> Change {
+    if e.kind == "hover" { t.hover = e.id.clone(); return change("hover") }
+    if e.kind == "blur" { t.focus = ""; return change("blur") }
+    if e.kind == "focus" {
+        if row_target(e.id) {
+            let j = t.target_index(e.id)
+            if j >= t.order.len() { return Change {} }
+            t.cursor = t.model.rows[t.order[j]].id.clone()
+        }
+        t.focus = e.id.clone()
+        return change("focus")
+    }
+    if e.kind == "key" {
+        let key = e.clone()
+        key.keyboard = true
+        return t.key(key)
+    }
+    if e.kind == "press" {
+        if !e.keyboard { t.focus = "" }
+        return t.press(e.id, e)
+    }
+    Change {}
+}

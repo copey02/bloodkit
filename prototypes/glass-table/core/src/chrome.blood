@@ -1,0 +1,136 @@
+namespace cairnkit
+
+priv fn filter_label(t: Table, i: u64) -> str {
+    if i == 0u64 { "All" } else { t.model.filters[i - 1u64].clone() }
+}
+
+priv fn Frame.filters(mut f: Frame, t: Table, l: Layout, s: Style) {
+    let b = l.filters
+    if b.w <= 0.0 { return }
+    f.glass("filters", b, s.radius)
+    let n = t.model.filters.len() + 1u64
+    let units = 0.0f32
+    for i in 0..n { units += cap(filter_label(t, i).len().to_f32(), 2.0, 10.0) }
+    let room = std.num.max(0.0f32, b.w - 44.0 * n.to_f32())
+    let x = b.x
+    for i in 0..n {
+        let name = filter_label(t, i)
+        let w = 44.0 + room * cap(name.len().to_f32(), 2.0, 10.0) / units
+        let item = rect(x, b.y, w, b.h)
+        let on = i == t.filter
+        if on {
+            let indicator = inset(item, 4.0)
+            if i > 0u64 { indicator.x -= 2.0; indicator.w += 2.0 }
+            if i + 1u64 < n { indicator.w += 2.0 }
+            let r = std.num.min(indicator.h * 0.5, s.radius - 3.0)
+            f.fill(indicator, r, 0xFFFFFFu32, 0.2 + 0.09 * s.glow)
+            f.stroke(indicator, r, 0xFFFFFFu32, 0.34)
+        }
+        let text = cap((w - 7.0) / (0.52 * name.len().to_f32()), 11.0, 14.0 * l.scale)
+        f.label(name, inset(item, 2.5), text, if on { 665u32 } else { 500u32 }, "center", if on { 1.0 } else { 0.93 })
+        f.target(Target { id: "filter:${i}", label: name.clone(), role: "filter", box: item, selected: on })
+        x += w
+    }
+}
+
+priv fn Frame.tools(mut f: Frame, t: Table, l: Layout, s: Style) {
+    let b = l.tools
+    f.glass("tools", b, s.radius)
+    let w = b.w * 0.5
+    let y = b.y + b.h * 0.5
+    let on = t.saved_only
+    f.icon(if on { "bookmark.fill" } else { "bookmark" }, b.x + w * 0.52, y,
+        18.5 * l.scale, 1.0, if on { s.accent } else { 0xFFFFFFu32 })
+    f.fill(rect(b.x + w, y - 9.0, 0.8, 18.0), 0.4, 0xFFFFFFu32, 0.27)
+    f.icon("slider.horizontal.3", b.x + w * 1.47, y, 19.0 * l.scale)
+    f.target(Target { id: "saved", label: "Saved only", role: "toggle", selected: on, box: rect(b.x, b.y, w, b.h) })
+    f.target(Target { id: "style", label: "Customize glass", box: rect(b.x + w, b.y, w, b.h) })
+}
+
+fn Frame.chrome(mut f: Frame, t: Table, l: Layout, s: Style) {
+    let h = l.header
+    let mid = h.y + h.h * 0.5
+    let z = l.scale
+    if l.title.w > 45.0 {
+        let font = cap(l.title.w * 0.245, 19.0, (if l.cards { 30.0f32 } else { 34.0f32 }) * z)
+        f.label(t.model.title, l.title, font, 720u32)
+    }
+    f.filters(t, l, s)
+    f.tools(t, l, s)
+    f.glass("columns", h, s.radius)
+    let n = t.order.len()
+    let all = Target { id: "all", box: rect(h.x, h.y, l.slot, h.h), label: "Select all ${n} visible rows",
+        role: "check", selected: n > 0u64 && n == t.shown, mixed: t.shown > 0u64 && t.shown < n }
+    if n > 0u64 {
+        f.check(h.x + l.slot * 0.5, mid, all, s.accent, z)
+        f.target(move all)
+    }
+    for i in 0..l.columns.len() {
+        let b = l.columns[i]
+        let col = t.model.columns[i]
+        let active = t.sort == i.to_i32()
+        let color = if active { s.accent } else { 0xFFFFFFu32 }
+        let glyph = if active { if t.descending { "arrow.down" } else { "arrow.up" } } else { "chevron.up.chevron.down" }
+        let end = i > 0u64 && col.trailing
+        let short = col.short != "" && (l.cards || b.w < 87.0 * z)
+        let name = if short { col.short.clone() } else { col.label.clone() }
+        let align = if l.cards { "center" } else if end { "right" } else { "left" }
+        let room = if l.cards { 16.0f32 } else { 24.0f32 }
+        let text = cap((b.w - room) / (0.53 * name.len().to_f32()), 10.5, if l.cards { 12.8 * z } else { 13.5 * z })
+        let arrow = if active { 14.5f32 } else { 10.5f32 }
+        let width = b.w - room
+        let label = rect(b.x, b.y, width, b.h)
+        let sx = if l.cards || end { label.right() + if end && !l.cards { 11.0f32 } else { 6.0f32 } }
+            else { b.x + std.num.min(width, name.len().to_f32() * text * 0.49 + 1.0) + 7.0 }
+        f.label(name, label, text, if active { 700u32 } else { 605u32 }, align, if active { 1.0 } else { 0.95 }, color)
+        f.icon(glyph, sx, mid, arrow, if active { 1.0 } else { 0.65 }, color)
+        let direction = t.sort_name(i)
+        let action = if !active { "Sort ascending" } else if t.descending { "Restore original order" } else { "Sort descending" }
+        let status = if active { ", ${direction}" } else { "" }
+        f.target(Target { id: "sort:${i}", label: "${col.label}${status}. ${action}", box: b, role: "column", sort: move direction })
+    }
+}
+
+fn Frame.actions(mut f: Frame, t: Table, l: Layout, s: Style) {
+    let b = l.batch
+    if b.w == 0.0 { return }
+    b.y += remaining(t.motion.bar) * 5.0
+    f.batch = b
+    f.glass("batch", b, std.num.min(s.radius + 6.0, b.h * 0.5))
+    let line = b.y + b.h * 0.5
+    let z = l.scale
+    let close = rect(b.right() - 46.0, b.y, 46.0, b.h)
+    let feedback = t.feedback != ""
+    let hidden = t.count > t.shown
+    let full = b.w >= 371.0 + (z - 1.0) * 230.0
+    let sw = if feedback { 75.0f32 } else if full { 100.0f32 } else { 51.0f32 }
+    let save = rect(close.x - sw, b.y, sw, b.h)
+    let cw = if feedback { 0.0f32 } else if full { 91.0f32 } else { 48.0f32 }
+    let copy = rect(save.x - cw, b.y, cw, b.h)
+    let caption = rect(b.x + 15.0, b.y, copy.x - b.x - 18.0, b.h)
+    let main = if feedback { t.feedback.clone() } else { "${t.count} selected" }
+    let pt = std.num.min(15.0 * z, std.num.max(12.0f32, caption.w / (0.53 * main.len().to_f32())))
+    if hidden {
+        f.label(main, rect(caption.x, line - pt - 2.0, caption.w, pt + 1.0), pt, 650u32, "center")
+        f.label("${t.count - t.shown} hidden", rect(caption.x, line + 1.0, caption.w, pt + 1.0), pt * 0.85, 500u32, "center", 0.88)
+    } else { f.label(main, caption, pt, 640u32, "center") }
+    if feedback {
+        f.label("Undo", save, pt, 650u32, "center", 1.0, s.accent)
+        f.target(Target { id: "undo", box: save, label: "Undo bookmark changes" })
+    } else {
+        f.fill(rect(copy.x, line - 10.0, 0.75, 20.0), 0.35, 0xFFFFFFu32, 0.25)
+        let remove = t.count == t.marked
+        let verb = if remove { "Unsave" } else { "Save" }
+        if full {
+            f.icon("doc.on.doc", copy.x + 22.0, line, 17.0)
+            f.label("Copy", rect(copy.x + 36.0, b.y, cw - 37.0, b.h), 14.0 * z, 570u32)
+            f.label(verb, rect(save.x + 28.0, b.y, sw - 28.0, b.h), 14.0 * z, 600u32)
+        } else { f.icon("doc.on.doc", copy.x + cw * 0.5, line, 19.0) }
+        f.icon(if remove { "bookmark.slash" } else { "bookmark" }, save.x + if full { 14.0f32 } else { sw * 0.5 }, line, 18.0)
+        f.target(Target { id: "copy", label: "Copy ${t.summary()}", box: copy })
+        f.target(Target { id: "save", label: "${verb} ${t.summary()}", box: save })
+    }
+    f.fill(rect(close.x + 3.0, line - 15.0, 30.0, 30.0), 15.0, 0xFFFFFFu32, 0.13)
+    f.icon("xmark", close.x + 18.0, line, 15.0)
+    f.target(Target { id: "clear", box: close, label: if feedback { "Dismiss" } else { "Clear selection" } })
+}

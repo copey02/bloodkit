@@ -1,0 +1,91 @@
+namespace cairn
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub table: cairnkit.Table = cairnkit.Table.new(trailguide.sample())
+    pub serial: u64 = 1u64
+    pub goal: f32 = 0.0
+    pub settings: bool = false
+    pub style: cairnkit.Style = cairnkit.Style {}
+    pub saved: cairnkit.Style = cairnkit.Style {}
+    pub color: bloodkit.Color = bloodkit.Color.hex(0x9CF2D3u32, 1.0)
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(cairnkit.Event), Events(Vec<cairnkit.Event>), Close, Discard, Reset, Copy }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, offset: f32, now: f64, reduced: bool) -> cairnkit.Frame {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        if w.scene == "batch" {
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "check:blue" })
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "check:moss" })
+        } else if w.scene == "sorted" {
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "sort:2", keyboard: true })
+        } else if w.scene == "empty" {
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "saved" })
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "mark:blue" })
+            let _ = w.table.handle(cairnkit.Event { kind: "press", id: "filter:2" })
+        }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 || w.settings { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.table.frame(v, offset, dt, w.style, reduced)
+    if f.jump {
+        w.serial += 1u64
+        w.goal = f.offset
+    }
+    if w.settings { f.moving = false }
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.receive(mut w: Win, event: cairnkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if w.settings { return }
+    let change = w.table.handle(event)
+    if change.action == "style" {
+        w.saved = w.style
+        w.settings = true
+    }
+    if change.action == "copy" {
+        fx.copy_text(change.text)
+        fx.announce("Copied ${w.table.count} rows")
+    }
+    if change.action == "save" || change.action == "bookmark" { fx.haptic(bloodkit.HAPTIC_ALIGNMENT) }
+    let message = w.table.take_announcement()
+    if message != "" { fx.announce(message) }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events) => { for event in events.view_of() { win.receive(event, mut fx) } },
+        .Close => win.settings = false,
+        .Discard => {
+            win.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.style = cairnkit.Style {}
+            win.color = bloodkit.Color.hex(win.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.style.literal()); fx.announce("Blood style copied") },
+    }
+}

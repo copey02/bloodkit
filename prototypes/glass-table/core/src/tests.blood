@@ -1,0 +1,183 @@
+namespace cairnkit
+
+priv fn dataset() -> Model {
+    let cols: Vec<Column> = Vec.new()
+    cols.push(Column { label: "Product" })
+    cols.push(Column { label: "Color" })
+    cols.push(Column { label: "Price", numeric: true })
+    let m = Model { title: "Stock", columns: move cols, rows: Vec.new() }
+    m.filters.push("Blue")
+    m.filters.push("Green")
+    m.filters.push("Empty")
+    for i in 0..5u64 {
+        let cells: Vec<Cell> = Vec.new()
+        cells.push(Cell { text: if i == 1u64 { "apple" } else { "Pear ${i}" } })
+        cells.push(Cell { text: if i % 2u64 == 0u64 { "Blue" } else { "Green" } })
+        let n = if i % 2u64 == 0u64 { 10u64 } else { 2u64 }
+        cells.push(Cell { text: "£${n}", number: n.to_f64() })
+        m.rows.push(Row { id: "k${i}", cells: move cells, saved: i == 1u64 })
+    }
+    m
+}
+
+priv fn press(mut t: Table, id: str) {
+    assert(t.handle(Event { kind: "press", id: id.clone() }).handled)
+}
+
+priv fn key(mut t: Table, name: str) {
+    assert(t.handle(Event { kind: "key", key: name.clone() }).handled)
+}
+
+test "duplicate keys, missing cells, invalid filters and columns leave an existing table intact" {
+    let t = Table.new(dataset())
+    press(mut t, "check:k2")
+    let m = dataset()
+    m.rows[0].id = "k1"
+    assert(!t.replace(move m))
+    let n = dataset()
+    n.rows[0].cells.clear()
+    assert(!t.replace(move n))
+    let p = dataset()
+    p.filter_column = 30u64
+    assert(!t.replace(move p))
+    let q = dataset()
+    q.columns[0].label = "Color"
+    assert(!t.replace(move q))
+    assert(t.count == 1u64 && t.chosen[2] && t.order.len() == 5u64)
+}
+
+test "numeric ties retain source order in both directions and the third press resets" {
+    let t = Table.new(dataset())
+    press(mut t, "sort:2")
+    assert(t.order[0] == 1u64 && t.order[1] == 3u64 && t.sort_name(2u64) == "ascending")
+    press(mut t, "sort:2")
+    assert(t.order[0] == 0u64 && t.order[1] == 2u64 && t.order[4] == 3u64)
+    press(mut t, "sort:2")
+    assert(t.sort == -1i32)
+    for i in 0..5u64 { assert(t.order[i] == i) }
+    press(mut t, "sort:0")
+    assert(t.order[0] == 1u64)
+}
+
+test "selection, cursor and sort follow a key through replacement and removal" {
+    let t = Table.new(dataset())
+    press(mut t, "sort:0")
+    press(mut t, "row:k2")
+    let rows = dataset()
+    rows.rows[2].id = "fresh"
+    rows.rows[1].id = "k2"
+    assert(t.replace(move rows))
+    assert(t.cursor == "k2" && t.chosen[1] && t.count == 1u64 && t.sort == 0i32)
+    let next = dataset()
+    next.rows[2].id = "other"
+    assert(t.replace(move next))
+    assert(t.count == 0u64 && t.cursor == "k1" && t.anchor == "")
+}
+
+test "a normal row selects exclusively, command toggles and touch checks accumulate" {
+    let t = Table.new(dataset())
+    press(mut t, "row:k1")
+    press(mut t, "check:k3")
+    assert(t.handle(Event { kind: "press", id: "row:k4", command: true }).handled)
+    assert(t.count == 3u64 && t.chosen[1] && t.chosen[3] && t.chosen[4])
+    press(mut t, "row:k0")
+    press(mut t, "row:k0")
+    assert(t.chosen[0] && t.count == 1u64)
+    press(mut t, "check:k0")
+    assert(t.count == 0u64)
+}
+
+test "shift extends in displayed order, command shift adds without losing the anchor" {
+    let t = Table.new(dataset())
+    press(mut t, "check:k4")
+    press(mut t, "check:k3")
+    press(mut t, "sort:2")
+    let range = Event { kind: "press", id: "row:k0", shift: true, command: true }
+    assert(t.handle(range).handled && t.count == 3u64 && t.chosen[3] && t.chosen[0] && t.chosen[4])
+    range.command = false
+    range.id = "row:k1"
+    assert(t.handle(range).handled && t.count == 2u64 && t.chosen[3] && t.chosen[1] && t.anchor == "k3")
+}
+
+test "filter select all is scoped to visible rows and stale events cannot select hidden rows" {
+    let t = Table.new(dataset())
+    press(mut t, "check:k1")
+    press(mut t, "filter:1")
+    assert(t.anchor == "" && t.shown == 0u64 && t.summary() == "1 selected, 1 hidden")
+    assert(!t.handle(Event { kind: "press", id: "mark:k1" }).handled)
+    press(mut t, "all")
+    assert(t.count == 4u64 && t.shown == 3u64)
+    press(mut t, "all")
+    assert(t.count == 1u64 && t.chosen[1])
+    press(mut t, "filter:3")
+    assert(t.order.len() == 0u64 && !t.handle(Event { kind: "press", id: "all" }).handled)
+    press(mut t, "reset")
+    assert(t.shown == 1u64 && t.order.len() == 5u64)
+}
+
+test "save mixed bookmarks including hidden ones and undo just the changed rows" {
+    let t = Table.new(dataset())
+    press(mut t, "all")
+    press(mut t, "filter:1")
+    press(mut t, "save")
+    assert(t.count == 0u64 && t.undo.len() == 4u64 && t.feedback == "Saved 4")
+    press(mut t, "saved")
+    press(mut t, "undo")
+    assert(t.order.len() == 0u64 && t.undo.len() == 0u64)
+    press(mut t, "filter:0")
+    assert(t.order.len() == 1u64 && t.order[0] == 1u64)
+    press(mut t, "all")
+    press(mut t, "save")
+    assert(t.order.len() == 0u64 && t.feedback == "Removed 1")
+    press(mut t, "undo")
+    assert(t.order.len() == 1u64 && t.model.rows[1].saved)
+}
+
+test "copy sanitizes tabs and line breaks and includes every selected row exactly once" {
+    let m = dataset()
+    m.rows[0].cells[0].text = "My\tPear\r\nTree"
+    let t = Table.new(move m)
+    press(mut t, "check:k0")
+    press(mut t, "check:k1")
+    press(mut t, "filter:2")
+    let c = t.handle(Event { kind: "key", key: "c", command: true })
+    assert(c.action == "copy" && c.text == "Product\tColor\tPrice\nMy Pear Tree\tBlue\t£10\napple\tGreen\t£2")
+}
+
+test "keyboard selection reverses, pages and escapes in place" {
+    let t = Table.new(dataset())
+    key(mut t, "tab")
+    key(mut t, "right")
+    assert(t.filter == 1u64 && t.focus == "filter:1")
+    key(mut t, "down")
+    key(mut t, "space")
+    assert(t.cursor == "k0" && t.count == 1u64)
+    assert(t.handle(Event { kind: "key", key: "down", shift: true }).handled && t.count == 2u64)
+    assert(t.handle(Event { kind: "key", key: "up", shift: true }).handled && t.count == 1u64)
+    t.page = 2u64
+    key(mut t, "pagedown")
+    assert(t.focus == "row:k4" && t.reveal)
+    key(mut t, "escape")
+    assert(t.count == 0u64 && t.filter == 1u64)
+    key(mut t, "escape")
+    assert(t.filter == 0u64 && t.order.len() == 5u64)
+}
+
+test "single bookmark invalidates a previous undo and announces exactly once" {
+    let t = Table.new(dataset())
+    press(mut t, "row:k0")
+    press(mut t, "save")
+    press(mut t, "mark:k0")
+    assert(!t.handle(Event { kind: "press", id: "undo" }).handled)
+    assert(t.take_announcement() == "Removed Pear 0" && t.take_announcement() == "")
+}
+
+test "empty tables can be replaced and never handle copy without a selection" {
+    let m = dataset()
+    m.rows.clear()
+    let t = Table.new(move m)
+    assert(t.order.len() == 0u64 && t.summary() == "0 selected")
+    assert(!t.handle(Event { kind: "key", key: "down" }).handled)
+    assert(!t.handle(Event { kind: "press", id: "copy" }).handled)
+    assert(t.replace(dataset()) && t.order.len() == 5u64)
+}
