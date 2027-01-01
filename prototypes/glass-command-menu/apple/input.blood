@@ -1,0 +1,62 @@
+/// The hosted search field owns marked text and its editing shortcuts.
+/// The canvas gets only unclaimed navigation and pointer events.
+fn ui_panel_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if ev.kind == EV_FOCUS_CHANGED && ev.a == 0u32 {
+        rt.panel_capture = false
+        inp.panel_events.push(.Cancel)
+        return false
+    }
+    let b = rt.panel_area
+    if rt.panel_blocked || b.w < 1.0 || b.h < 1.0 { return false }
+    if ev.kind == EV_KEY_DOWN && !ctx_is_text_focused(ctx) && (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 {
+        let shift = (ev.mods & MOD_SHIFT) != 0u32
+        let key = if ev.a == 109u32 && shift { "context" } else { panel_key(ev.a, shift, ctx_is_rtl(ctx)) }
+        if key == "" {
+            if rt.chord_mode != "context" { return false }
+            let letter = keycode_to_str(ev.a)
+            if letter.len() != 1u64 { return false }
+            inp.panel_events.push(.Type(move letter))
+        } else if ev.b == 0u32 || key == "left" || key == "right" || key == "up" || key == "down" {
+            rt.panel_capture = false
+            inp.panel_events.push(.Key(move key))
+        }
+        return true
+    }
+    if ev.d != 0u32 && ev.d.to_u64() != ctx.handle { return false }
+    let p = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+    let inside = p.x >= 0.0 && p.x < b.w && p.y >= 0.0 && p.y < b.h
+    if ev.kind == EV_SCROLL && inside && rt.chord_mode == "palette" {
+        if ev.dy * rt.chord_wheel < 0.0 { rt.chord_wheel = 0.0 }
+        rt.chord_wheel += ev.dy
+        if rt.chord_wheel.abs() >= 24.0 {
+            inp.panel_events.push(.Scroll(rt.chord_wheel < 0.0))
+            rt.chord_wheel = 0.0
+        }
+        return true
+    }
+    if ev.kind == EV_TOUCH_CANCELLED || (ev.kind == EV_TOUCH_BEGAN && ev.c == 0u32) {
+        rt.panel_capture = false
+        inp.panel_events.push(.Cancel)
+        return false
+    }
+    if ev.kind == EV_MOUSE_EXITED && !rt.panel_capture {
+        inp.panel_events.push(.Pointer(.Hover, contextmenu.Point { x: -1.0, y: -1.0 }))
+        return false
+    }
+    if ev.kind == EV_MOUSE_MOVE { inp.panel_events.push(.Pointer(.Hover, p)); return false }
+    if (ev.kind == EV_MOUSE_DOWN || ev.kind == EV_RIGHT_MOUSE_DOWN) && inside {
+        rt.panel_capture = true
+        let phase: contextmenu.Phase = if ev.kind == EV_RIGHT_MOUSE_DOWN || (ev.mods & MOD_CTRL) != 0u32 { .Context }
+            else if ctx.is_ios_platform { .Hold } else { .Down }
+        inp.panel_events.push(.Pointer(phase, p))
+        return true
+    }
+    if !rt.panel_capture { return false }
+    if ev.kind == EV_MOUSE_DRAGGED { inp.panel_events.push(.Pointer(.Move, p)); return true }
+    if ev.kind == EV_MOUSE_UP || ev.kind == EV_RIGHT_MOUSE_UP {
+        rt.panel_capture = false
+        inp.panel_events.push(.Pointer(.Up, p))
+        return true
+    }
+    false
+}

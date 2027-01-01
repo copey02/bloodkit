@@ -1,0 +1,68 @@
+namespace chord
+
+priv fn shortcuts(mut app: bloodkit.App<Msg>) {
+    let cmd = bloodkit.MOD_CMD
+    let shift = cmd | bloodkit.MOD_SHIFT
+    app.shortcut("k", cmd, "Command palette", .Input(.Key("⌘K")))
+    app.shortcut("f", shift, "Toggle favorite", .Input(.Key("⇧⌘F")))
+    app.shortcut("p", shift, "Pin or unpin print", .Input(.Key("⇧⌘P")))
+    app.shortcut("1", cmd, "Last Lift", .Input(.Key("⌘1")))
+    app.shortcut("2", cmd, "Water Lilies", .Input(.Key("⌘2")))
+    app.shortcut("3", cmd, "The Coast", .Input(.Key("⌘3")))
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let now = app.now()
+    win.prepare(env.touch)
+    app.title("Chord")
+    app.on_startup(.Load)
+    app.on_background(.Input(.Suspend))
+    if app.defaults_loaded("recent") is .Some(json) { app.emit(.Loaded(json)) }
+    if !win.settings { shortcuts(mut app) }
+    let events = app.take_panel_events()
+    let changed = false
+    app.page("room", if env.touch { "" } else { "Chord" }) { p =>
+        let wires: Vec<bloodkit.QuillWire> = Vec.new()
+        if win.room.menu.mode() == "palette" {
+            let field = quillkit.Editor.new(quillkit.Model { kind: "search", label: "Search commands", value: win.room.menu.query() })
+            wires.push(p.quill_field("search", field, win.settings) { ev => .Text(ev.clone()) })
+        }
+        p.canvas("prints", 0.0, win.room.menu.caption()) { cv =>
+            let v = env.view(cv.width, cv.height)
+            changed = win.room.menu.view != v
+            let frame = win.present(v, now, env.reduced)
+            let file = win.room.collection.file()
+            let extra = if file == "Lift" { std.num.max(0.0f32, cv.height * 1.5 - cv.width) } else { 0.0f32 }
+            cv.panel_photo(std.path.join(data.media, "${file}.jpg"),
+                contextmenu.Box { x: -extra * 0.93, w: cv.width + extra, h: cv.height })
+            cv.glass_controls("command", bloodkit.GlintPanel { frame: move frame, style: win.style.material(),
+                mode: win.room.menu.mode(), grade: win.room.collection.grade(), fields: wires.clone(),
+                blocked: win.settings }) { event => .Input(event.clone()) }
+        }
+    }
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events, changed)) }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("bend", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 24.0)
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 0.8)
+                    s.slider("radius", "Corners", mut win.style.radius, 12.0, 44.0)
+                    s.slider("spring", "Spring", mut win.style.spring, 0.0, 1.0)
+                    s.slider("row", "Row height", mut win.style.row, 44.0, 54.0)
+                    s.slider("width", "Palette width", mut win.style.width, 300.0, 620.0)
+                    s.slider("width2", "Menu width", mut win.style.menu, 224.0, 356.0)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset", .Reset)
+                }
+            }
+        }
+    }
+}

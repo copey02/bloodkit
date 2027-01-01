@@ -1,0 +1,141 @@
+namespace chordkit
+
+priv fn Scene.footer(mut s: Scene, f: palette.Frame, tools: bool) {
+    let b = f.body
+    let y = b.bottom() - f.footer
+    let cy = y + f.footer * 0.5
+    s.rule(b, y)
+    s.button(":up", "Previous command", "arrow.up", box(b.x + 4.0, y, 44.0, f.footer), f.count == 0u64)
+    s.button(":down", "Next command", "arrow.down", box(b.x + 48.0, y, 44.0, f.footer), f.count == 0u64)
+    let right = b.right() - 6.0
+    let run = if b.w >= 274.0 { 78.0f32 } else { 44.0f32 }
+    let ready = f.active >= 0i32
+    let alpha = if ready { 1.0f32 } else { 0.45f32 }
+    let submit = box(right - run, y, run, f.footer)
+    s.hit(":run", "Run command", submit, "button", Status { disabled: !ready })
+    if run > 44.0 { s.label("Run", box(submit.x, y, 39.0, f.footer), 13.5, 600u32, "center", 0xFFFFFFu32, alpha) }
+    s.fill(box(right - 36.0, cy - 11.5, 29.0, 23.0), 6.0, 0xFFFFFFu32, if s.hot == ":run" { 0.28 } else { 0.15 })
+    s.icon("return", right - 21.5, cy, 14.0, 0xFFFFFFu32, alpha)
+    if tools && b.w >= 236.0 { s.button(":style", "Customize glass", "slider.horizontal.3", box(b.x + 92.0, y, 44.0, f.footer)) }
+    let start = if tools && b.w >= 236.0 { 136.0f32 } else { 92.0f32 }
+    let room = submit.x - b.x - start
+    let w = if room >= 104.0 { 104.0f32 } else { 44.0f32 }
+    let menu = box(submit.x - w, y, w, f.footer)
+    s.hit(":context", "Open context menu", menu)
+    if s.hot == ":context" { s.fill(inset(menu, 2.0, 6.0), 16.0, 0xFFFFFFu32, 0.12) }
+    s.icon("ellipsis.circle", menu.x + 21.0, cy, 18.0)
+    if w > 44.0 { s.label("Actions", box(menu.x + 36.0, y, 60.0, f.footer), 13.5, 570u32) }
+}
+
+fn Scene.palette(mut s: Scene, m: Menu, f: palette.Frame) {
+    let b = f.body
+    if b.w < 96.0 || b.h < 44.0 { return }
+    s.frame.layout.body = b
+    s.plate("palette", b, f.radius, f.progress)
+    let cy = b.y + f.header * 0.5
+    let lead = if b.w < 224.0 { 6.0f32 } else { 46.0f32 }
+    if lead > 6.0 { s.icon("magnifyingglass", b.x + 26.0, cy, 20.0) }
+    let badge = f.query == "" && b.w >= 338.0
+    let clear = if badge { 64.0f32 } else { 48.0f32 }
+    let input = box(b.x + lead, b.y + (f.header - 44.0) * 0.5, b.w - lead - clear, 44.0)
+    s.hit(":search", "Search commands", input, "textbox", Status {}, "", f.query, std.num.min(20.0f32, 17.5 * f.scale))
+    let button = box(b.right() - clear, b.y, clear, f.header)
+    if badge {
+        s.hit(":clear", "Close commands", button)
+        let _ = s.caps("⌘K", b.right() - 16.0, cy, 54.0)
+    } else {
+        s.button(":clear", if f.query == "" { "Close commands" } else { "Clear search" }, "xmark", button)
+    }
+    s.rule(b, b.y + f.header)
+    if f.pill >= 0.0 { s.highlight(box(b.x + 7.0, b.y + f.pill + 1.0, b.w - 14.0, f.row - 2.0), 1.0) }
+    for row in f.rows.view_of() {
+        let item = row.item
+        let area = box(b.x, b.y + row.y, b.w, f.row)
+        if row.heading > 0.0 {
+            s.label(item.group, box(b.x + 19.0, area.y - row.heading, b.w - 38.0, row.heading),
+                12.0 * f.scale, 610u32, "left", 0xFFFFFFu32, 0.76)
+        }
+        let selected = row.index.to_i32() == f.active
+        if selected { s.active = item.id.clone() }
+        if m.entry(item.id) is .Some(c) {
+            c.disabled = item.disabled
+            s.row(c, area, f.scale, selected)
+            let label = if item.group == "" { item.label.clone() } else { "${item.label}, ${item.group}" }
+            s.hit(item.id, label, area, if c.checkable { "checkbox" } else { "button" },
+                Status { disabled: item.disabled, selected: item.checked }, "option", item.keys)
+        }
+    }
+    if f.has_more() && f.rows.len() > 0u64 {
+        let track = b.h - f.header - f.footer - 20.0
+        let n = f.count.to_f32()
+        let y = b.y + f.header + 10.0 + track * f.rows[0].index.to_f32() / n
+        let h = track * f.rows.len().to_f32() / n
+        s.fill(box(b.right() - 4.8, y, 2.2, h), 1.1, 0xFFFFFFu32, 0.4)
+    }
+    if f.count == 0u64 && b.h - f.header - f.footer >= 32.0 {
+        s.label("No commands found", box(b.x + 14.0, b.y + f.header, b.w - 28.0, b.h - f.header - f.footer),
+            15.5, 520u32, "center", 0xFFFFFFu32, 0.86)
+    }
+    if f.footer > 0.0 { s.footer(f, m.tools) }
+}
+
+fn Scene.panel(mut s: Scene, p: contextmenu.Panel, part: str, progress: f32, front: bool) {
+    let b = p.body
+    if b.w <= 0.0 { return }
+    s.plate(part, b, p.radius, progress * p.progress)
+    if p.pill >= 0.0 && p.rows.len() > 0u64 && p.highlight > 0.0 {
+        s.highlight(box(b.x + 5.0, b.y + p.pill, b.w - 10.0, p.rows[0].h), p.highlight)
+    }
+    for row in p.rows.view_of() {
+        let c = row.item
+        let area = box(b.x, b.y + row.y, b.w, row.h)
+        if c.separate { s.rule(b, area.y - 4.5) }
+        let id = target_id(row, p.depth)
+        let selected = row.index == p.active
+        if selected && front { s.active = id.clone() }
+        let branch = c.child != ""
+        let back = row.index == contextmenu.BACK
+        let label = if back { "Back from ${c.label}" } else if branch { "${c.label}, submenu" } else { c.label.clone() }
+        s.row(Command { id: id.clone(), label: c.label.clone(), symbol: c.symbol.clone(), keys: c.keys.clone(),
+            disabled: c.disabled, destructive: c.destructive, checked: c.checked }, area, p.scale, selected,
+            if branch { .Branch(p.flipped) } else if back { .Back } else { .Leaf })
+        s.hit(id, label, area, if c.checkable { "checkbox" } else { "button" },
+            Status { disabled: c.disabled, selected: if branch { !front && selected } else { c.checked } }, part, if branch { ":branch" } else { c.keys.clone() })
+    }
+}
+
+pub fn Menu.frame(mut m: Menu, view: contextmenu.View, elapsed: f32 = 0.0, reduced: bool = false) -> glasscontrols.Frame {
+    m.viewport(view)
+    let s = Scene { style: m.style, hot: m.hover.clone(), down: m.held.clone() }
+    let lane = view.lane(contextmenu.Point {})
+    s.frame.layout.lane = lane
+    let snap = reduced || m.snap
+    m.snap = false
+    if m.search.opened {
+        let f = m.search.frame(view, elapsed, snap)
+        s.frame.moving = f.moving
+        let b = f.body
+        m.header = box(b.x, b.y, b.w, f.header)
+        m.footer = box(b.x, b.bottom() - f.footer, b.w, f.footer)
+        s.palette(m, f)
+    } else {
+        let f = m.popup.frame(view, elapsed, snap)
+        s.frame.moving = f.moving
+        if f.opened {
+            let l = f.layout
+            s.frame.layout.lane = l.lane
+            s.frame.layout.body = l.main.body
+            s.panel(l.main, "main", f.progress, l.sub.body.w == 0.0)
+            s.panel(l.sub, "sub", f.progress, true)
+        } else { s.idle(m, lane) }
+    }
+    m.targets = s.frame.targets.clone()
+    m.active = s.active.clone()
+    if m.mode() == "idle" && m.target(m.focus) is .Some(t) {
+        s.frame.ink.push(glasscontrols.Ink { kind: "focus", box: inset(t.box, 2.0, 2.0), size: 18.0 })
+    }
+    s.frame.focus = if m.active == "" { m.focus.clone() } else { m.active.clone() }
+    s.frame.pressed = m.held.clone()
+    s.frame.revision = m.revision
+    s.frame
+}

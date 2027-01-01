@@ -1,0 +1,129 @@
+namespace chordkit
+
+/// Draw and hit-test in the same logical points. Hosts mirror only once.
+struct Scene {
+    frame: glasscontrols.Frame = glasscontrols.Frame {}
+    style: Style
+    active: str = ""
+    hot: str = ""
+    down: str = ""
+    alpha: f32 = 1.0
+}
+
+fn box(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w: std.num.max(0.0f32, w), h: std.num.max(0.0f32, h) }
+}
+
+fn inset(b: contextmenu.Box, x: f32, y: f32) -> contextmenu.Box {
+    box(b.x + x, b.y + y, b.w - 2.0 * x, b.h - 2.0 * y)
+}
+
+fn Scene.plate(mut s: Scene, id: str, b: contextmenu.Box, radius: f32, progress: f32 = 1.0) {
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    s.alpha = std.num.clamp(progress, 0.0f32, 1.0f32)
+    let r = std.num.min(radius, std.num.min(b.w, b.h) * 0.5)
+    s.frame.lenses.push(glasscontrols.Lens { id: id.clone(), kind: "plate", box: b, radius: r,
+        lift: (1.0 - progress) * 0.095, opacity: s.alpha })
+}
+
+fn Scene.fill(mut s: Scene, b: contextmenu.Box, radius: f32, color: u32, alpha: f32) {
+    if b.w <= 0.0 || b.h <= 0.0 || alpha <= 0.0 { return }
+    s.frame.ink.push(glasscontrols.Ink { kind: "fill", box: b, size: radius, color, alpha: alpha * s.alpha })
+}
+
+fn Scene.label(mut s: Scene, text: str, b: contextmenu.Box, size: f32, weight: u32 = 520u32,
+    align: str = "left", color: u32 = 0xFFFFFFu32, alpha: f32 = 1.0) {
+    if text == "" || b.w < 4.0 { return }
+    s.frame.ink.push(glasscontrols.Ink { kind: "text", text: text.clone(), box: b, size, weight,
+        align: align.clone(), color, alpha: alpha * s.alpha })
+}
+
+fn Scene.icon(mut s: Scene, name: str, x: f32, y: f32, size: f32, color: u32 = 0xFFFFFFu32,
+    alpha: f32 = 1.0) {
+    if name == "" { return }
+    s.frame.ink.push(glasscontrols.Ink { kind: "icon", text: name.clone(),
+        box: box(x - size * 0.5, y - size * 0.5, size, size), weight: 510u32, size, color, alpha: alpha * s.alpha })
+}
+
+@derive(Copy)
+struct Status { disabled: bool = false, selected: bool = false }
+
+fn Scene.hit(mut s: Scene, id: str, label: str, b: contextmenu.Box, role: str = "button",
+    state: Status = Status {}, field: str = "", value: str = "", number: f32 = 0.0) {
+    if b.w < 1.0 || b.h < 1.0 { return }
+    s.frame.targets.push(glasscontrols.Target { id: id.clone(), label: label.clone(), box: b, role: role.clone(),
+        disabled: state.disabled, selected: state.selected, field: field.clone(), value: value.clone(), number })
+}
+
+fn Scene.button(mut s: Scene, id: str, label: str, symbol: str, b: contextmenu.Box, disabled: bool = false) {
+    if id == s.hot && !disabled {
+        s.fill(inset(b, 4.0, (b.h - 36.0) * 0.5), 18.0, 0xFFFFFFu32, if id == s.down { 0.23 } else { 0.11 })
+    }
+    s.icon(symbol, b.x + b.w * 0.5, b.y + b.h * 0.5, 18.0, 0xFFFFFFu32, if disabled { 0.46 } else { 0.96 })
+    s.hit(id, label, b, "button", Status { disabled })
+}
+
+fn Scene.rule(mut s: Scene, b: contextmenu.Box, y: f32) {
+    s.fill(box(b.x + 16.0, y, b.w - 32.0, 0.8), 0.4, 0xFFFFFFu32, 0.19)
+}
+
+/// Separate cap for each glyph, laid out from the trailing edge. A shortcut
+/// yields to the action label before its glyphs would be clipped.
+fn Scene.caps(mut s: Scene, keys: str, right: f32, y: f32, space: f32, lit: bool = false) -> f32 {
+    if keys == "" { return 0.0 }
+    let letters: Vec<str> = Vec.new()
+    let i = 0u64
+    while i < keys.len() && letters.len() < 5u64 {
+        let j = std.text.cluster_at(keys, i).end
+        letters.push(keys[i..j].clone())
+        i = j
+    }
+    let w = letters.len().to_f32() * 24.0 - 3.0
+    if i != keys.len() || w > space { return 0.0 }
+    let x = right - w
+    for glyph in letters.view_of() {
+        let b = box(x, y - 10.5, 21.0, 21.0)
+        s.fill(box(x, b.y + 1.0, b.w, b.h), 5.5, 0x000713u32, 0.18)
+        s.fill(b, 5.5, 0xFFFFFFu32, if lit { 0.25 } else { 0.16 })
+        s.fill(box(x + 3.5, b.y, 14.0, 0.75), 0.4, 0xFFFFFFu32, 0.23)
+        s.label(glyph, b, 12.7, 590u32, "center", 0xFFFFFFu32, if lit { 1.0 } else { 0.93 })
+        x += 24.0
+    }
+    w + 9.0
+}
+
+fn Scene.highlight(mut s: Scene, b: contextmenu.Box, amount: f32) {
+    let a = std.num.clamp(amount, 0.0f32, 1.0f32)
+    let r = std.num.min(b.h * 0.5, std.num.max(12.0f32, s.style.radius - 8.0))
+    s.fill(b, r, 0xE2F3FFu32, a * 0.15)
+    s.fill(inset(b, 0.9, 0.9), r - 0.9, 0xE2F3FFu32, a * 0.065)
+}
+
+@derive(Copy)
+enum RowKind { Leaf, Back, Branch(bool) }
+
+fn Scene.row(mut s: Scene, c: Command, b: contextmenu.Box, scale: f32, current: bool,
+    kind: RowKind = .Leaf) {
+    let branch = kind is .Branch(_)
+    let flip = kind is .Branch(true)
+    let back = kind is .Back
+    let cy = b.y + b.h * 0.5
+    let fg = if c.destructive { 0xFFAAA4u32 } else { 0xFFFFFFu32 }
+    let icon = if current && !c.destructive { s.style.accent } else { fg }
+    let alpha = if c.disabled { 0.5f32 } else { 1.0f32 }
+    let size = 15.5f32 * scale
+    let left = if b.w < 230.0 || scale > 1.2 { 44.0f32 } else { 51.0f32 }
+    let right = b.right() - 18.0
+    if branch || c.checked {
+        let symbol = if !branch { "checkmark" } else if flip { "chevron.backward" } else { "chevron.forward" }
+        s.icon(symbol, right - 7.0, cy, if branch { 13.0 } else { 15.5 }, if branch { fg } else { s.style.accent }, alpha)
+        right -= 23.0
+    }
+    let space = right - b.x - left - 112.0 * scale
+    if !c.disabled { right -= s.caps(c.keys, right, cy, space, current) }
+    let symbol = if c.symbol == "" { "command" } else { c.symbol.clone() }
+    // Wide symbols such as mountain.2 still need clearance at large text sizes.
+    s.icon(symbol, b.x + left * 0.52, cy, std.num.min(19.5f32, 17.5 * scale), icon, alpha)
+    s.label(c.label, box(b.x + left, b.y, right - b.x - left, b.h), size,
+        if current || back { 620u32 } else { 500u32 }, "left", fg, alpha)
+}

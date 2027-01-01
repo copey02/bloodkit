@@ -1,0 +1,68 @@
+namespace printroom
+
+pub const HISTORY: u64 = 32u64
+
+/// One host implementation for Apple and Wasm. Real clients can drive
+/// chordkit.Menu directly and map a returned ID to their own undo manager.
+pub struct Room {
+    pub menu: chordkit.Menu = chordkit.Menu {}
+    pub collection: Collection = Collection {}
+    pub revision: u64 = 0u64
+    pub native_undo: bool = false
+    pub demo: bool = false
+    past: Vec<Collection> = Vec.new()
+    future: Vec<Collection> = Vec.new()
+}
+
+pub fn Room.new() -> Room {
+    let r = Room { demo: true }
+    r.menu.tools = true
+    r.refresh()
+    r.menu.show()
+    r
+}
+
+fn Room.refresh(mut r: Room) {
+    let catalog = r.collection.catalog(r.menu.history())
+    let _ = r.menu.replace(move catalog)
+}
+
+pub fn Room.can_undo(r: Room) -> bool { r.past.len() > 0u64 }
+pub fn Room.can_redo(r: Room) -> bool { r.future.len() > 0u64 }
+
+pub fn Room.replay(mut r: Room, redo: bool) -> bool {
+    if redo {
+        if !r.can_redo() { return false }
+        r.past.push(r.collection)
+        r.collection = r.future.pop() ?? Collection {}
+    } else {
+        if !r.can_undo() { return false }
+        r.future.push(r.collection)
+        r.collection = r.past.pop() ?? Collection {}
+    }
+    r.refresh()
+    r.revision += 1u64
+    r.menu.feedback(if redo { "Change redone" } else { "Change undone" }, redo)
+    true
+}
+
+pub fn Room.handle(mut r: Room, event: chordkit.Event) -> str {
+    let id = r.menu.handle(event)
+    if !r.demo || id == "" { return id }
+    if id == ":undo" || id == ":redo" {
+        if !r.native_undo { let _ = r.replay(id == ":redo") }
+        return id
+    }
+    if id.starts_with(":") { return id }
+    let before = r.collection
+    let result = r.collection.perform(id)
+    if before != r.collection {
+        if r.past.len() >= HISTORY { let _ = r.past.remove(0u64) ?? Collection {} }
+        r.past.push(before)
+        r.future.clear()
+        r.revision += 1u64
+        r.refresh()
+    }
+    r.menu.feedback(result, before != r.collection)
+    id
+}

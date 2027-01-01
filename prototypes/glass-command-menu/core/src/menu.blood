@@ -1,0 +1,213 @@
+namespace chordkit
+
+/// One invocation site owns both modes. Data mutation belongs to the host.
+pub struct Menu {
+    pub view: contextmenu.View = contextmenu.View { width: 0.0, height: 0.0 }
+    pub style: Style = Style {}
+    pub title: str = "Commands"
+    pub tools: bool = false
+    pub notice: str = ""
+    pub reversible: bool = false
+    pub focus: str = ""
+    pub targets: Vec<glasscontrols.Target> = Vec.new()
+    pub active: str = ""
+    pub revision: u64 = 0u64
+    items: Vec<Command> = Vec.new()
+    index: Index = Index {}
+    recent: Vec<str> = Vec.new()
+    search: palette.Palette = palette.Palette {}
+    popup: contextmenu.Menu = contextmenu.Menu {}
+    promoted: bool = false
+    snap: bool = true
+    held: str = ""
+    hover: str = ""
+    start: contextmenu.Point = contextmenu.Point {}
+    header: contextmenu.Box = contextmenu.Box {}
+    footer: contextmenu.Box = contextmenu.Box {}
+    message: str = ""
+}
+
+@derive(Eq)
+pub enum Event {
+    Activate(str), Key(str), Filter(str), Focus(str), Type(str), Scroll(bool),
+    Pointer(contextmenu.Phase, contextmenu.Point), Cancel, Suspend,
+}
+
+pub fn Menu.mode(m: Menu) -> str {
+    if m.search.opened { "palette" } else if m.popup.opened { "context" } else { "idle" }
+}
+
+pub fn Menu.depth(m: Menu) -> u64 { if m.popup.opened { m.popup.depth() } else { 0u64 } }
+pub fn Menu.query(m: Menu) -> str { if m.search.opened { m.search.query() } else { "" } }
+pub fn Menu.count(m: Menu) -> u64 { m.search.count() }
+
+/// VoiceOver can return to the container when the focused row disappears.
+pub fn Menu.caption(m: Menu) -> str {
+    let subject = if m.title == "Commands" { "" } else { " for ${m.title}" }
+    if m.search.opened { return "Commands${subject}" }
+    if m.popup.opened {
+        if m.entry(m.popup.current()) is .Some(c) { return "${c.label}${subject}" }
+        return "Actions${subject}"
+    }
+    if m.notice == "" { return m.title.clone() }
+    if m.reversible { "${m.notice}. Undo available" } else { m.notice.clone() }
+}
+
+fn Menu.current_popup_item(m: Menu) -> Option<contextmenu.Item> {
+    if !m.popup.opened || m.popup.active() < 0i32 { return .None }
+    let l = m.popup.measure(m.view)
+    let p = if l.sub.body.w > 0.0 { l.sub } else { l.main }
+    for row in p.rows.view_of() {
+        if row.index == p.active { return .Some(row.item.clone()) }
+    }
+    .None
+}
+
+fn Menu.describe_popup(mut m: Menu) {
+    if m.current_popup_item() is .Some(c) {
+        let value = if !c.checkable { "" } else if c.checked { ", checked" } else { ", unchecked" }
+        m.message = "${c.label}${value}"
+    }
+}
+
+/// Use this between input and presentation. Menu.active is the last drawn row.
+pub fn Menu.selection(m: Menu) -> str {
+    if m.search.opened { return m.search.active() }
+    if m.current_popup_item() is .Some(c) { return c.id.clone() }
+    ""
+}
+
+pub fn Menu.configure(mut m: Menu, style: Style) {
+    let s = style.resolved()
+    if s != m.style { m.cancel() }
+    m.style = s
+    m.search.style = palette.Style { width: s.width, row: s.row, liquid: s.spring, radius: s.radius }
+    m.popup.style = contextmenu.Style { width: s.menu, row: s.row, liquid: s.spring,
+        radius: std.num.min(s.radius, 25.0f32) }
+}
+
+pub fn Menu.viewport(mut m: Menu, v: contextmenu.View) {
+    if v == m.view { return }
+    m.cancel()
+    m.view = v
+    m.snap = true
+    m.targets.clear()
+    m.header = contextmenu.Box {}
+    m.footer = contextmenu.Box {}
+}
+
+fn Menu.cancel(mut m: Menu) {
+    m.held = ""
+    m.hover = ""
+    m.search.reset_input()
+    let _ = m.popup.point(m.view, .Cancel, contextmenu.Point {})
+}
+
+pub fn Menu.dismiss(mut m: Menu) {
+    m.cancel()
+    m.popup.dismiss()
+    m.search.dismiss()
+    m.targets.clear()
+    m.header = contextmenu.Box {}
+    m.footer = contextmenu.Box {}
+    m.focus = ""
+    m.active = ""
+}
+
+pub fn Menu.show(mut m: Menu, query: str = "", keyboard: bool = true) {
+    m.dismiss()
+    let style = m.style
+    m.configure(style)
+    m.rebuild(query.trim() == "")
+    m.search.show(query)
+    m.focus = ":search"
+    m.snap = keyboard
+}
+
+pub fn Menu.context(mut m: Menu, at: contextmenu.Point, keyboard: bool = false) {
+    if !at.valid() { return }
+    m.dismiss()
+    let style = m.style
+    m.configure(style)
+    if m.popup.show(at, keyboard) && keyboard { m.message = m.caption() }
+    m.snap = keyboard
+}
+
+pub fn Menu.filter(mut m: Menu, text: str) {
+    if !m.search.opened || m.search.query() == text { return }
+    m.held = ""
+    let promote = text.trim() == ""
+    if promote != m.promoted { m.rebuild(promote) }
+    m.search.filter(text)
+    m.focus = ":search"
+    m.snap = true
+    let n = m.search.count()
+    m.message = if n == 0u64 { "No commands found" } else if n == 1u64 { "1 result" } else { "${n} results" }
+}
+
+pub fn Menu.feedback(mut m: Menu, text: str, undo: bool = false) {
+    m.notice = text.clone()
+    m.reversible = text != "" && undo
+    m.message = if m.reversible { "${text}. Undo available" } else { text.clone() }
+}
+
+pub fn Menu.take_announcement(mut m: Menu) -> str { std.mem.take(mut m.message) }
+
+pub fn Menu.target(m: Menu, id: str) -> Option<glasscontrols.Target> {
+    for t in m.targets.view_of() { if t.id == id && !t.disabled { return .Some(t.clone()) } }
+    .None
+}
+
+fn Menu.choose(mut m: Menu, id: str) -> str {
+    if id == ":palette" { m.show(); return ":focus" }
+    if !m.leaf(id) || !m.enabled(id) { return "" }
+    let next: Vec<str> = Vec.new()
+    next.push(id.clone())
+    for old in m.recent.view_of() {
+        if old != id && next.len() < 3u64 { next.push(old.clone()) }
+    }
+    m.recent = move next
+    m.dismiss()
+    m.revision += 1u64
+    id.clone()
+}
+
+fn Menu.anchor(m: Menu) -> contextmenu.Point {
+    if m.target(":context") is .Some(t) { return contextmenu.Point { x: t.box.x + 4.0, y: t.box.y } }
+    let lane = m.view.lane(contextmenu.Point {})
+    contextmenu.Point { x: lane.x + lane.w * 0.24, y: lane.y + lane.h * 0.18 }
+}
+
+fn Menu.activate(mut m: Menu, id: str, keyboard: bool) -> str {
+    let .Some(t) = m.target(id) else { return "" }
+    if id == ":context" { let at = m.anchor(); m.context(at, keyboard); return "" }
+    if id == ":palette" { m.show("", keyboard); return ":focus" }
+    if id == ":style" { return ":style" }
+    if id == ":undo" { return if m.reversible { ":undo" } else { "" } }
+    if id == ":close" { m.feedback(""); m.focus = ""; return "" }
+    if m.popup.opened {
+        let l = m.popup.measure(m.view)
+        let p = if t.field == "sub" { l.sub } else { l.main }
+        for row in p.rows.view_of() {
+            if target_id(row, p.depth) == id {
+                let out = m.popup.pick(p, row.index, keyboard)
+                if keyboard && out == "" { m.describe_popup() }
+                return m.choose(out)
+            }
+        }
+        return ""
+    }
+    if !m.search.opened { return "" }
+    match id {
+        ":search" => { m.focus = ":search"; return ":focus" },
+        ":clear" => {
+            if m.search.query() == "" { m.dismiss() }
+            else { m.filter(""); return ":focus" }
+        },
+        ":up" => return m.key("up"),
+        ":down" => return m.key("down"),
+        ":run" => return m.key("enter"),
+        _ => { let out = m.search.pick(id); return m.choose(out) },
+    }
+    ""
+}

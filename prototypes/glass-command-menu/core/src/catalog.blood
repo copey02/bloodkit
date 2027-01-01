@@ -1,0 +1,163 @@
+namespace chordkit
+
+/// A command with children is a branch. Its enabled leaves are also searchable
+/// by the branch label. IDs starting with a colon belong to the menu itself.
+@derive(Eq, std.Json)
+pub struct Command {
+    pub id: str
+    pub label: str
+    pub group: str = ""
+    pub parent: str = ""
+    pub aliases: str = ""
+    pub symbol: str = ""
+    pub keys: str = ""
+    pub checkable: bool = false
+    pub checked: bool = false
+    pub disabled: bool = false
+    pub destructive: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Catalog {
+    pub items: Vec<Command> = Vec.new()
+    pub title: str = "Commands"
+    pub recent: Vec<str> = Vec.new()
+}
+
+struct Index {
+    by_id: Map<str, u64> = Map.new()
+    branches: Set<str> = Set.new()
+    shortcuts: Map<str, str> = Map.new()
+}
+
+fn Index.scan(mut index: Index, items: [Command]) -> bool {
+    for i in 0..items.len() {
+        let row = items[i]
+        if row.id.trim() == "" || row.id.starts_with(":") || row.label.trim() == "" ||
+            index.by_id.contains(row.id) { return false }
+        index.by_id.insert(row.id.clone(), i)
+        if row.parent != "" { let _ = index.branches.insert(row.parent.clone()) }
+    }
+    // Each walk ends at the root or a path already proven to end there.
+    let linked: Set<str> = Set.new()
+    for row in items {
+        let id = row.id.clone()
+        let path: Set<str> = Set.new()
+        while id != "" && !linked.contains(id) {
+            if path.contains(id) { return false }
+            let _ = path.insert(id.clone())
+            let i = index.by_id.get(id) ?? items.len()
+            if i >= items.len() { return false }
+            id = items[i].parent.clone()
+        }
+        for key in path.items_view() { let _ = linked.insert(key.clone()) }
+        if row.keys != "" {
+            if index.branches.contains(row.id) || row.keys == "⌘K" || row.keys == "⌘Z" || row.keys == "⇧⌘Z" ||
+                index.shortcuts.contains(row.keys) { return false }
+            index.shortcuts.insert(row.keys.clone(), row.id.clone())
+        }
+    }
+    true
+}
+
+fn Menu.entry(m: Menu, id: str) -> Option<Command> {
+    let i = m.index.by_id.get(id) ?? m.items.len()
+    if i >= m.items.len() { return .None }
+    .Some(m.items[i].clone())
+}
+
+fn Menu.leaf(m: Menu, id: str) -> bool {
+    m.index.by_id.contains(id) && !m.index.branches.contains(id)
+}
+
+fn Menu.enabled(m: Menu, id: str) -> bool {
+    let name = id.clone()
+    while name != "" {
+        let i = m.index.by_id.get(name) ?? m.items.len()
+        if i >= m.items.len() { return false }
+        if m.items[i].disabled { return false }
+        name = m.items[i].parent.clone()
+    }
+    id != ""
+}
+
+priv fn Menu.page(m: Menu, parent: str, title: str) -> contextmenu.Page {
+    let p = contextmenu.Page { id: if parent == "" { ":root" } else { parent.clone() }, title: title.clone() }
+    if parent == "" {
+        p.items.push(contextmenu.Item { id: ":palette", label: "All commands", symbol: "magnifyingglass", keys: "⌘K" })
+    }
+    let group = ""
+    for c in m.items.view_of() {
+        if c.parent != parent { continue }
+        let branch = m.index.branches.contains(c.id)
+        let separate = p.items.len() > 0u64 && (group != c.group || (parent == "" && p.items.len() == 1u64))
+        p.items.push(contextmenu.Item { id: c.id.clone(), label: c.label.clone(), symbol: c.symbol.clone(),
+            child: if branch { c.id.clone() } else { "" }, keys: c.keys.clone(), checked: c.checked,
+            checkable: c.checkable, disabled: c.disabled, destructive: c.destructive, separate })
+        group = c.group.clone()
+    }
+    p
+}
+
+priv fn Menu.row(m: Menu, c: Command, recent: bool) -> commands.Item {
+    let words = c.aliases.clone()
+    let parent = c.parent.clone()
+    while parent != "" {
+        let i = m.index.by_id.get(parent) ?? m.items.len()
+        if i >= m.items.len() { break }
+        words.push(" ")
+        words.push(m.items[i].label)
+        parent = m.items[i].parent.clone()
+    }
+    commands.Item { id: c.id.clone(), label: c.label.clone(), symbol: c.symbol.clone(),
+        group: if recent { "Recent" } else { c.group.clone() }, aliases: move words, keys: c.keys.clone(),
+        checked: c.checked, disabled: !m.enabled(c.id) }
+}
+
+/// Recents promote the actual rows. Typing restores their original groups
+/// and lets Beacon rank the complete catalog without duplicate IDs.
+fn Menu.rebuild(mut m: Menu, promote: bool) {
+    let rows: Vec<commands.Item> = Vec.new()
+    if promote {
+        for id in m.recent.view_of() {
+            if m.entry(id) is .Some(c) { rows.push(m.row(c, true)) }
+        }
+    }
+    for c in m.items.view_of() {
+        if !m.leaf(c.id) || (promote && m.recent.contains(c.id)) { continue }
+        rows.push(m.row(c, false))
+    }
+    let _ = m.search.set(move rows)
+    m.promoted = promote
+}
+
+pub fn Menu.restore(mut m: Menu, ids: [str]) {
+    let recent: Vec<str> = Vec.new()
+    for id in ids {
+        if !m.leaf(id) || recent.contains(id) { continue }
+        recent.push(id.clone())
+        if recent.len() == 3u64 { break }
+    }
+    m.recent = move recent
+    if !m.search.opened || m.search.query().trim() == "" { m.rebuild(true) }
+}
+
+pub fn Menu.history(m: Menu) -> Vec<str> { m.recent.clone() }
+
+/// Validate the entire replacement before dismissing a live menu.
+pub fn Menu.replace(mut m: Menu, move catalog: Catalog) -> bool {
+    let index = Index {}
+    if !index.scan(catalog.items.view_of()) { return false }
+    m.dismiss()
+    m.index = move index
+    m.items = std.mem.take(mut catalog.items)
+    m.title = if catalog.title.trim() == "" { "Commands" } else { catalog.title.clone() }
+    let pages: Vec<contextmenu.Page> = Vec.new()
+    pages.push(m.page("", m.title))
+    for row in m.items.view_of() {
+        if m.index.branches.contains(row.id) { pages.push(m.page(row.id, row.label)) }
+    }
+    let _ = m.popup.set(move pages)
+    m.restore(catalog.recent.view_of())
+    true
+}

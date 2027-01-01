@@ -1,0 +1,104 @@
+namespace printroom
+
+/// The print room changes only its in-memory collection. No file operations.
+@derive(Copy, Eq, std.Json)
+pub struct Collection {
+    pub selected: u32 = 0u32
+    pub favorites: u32 = 0u32
+    pub pins: u32 = 0u32
+    pub removed: u32 = 0u32
+    pub looks: u32 = 0u32
+}
+
+fn title(i: u32) -> str {
+    match i { 0u32 => "Last Lift", 1u32 => "Water Lilies", _ => "The Coast" }
+}
+
+pub fn Collection.file(c: Collection) -> str {
+    match c.selected { 0u32 => "Lift", 1u32 => "Pond", _ => "Coast" }
+}
+
+fn Collection.mask(c: Collection) -> u32 { 1u32 << c.selected }
+fn Collection.look(c: Collection) -> u32 { (c.looks >> (2u32 * c.selected)) & 3u32 }
+
+pub fn Collection.grade(c: Collection) -> glasscontrols.Grade {
+    match c.look() {
+        1u32 => glasscontrols.Grade { saturation: 1.16, warmth: 0.24, gain: 1.08, offset: 0.025 },
+        2u32 => glasscontrols.Grade { saturation: 0.84, warmth: -0.24, gain: 0.86 },
+        3u32 => glasscontrols.Grade { saturation: 0.0, gain: 1.14, offset: -0.035 },
+        _ => glasscontrols.Grade {},
+    }
+}
+
+priv fn treatment(i: u32) -> str {
+    match i { 0u32 => "Original", 1u32 => "Amber", 2u32 => "Nocturne", _ => "Silver" }
+}
+
+priv fn symbol(i: u32) -> str {
+    match i { 0u32 => "circle", 1u32 => "sun.max", 2u32 => "moon", _ => "circle.lefthalf.filled" }
+}
+
+fn Collection.catalog(c: Collection, move recent: Vec<str>) -> chordkit.Catalog {
+    let rows: Vec<chordkit.Command> = Vec.new()
+    let favorite = (c.favorites & c.mask()) != 0u32
+    let pinned = (c.pins & c.mask()) != 0u32
+    rows.push(chordkit.Command { id: "favorite", group: "Quick actions", label: if favorite { "Unfavorite" } else { "Add to favorites" },
+        symbol: if favorite { "heart.fill" } else { "heart" }, aliases: "like love heart save star favourite",
+        checkable: true, checked: favorite, keys: "⇧⌘F" })
+    rows.push(chordkit.Command { id: "pin", group: "Quick actions", label: if pinned { "Unpin print" } else { "Pin print" },
+        symbol: "pin", aliases: "pin top first", checkable: true, checked: pinned, keys: "⇧⌘P" })
+    rows.push(chordkit.Command { id: "prints", group: "Library", label: "Switch print", symbol: "photo.on.rectangle" })
+    for first in [true, false] {
+        for i in [0u32, 1u32, 2u32] {
+            let bit = 1u32 << i
+            if ((c.pins & bit) != 0u32) != first { continue }
+            let icon = if first { "pin" } else if i == 0u32 { "mountain.2" }
+                else if i == 1u32 { "leaf" } else { "water.waves" }
+            rows.push(chordkit.Command { id: "print${i}", label: title(i), group: "Prints", parent: "prints",
+                symbol: icon, aliases: "photo image artwork", checkable: true, checked: c.selected == i,
+                disabled: (c.removed & bit) != 0u32, keys: "⌘${i + 1u32}" })
+        }
+    }
+    rows.push(chordkit.Command { id: "looks", group: "Library", label: "Color treatment", symbol: "camera.filters" })
+    for i in [0u32, 1u32, 2u32, 3u32] {
+        let aliases = match i {
+            0u32 => "reset filter unedited", 1u32 => "golden warm sunset filter",
+            2u32 => "cool blue evening night filter", _ => "monochrome black white grayscale filter",
+        }
+        rows.push(chordkit.Command { id: "look${i}", label: treatment(i), group: "Color treatment", parent: "looks",
+            symbol: symbol(i), aliases, checkable: true, checked: c.look() == i })
+    }
+    rows.push(chordkit.Command { id: "trash", group: "Manage", label: "Move to Trash", aliases: "remove delete",
+        symbol: "trash", destructive: true, disabled: (c.removed | c.mask()) == 7u32 })
+    chordkit.Catalog { items: move rows, title: title(c.selected), recent: move recent }
+}
+
+fn Collection.perform(mut c: Collection, id: str) -> str {
+    let bit = c.mask()
+    if id == "favorite" {
+        c.favorites = c.favorites ^ bit
+        return if (c.favorites & bit) == 0u32 { "Removed from favorites" } else { "Added to favorites" }
+    }
+    if id == "pin" {
+        c.pins = c.pins ^ bit
+        return if (c.pins & bit) == 0u32 { "Print unpinned" } else { "Pinned to top" }
+    }
+    if id == "trash" && (c.removed | bit) != 7u32 {
+        let name = title(c.selected)
+        c.removed = c.removed | bit
+        while (c.removed & c.mask()) != 0u32 { c.selected = (c.selected + 1u32) % 3u32 }
+        return "${name} in Trash"
+    }
+    for i in [0u32, 1u32, 2u32, 3u32] {
+        if id == "print${i}" && i < 3u32 && (c.removed & (1u32 << i)) == 0u32 {
+            c.selected = i
+            return title(i)
+        }
+        if id == "look${i}" {
+            let shift = c.selected * 2u32
+            c.looks = (c.looks ^ (c.look() << shift)) | (i << shift)
+            return "${treatment(i)} applied"
+        }
+    }
+    ""
+}
