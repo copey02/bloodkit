@@ -1,0 +1,70 @@
+namespace seaglass
+
+/// This editor is just one consumer. Neither the image nor the filter
+/// choices are compiled into the reusable controls package.
+pub struct Editor {
+    pub kit: glasscontrols.Kit
+    demo: bool = false
+}
+
+pub fn Editor.host(move m: glasscontrols.Model) -> Editor {
+    Editor { kit: glasscontrols.Kit.new(move m) }
+}
+
+pub fn Editor.demo() -> Editor {
+    let m = glasscontrols.Model { title: "Adjust" }
+    m.tools.push(glasscontrols.Field { id: "compare", label: "Show original", symbol: "eye", kind: "toggle" })
+    m.tools.push(glasscontrols.Field { id: "undo", label: "Reset adjustments", symbol: "arrow.counterclockwise", kind: "button" })
+    m.tools.push(glasscontrols.Field { id: "style", label: "Customize glass", symbol: "slider.horizontal.3", kind: "button" })
+    m.fields.push(glasscontrols.Field { id: "enhance", label: "Enhance", kind: "switch", symbol: "wand.and.stars", value: 1.0 })
+    let tone = glasscontrols.Field { id: "tone", label: "Temperature", kind: "radio", value: 1.0 }
+    tone.choices.push(clearsegs.Item { label: "Cool" })
+    tone.choices.push(clearsegs.Item { label: "Natural" })
+    tone.choices.push(clearsegs.Item { label: "Warm" })
+    m.fields.push(move tone)
+    m.fields.push(glasscontrols.Field { id: "color", label: "Vibrance", kind: "slider", symbol: "drop",
+        value: 62.0, max: 100.0, unit: "%" })
+    m.fields.push(glasscontrols.Field { id: "light", label: "Exposure", kind: "slider", symbol: "sun.max",
+        min: -2.0, max: 2.0, steps: 8u32, digits: 1u32, value: -0.5 })
+    m.fields.push(glasscontrols.Field { id: "fade", label: "Fade", kind: "checkbox", value: 1.0 })
+    m.fields.push(glasscontrols.Field { id: "mono", label: "Mono", kind: "checkbox" })
+    Editor { kit: glasscontrols.Kit.new(move m), demo: true }
+}
+
+pub fn Editor.artwork(v: contextmenu.View) -> str {
+    if v.height > v.width * 1.1 { "Drift" } else { "Nettle" }
+}
+
+pub fn Editor.grade(e: Editor) -> glasscontrols.Grade {
+    let k = e.kit
+    if !e.demo || k.get("compare") > 0.0 { return glasscontrols.Grade {} }
+    let enhance = k.preview("enhance")
+    let fade = k.get("fade")
+    let hue = k.preview("tone") - 1.0
+    let gray = k.get("mono") > 0.0
+    let gain = (1.0 + enhance * 0.16 - fade * 0.12) * (k.preview("light") * 0.32).exp()
+    glasscontrols.Grade {
+        saturation: if gray { 0.0 } else { k.preview("color") * 0.02 + enhance * 0.03 },
+        gain, offset: fade * 0.055 - enhance * 0.065,
+        warmth: if gray { 0.0 } else { hue * 0.30 },
+    }
+}
+
+pub fn Editor.handle(mut e: Editor, ev: glasscontrols.Event) -> str {
+    let action = e.kit.handle(ev)
+    if !e.demo || action == "" || action.starts_with(":") { return action }
+    if action == "undo" {
+        e.kit.set("enhance", 0.0)
+        e.kit.set("tone", 1.0)
+        e.kit.set("color", 50.0)
+        e.kit.set("light", 0.0)
+        e.kit.set("fade", 0.0)
+        e.kit.set("mono", 0.0)
+    }
+    if action != "compare" && action != "style" { e.kit.set("compare", 0.0) }
+    let color = e.kit.get("mono") == 0.0
+    e.kit.enable("color", color)
+    e.kit.enable("tone", color)
+    e.kit.title = if e.kit.get("compare") > 0.0 { "Original" } else { "Adjust" }
+    action
+}

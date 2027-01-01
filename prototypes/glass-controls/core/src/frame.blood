@@ -1,0 +1,125 @@
+namespace glasscontrols
+
+/// Rail coordinates are local points, measured from the center. The GPU
+/// samples this same analytic track twice, once directly and once through
+/// the droplet. Stop positions remain fixed as the thumb stretches.
+@derive(Eq, std.Json)
+pub struct Lens {
+    pub id: str
+    pub kind: str
+    pub box: contextmenu.Box
+    pub radius: f32 = 0.0
+    pub lift: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub center: f32 = 0.0
+    pub thumb_w: f32 = 0.0
+    pub thumb_h: f32 = 0.0
+    pub run: f32 = 0.0
+    pub thickness: f32 = 0.0
+    pub ticks: u32 = 0u32
+    pub level: f32 = 0.0
+}
+
+@derive(Eq, std.Json)
+pub struct Ink {
+    pub kind: str
+    pub box: contextmenu.Box
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub weight: u32 = 500u32
+    pub align: str = "left"
+    pub color: u32 = 0xFFFFFFu32
+    pub alpha: f32 = 1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout = Layout {}
+    pub lenses: Vec<Lens> = Vec.new()
+    pub ink: Vec<Ink> = Vec.new()
+    pub targets: Vec<Target> = Vec.new()
+    pub focus: str = ""
+    pub pressed: str = ""
+    pub moving: bool = false
+    pub dragging: bool = false
+    pub revision: u64 = 0u64
+}
+
+fn Frame.label(mut f: Frame, text: str, b: contextmenu.Box, size: f32, weight: u32,
+    align: str = "left", alpha: f32 = 1.0, color: u32 = 0xFFFFFFu32) {
+    if text == "" || b.w <= 0.0 { return }
+    f.ink.push(Ink { kind: "text", box: b, text: text.clone(), size, weight, alpha, color, align: align.clone() })
+}
+
+fn Frame.icon(mut f: Frame, symbol: str, x: f32, y: f32, size: f32, alpha: f32 = 1.0,
+    color: u32 = 0xFFFFFFu32) {
+    if symbol == "" || alpha <= 0.0 { return }
+    f.ink.push(Ink { kind: "icon", box: rect(x - size * 0.5, y - size * 0.5, size, size),
+        text: symbol.clone(), size, weight: 560u32, color, alpha })
+}
+
+fn Frame.fill(mut f: Frame, b: contextmenu.Box, r: f32, color: u32, alpha: f32) {
+    if alpha > 0.0 { f.ink.push(Ink { kind: "fill", box: b, size: r, color, alpha }) }
+}
+
+fn Frame.cell(mut f: Frame, id: str, b: contextmenu.Box, radius: f32, lift: f32, alpha: f32) {
+    f.lenses.push(Lens { id: id.clone(), kind: "cell", box: b, radius, lift, opacity: alpha })
+}
+
+fn inset(b: contextmenu.Box, x: f32, y: f32) -> contextmenu.Box {
+    rect(b.x + x, b.y + y, b.w - x * 2.0, b.h - y * 2.0)
+}
+
+priv fn Frame.heading(mut f: Frame, title: str) {
+    let l = f.layout
+    let b = l.heading
+    if b.h <= 0.0 { return }
+    if l.pages > 1u32 {
+        if b.w < 88.0 {
+            f.icon("chevron.forward", b.x + 22.0, b.y + 22.0, 18.0)
+            return
+        }
+        f.icon("chevron.backward", b.x + 22.0, b.y + 22.0, 18.0, if l.page == 0u32 { 0.45 } else { 1.0 })
+        f.icon("chevron.forward", b.x + 66.0, b.y + 22.0, 18.0, if l.page + 1u32 == l.pages { 0.45 } else { 1.0 })
+        if b.w >= 138.0 {
+            f.label("${l.page + 1u32} / ${l.pages}", rect(b.x + 91.0, b.y, b.w - 91.0, b.h), 14.0, 580u32)
+        }
+    } else {
+        f.label(title, rect(b.x + 1.0, b.y, b.w - 4.0, b.h),
+            std.num.min(23.0f32 * l.scale, std.num.max(16.0f32, (b.w - 8.0) / 4.0)), 660u32)
+    }
+    if !l.compact {
+        f.fill(rect(b.x, b.bottom() + 3.0, l.body.right() - (b.x - l.body.x) - b.x, 0.8), 0.4, 0xFFFFFFu32, 0.18)
+    }
+}
+
+/// The same scene feeds Metal, Wasm, hit testing and access nodes. Call
+/// again only on input or while moving. The host owns time and direction.
+pub fn Kit.frame(mut k: Kit, v: contextmenu.View, elapsed: f32 = 0.0, reduced: bool = false) -> Frame {
+    k.viewport(v)
+    let l = k.layout
+    let st = k.applied
+    let f = Frame { layout: l, targets: k.targets.clone(), focus: k.focus.clone(),
+        pressed: k.held.clone(), dragging: k.dragging, revision: k.revision }
+    if l.body.w == 0.0 { return f }
+    let ms = limit(elapsed, 0.0, 1000.0)
+    let snap = reduced || st.response == 0.0
+    f.lenses.push(Lens { id: ":plate", kind: "plate", box: l.body, radius: st.radius })
+    f.heading(k.title)
+    let active = k.target(k.held)
+    let hot = k.target(k.hover)
+    for i in 0..k.controls.len() {
+        if i >= k.tools && k.controls[i].page != l.page { continue }
+        let held = active is .Some(t) && t.field != "" && t.index == i
+        let hover = hot is .Some(t) && t.field != "" && t.index == i
+        let input = Interaction { tool: i < k.tools, held, hover, inside: k.inside, snap }
+        k.controls[i].paint(mut f, st, input, ms)
+    }
+    for t in k.targets.view_of() {
+        if t.id != k.focus { continue }
+        let b = inset(t.box, 1.4, 1.4)
+        let radius = if t.role == "radio" || b.w == b.h { b.h * 0.5 } else { 14.0f32 }
+        f.ink.push(Ink { kind: "focus", box: b, size: radius })
+    }
+    f
+}

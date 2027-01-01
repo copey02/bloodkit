@@ -1,0 +1,150 @@
+namespace glasscontrols
+
+fn Frame.caption(mut f: Frame, a: Field, b: contextmenu.Box, alpha: f32) {
+    let icon = a.symbol != "" && b.w > 120.0 * f.layout.scale
+    let size = 16.0 * f.layout.scale
+    // SF Symbols can be wider than their nominal em. Reserve the full
+    // run inside the target, even with the accessibility text sizes.
+    let glyph = std.num.min(22.0f32, size + 1.0)
+    let inset_x = if icon { glyph * 1.45 + 8.0 } else { 2.0f32 }
+    if icon { f.icon(a.symbol, b.x + glyph * 0.75 + 1.0, center(b).y, glyph, alpha) }
+    f.label(a.label, rect(b.x + inset_x, b.y, b.w - inset_x, b.h), size, 520u32, "left", alpha)
+}
+
+priv fn Control.slider_row(mut c: Control, mut f: Frame, s: Style, alpha: f32, ms: f32, snap: bool) {
+    let b = c.box
+    let compact = f.layout.compact
+    let box = c.track(compact)
+    let a = c.field
+    let v = c.slider.preview.low
+    let motion = slider.frame(mut c.motion, c.slider, c.rail, s.lumen(), ms, snap)
+    if motion.moving { f.moving = true }
+    let t = motion.low
+    let tick = c.slider.spec.steps
+    let stops = if tick > 0u32 && c.rail.travel / tick.to_f32() >= 7.0 { tick } else { 0u32 }
+    // Lumen can rubber-band beyond the track. Keep the moving edge out of
+    // neighboring labels and inside the panel, even at maximum stretch.
+    let extra = if compact { 5.0f32 } else { box.x - f.layout.body.x - 3.0 }
+    let width = std.num.min(t.w, 2.0 * (c.rail.inset + extra))
+    let reach = (box.w - width) * 0.5 + extra
+    let x = std.num.clamp(t.x - box.w * 0.5, -reach, reach)
+    f.lenses.push(Lens { id: a.id.clone(), kind: "rail", box, lift: t.lift,
+        center: x, thumb_w: width, thumb_h: t.h, run: c.rail.travel * 0.5,
+        ticks: stops, thickness: motion.thickness, opacity: alpha })
+    let value = a.formatted(v)
+    let w = if compact { b.right() - box.right() } else { std.num.min(b.w * 0.4, 90.0 * f.layout.scale) }
+    let caption = rect(b.x, b.y, if compact { box.x - b.x - 7.0 } else { b.w - w },
+        if compact { b.h } else { box.y - b.y })
+    f.caption(a, caption, alpha)
+    f.label(value, rect(b.right() - w + 7.0, b.y, w - 9.0, caption.h),
+        15.0 * f.layout.scale, 600u32, "right", alpha)
+}
+
+priv fn Control.switch_row(mut c: Control, mut f: Frame, s: Style, alpha: f32, ms: f32, snap: bool) {
+    let span = travel(s)
+    let b = c.box
+    let width = span + s.thumb + 7.0
+    let box = rect(b.right() - width - 2.0, center(b).y - 22.0, width, 44.0)
+    let duration = if snap { 0.0f32 } else { s.response * 0.57 }
+    let velocity = if snap { 0.0f32 } else { limit(c.speed.abs() / 680.0, 0.0, 1.0) }
+    if c.stretch.follow(velocity, ms * 0.001, duration) || velocity > 0.0 { f.moving = true }
+    if ms > 0.0 || snap { c.speed = 0.0 }
+    let press = if snap { 0.0f32 } else { c.press.value }
+    let pull = press * s.elasticity
+    let speed = if snap { 0.0f32 } else { c.stretch.value }
+    let level = limit(c.fill.value, 0.0, 1.0)
+    f.lenses.push(Lens { id: c.field.id.clone(), kind: "switch", box, run: span * 0.5, level,
+        center: (level - 0.5) * span, thickness: s.thumb + 7.0, lift: press,
+        thumb_w: s.thumb * (1.07 + pull * (0.30 + 0.50 * speed)),
+        thumb_h: s.thumb * (1.0 + pull * (0.27 - 0.12 * speed)), opacity: alpha })
+    f.caption(c.field, rect(b.x, b.y, b.w - width - 12.0, b.h), alpha)
+}
+
+priv fn Control.radio_row(mut c: Control, mut f: Frame, s: Style, alpha: f32, ms: f32, snap: bool) {
+    let b = c.box
+    let frame = c.radio.frame(ms, snap)
+    let r = frame.lens
+    if r.moving { f.moving = true }
+    let items = c.radio.items()
+    for i in 0..items.len() {
+        let j = i.to_u32()
+        let cell = c.pill(j)
+        let opacity = if items[i].disabled { alpha * 0.55 } else { alpha }
+        let face = inset(cell, 3.0, 5.0)
+        f.cell(radio_id(c.field.id, j), face, face.h * 0.5, 0.0, opacity * 0.68)
+    }
+    if frame.active {
+        let w = std.num.min(r.width, c.slots.rail.slot * 1.18) - 2.0
+        let h = std.num.min(b.h, r.height) - 6.0
+        let selected = rect(b.x + r.cx - w * 0.5, center(b).y - h * 0.5, w, h)
+        if c.wrapped() { selected = inset(c.pill(frame.preview), 2.0, 4.0) }
+        f.cell(c.field.id, selected, selected.h * 0.5, r.lift, alpha)
+        f.fill(inset(selected, 1.0, 1.0), selected.h * 0.5 - 1.0, s.accent, 0.16 * alpha)
+    }
+    for i in 0..items.len() {
+        let j = i.to_u32()
+        let opacity = if items[i].disabled { alpha * 0.48 } else { alpha }
+        let chosen = frame.active && j == frame.preview
+        let cell = c.pill(j)
+        let dot = if cell.w >= 83.0 && f.layout.scale < 1.26 { 16.0f32 } else { 0.0f32 }
+        let x = cell.x + 17.0
+        let y = center(cell).y
+        if dot > 0.0 {
+            f.fill(rect(x - 5.8, y - 5.8, 11.6, 11.6), 5.8, if chosen { s.accent } else { 0xFFFFFFu32 },
+                if chosen { opacity } else { 0.7 * opacity })
+            f.fill(rect(x - 4.2, y - 4.2, 8.4, 8.4), 4.2, 0x14212Eu32, opacity)
+            if chosen { f.fill(rect(x - 2.6, y - 2.6, 5.2, 5.2), 2.6, s.accent, opacity) }
+        } else if chosen {
+            f.fill(rect(center(cell).x - 7.0, cell.bottom() - 11.0, 14.0, 2.5), 1.25, s.accent, opacity)
+        }
+        let text = rect(cell.x + 8.0 + dot, cell.y, cell.w - 16.0 - dot, cell.h)
+        f.label(items[i].label, text, std.num.min(14.0 * f.layout.scale, std.num.max(12.0f32, text.w / 3.6)),
+            if chosen { 650u32 } else { 510u32 }, "center", opacity)
+    }
+}
+
+@derive(Copy)
+struct Interaction {
+    tool: bool
+    held: bool
+    hover: bool
+    inside: bool
+    snap: bool
+}
+
+fn Control.paint(mut c: Control, mut f: Frame, s: Style, state: Interaction, ms: f32) {
+    let snap = state.snap
+    let a = c.field
+    let b = c.box
+    let dt = ms * 0.001
+    let response = if snap { 0.0f32 } else { s.response }
+    let alpha = if a.disabled { 0.48f32 } else { 1.0f32 }
+    let down = state.held && (state.inside || a.kind == "switch")
+    let goal = if down { 1.0f32 } else if state.hover && !a.disabled { 0.16f32 } else { 0.0f32 }
+    if c.press.follow(goal, dt, response * 0.62) { f.moving = true }
+    if a.kind == "slider" { c.slider_row(mut f, s, alpha, ms, snap); return }
+    if a.kind == "radio" { c.radio_row(mut f, s, alpha, ms, snap); return }
+    let level = if a.kind == "switch" { c.drag } else { a.value }
+    if c.fill.follow(level, dt, response) { f.moving = true }
+    if a.kind == "switch" { c.switch_row(mut f, s, alpha, ms, snap); return }
+    let press = c.press.value
+    let amount = c.fill.value
+    let dark = contextmenu.Style { accent: s.accent }.glass(contextmenu.Backdrop {}).dark_accent_ink
+    let ink = if dark && amount > 0.52 { 0x090D11u32 } else { 0xFFFFFFu32 }
+    let mid = center(b)
+    if a.kind == "checkbox" {
+        let d = 23.0 - if snap { 0.0 } else { press * 1.4 }
+        let cell = rect(b.x + 3.0, mid.y - d * 0.5, d, d)
+        f.cell(a.id, cell, 7.4, press, alpha)
+        f.fill(inset(cell, 0.6, 0.6), 6.9, s.accent, amount * alpha)
+        f.icon("checkmark", center(cell).x, mid.y, 11.0 + amount * 3.0, amount * alpha, ink)
+        f.label(a.label, rect(b.x + 36.0, b.y, b.w - 37.0, b.h), 16.0 * f.layout.scale, 520u32, "left", alpha)
+    } else {
+        let pad = 3.0 + if snap { 0.0 } else { press * 1.0 }
+        let face = inset(b, pad, pad)
+        f.cell(a.id, face, face.h * 0.5, press, alpha)
+        f.fill(inset(face, 0.8, 0.8), face.h * 0.5 - 0.8, s.accent, amount * alpha)
+        if state.tool { f.icon(a.symbol, mid.x, mid.y, 18.0, alpha, ink) }
+        else { f.label(a.label, inset(face, 9.0, 0.0), 16.0 * f.layout.scale, 590u32, "center", alpha, ink) }
+    }
+}

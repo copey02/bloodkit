@@ -1,0 +1,88 @@
+namespace glasscontrols
+
+fn Field.formatted(a: Field, value: f32) -> str {
+    let digits = std.num.min(a.digits, 2u32)
+    let by = if digits == 2u32 { 100u64 } else if digits == 1u32 { 10u64 } else { 1u64 }
+    let n = (value.abs().to_f64() * by.to_f64()).round().to_u64()
+    let sign = if n == 0u64 { "" } else if value < 0.0 { "−" } else if a.min < 0.0 { "+" } else { "" }
+    let dec = if digits == 2u32 { ".${n / 10u64 % 10u64}${n % 10u64}" }
+        else if digits == 1u32 { ".${n % 10u64}" } else { "" }
+    "${sign}${n / by}${dec}${a.unit}"
+}
+
+fn radio_id(id: str, option: u32) -> str { "${id}:${option}" }
+
+priv fn Control.emit(c: Control, index: u64, mut targets: Vec<Target>) {
+    let a = c.field
+    let b = c.box
+    if a.kind == "radio" {
+        let items = c.radio.items()
+        for j in 0..items.len() {
+            let option = j.to_u32()
+            let item = items[j]
+            targets.push(Target { id: radio_id(a.id, option), field: a.id.clone(), role: "radio",
+                label: item.label.clone(), value: a.label.clone(), index, option, number: j.to_f32(),
+                selected: c.radio.choice() == .Some(option), disabled: a.disabled || item.disabled,
+                box: c.pill(option) })
+        }
+    } else {
+        let n = c.preview()
+        let text = if a.kind == "slider" { a.formatted(n) } else { "" }
+        targets.push(Target { id: a.id.clone(), field: a.id.clone(), label: a.label.clone(), role: a.kind.clone(),
+            box: b, index, selected: a.kind != "slider" && a.value > 0.0, disabled: a.disabled,
+            min: a.min, max: a.max, steps: c.slider.spec.steps, number: n, value: move text })
+    }
+}
+
+fn Kit.refresh(mut k: Kit) {
+    k.targets.clear()
+    let l = k.layout
+    if l.body.w <= 0.0 { return }
+    if l.pages > 1u32 {
+        let h = l.heading
+        let pair = h.w >= 88.0
+        if pair {
+            k.targets.push(Target { id: ":back", field: "", label: "Previous controls", role: "button",
+                box: rect(h.x, h.y, 44.0, 44.0), disabled: l.page == 0u32 })
+        }
+        let x = if pair { h.x + 44.0 } else { h.x }
+        k.targets.push(Target { id: ":next", field: "", label: "More controls", role: "button",
+            box: rect(x, h.y, 44.0, 44.0), disabled: pair && l.page + 1u32 >= l.pages })
+    }
+    for i in 0..k.controls.len() {
+        if i < k.tools || k.controls[i].page == l.page { k.controls[i].emit(i, mut k.targets) }
+    }
+    if k.focus != "" && k.target(k.focus) is .None { k.focus = "" }
+}
+
+/// Resolve a committed field to its visible, enabled target. A radio
+/// group reports one field ID, so return its selected option.
+pub fn Kit.current(k: Kit, field: str) -> Option<Target> {
+    if field == "" { return .None }
+    for t in k.targets.view_of() {
+        if t.field == field && !t.disabled && (t.role != "radio" || t.selected) { return .Some(t.clone()) }
+    }
+    .None
+}
+
+fn Kit.target(k: Kit, id: str) -> Option<Target> {
+    for t in k.targets.view_of() { if !t.disabled && t.id == id { return .Some(t.clone()) } }
+    .None
+}
+
+fn Kit.hit(k: Kit, p: contextmenu.Point) -> str {
+    for t in k.targets.view_of() { if !t.disabled && t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+fn Kit.tab(mut k: Kit, back: bool) {
+    let n = k.targets.len()
+    if n == 0u64 { return }
+    let index = if back { 0u64 } else { n - 1u64 }
+    for i in 0..n { if k.targets[i].id == k.focus { index = i; break } }
+    for _ in 0..n {
+        index = if back { if index == 0u64 { n - 1u64 } else { index - 1u64 } } else { (index + 1u64) % n }
+        let t = k.targets[index]
+        if !t.disabled && (t.role != "radio" || t.selected) { k.focus = t.id.clone(); return }
+    }
+}

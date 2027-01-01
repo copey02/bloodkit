@@ -1,0 +1,173 @@
+namespace glasscontrols
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w, h }
+}
+
+fn center(b: contextmenu.Box) -> contextmenu.Point {
+    contextmenu.Point { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Layout {
+    pub lane: contextmenu.Box = contextmenu.Box {}
+    pub body: contextmenu.Box = contextmenu.Box {}
+    pub heading: contextmenu.Box = contextmenu.Box {}
+    pub page: u32 = 0u32
+    pub pages: u32 = 0u32
+    pub scale: f32 = 1.0
+    pub compact: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub id: str
+    pub field: str
+    pub role: str
+    pub box: contextmenu.Box
+    pub label: str
+    pub value: str = ""
+    pub number: f32 = 0.0
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub steps: u32 = 0u32
+    pub selected: bool = false
+    pub disabled: bool = false
+    pub index: u64 = 0u64
+    pub option: u32 = 0u32
+}
+
+priv fn Control.height(mut c: Control, w: f32, scale: f32, compact: bool, style: Style) -> f32 {
+    let kind = c.field.kind
+    if kind == "radio" {
+        // Give Prism a local lane. Its nine point safe inset is already
+        // accounted for by the containing panel, so the rail starts at x=0.
+        let width = std.num.max(w, 44.0 * c.radio.items().len().to_f32() + 4.0)
+        c.radio.style = style.prism(width)
+        c.slots = c.radio.prepare(contextmenu.View { width: width + 18.0, height: 160.0, scale })
+        return if width > w { 100.0 } else { c.slots.rail.height }
+    }
+    if kind == "slider" {
+        if compact { return 47.0 }
+        return 76.0 + 19.0 * (scale - 1.0)
+    }
+    if compact { 44.0 } else { 49.0 + 9.0 * (scale - 1.0) }
+}
+
+/// Keep one Prism selection when a narrow host needs two rows. The same
+/// physical pill bounds drive rendering, scrubbing and accessibility.
+fn Control.wrapped(c: Control) -> bool { c.slots.rail.width > c.box.w + 0.01 }
+
+fn Control.pill(c: Control, i: u32) -> contextmenu.Box {
+    let b = c.box
+    if !c.wrapped() {
+        let r = c.slots.hit(i)
+        return rect(b.x + r.x, b.y, r.w, r.h)
+    }
+    let n = c.radio.items().len().to_u32()
+    let first = (n + 1u32) / 2u32
+    let below = i >= first
+    let width = b.w / (if below { n - first } else { first }).to_f32()
+    let col = if below { i - first } else { i }
+    let h = b.h * 0.5
+    rect(b.x + col.to_f32() * width, b.y + if below { h } else { 0.0 }, width, h)
+}
+
+fn Control.track(c: Control, compact: bool) -> contextmenu.Box {
+    let b = c.box
+    if compact {
+        let side = std.num.min(136.0f32, b.w * 0.34)
+        let value = std.num.min(86.0f32, b.w * 0.21)
+        return rect(b.x + side, b.y, b.w - side - value, b.h)
+    }
+    rect(b.x, b.bottom() - 48.0, b.w, 48.0)
+}
+
+priv fn Kit.rows(mut k: Kit, w: f32, scale: f32, compact: bool, gap: f32, room: f32) -> f32 {
+    let y = 0.0f32
+    let used = 0.0f32
+    let page = 0u32
+    let i = k.tools
+    while i < k.controls.len() {
+        let pair = k.controls[i].field.kind == "checkbox" && w >= 233.0 * scale &&
+            i + 1u64 < k.controls.len() && k.controls[i + 1u64].field.kind == "checkbox"
+        let width = if pair { (w - 8.0) * 0.5 } else { w }
+        let h = k.controls[i].height(width, scale, compact, k.applied)
+        if h < 44.0 || h > room { return -1.0 }
+        if y + h > room { page = page + 1u32; y = 0.0 }
+        k.controls[i].page = page
+        k.controls[i].box = rect(0.0, y, width, h)
+        if pair {
+            i = i + 1u64
+            k.controls[i].page = page
+            k.controls[i].box = rect(width + 8.0, y, width, h)
+        }
+        i = i + 1u64
+        used = std.num.max(used, y + h)
+        y += h + gap
+    }
+    k.layout.pages = page + 1u32
+    used
+}
+
+/// Prefer a single column of full-size controls. A short landscape pane
+/// moves labels beside the rails. Only paginate on complete row boundaries.
+fn Kit.arrange(mut k: Kit) {
+    let v = k.view
+    let s = k.applied
+    let lane = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let scale = limit(v.scale, 1.0, 1.6, 1.0)
+    k.layout = Layout { page: k.layout.page, lane, scale }
+    if lane.w < 200.0 || lane.h < 110.0 || k.controls.len() == 0u64 { return }
+    let inset = if lane.w >= 660.0 { 24.0f32 } else { 5.0f32 }
+    let width = std.num.min(lane.w - 2.0 * inset, s.width + (scale - 1.0) * 96.0)
+    let pad = std.num.min(22.0f32, width * 0.059)
+    for c in k.controls.view_of() {
+        if c.field.kind == "radio" {
+            let needed = c.radio.items().len().to_f32() * 44.0 + 4.0
+            if width >= needed + 12.0 { pad = std.num.min(pad, (width - needed) * 0.5) }
+        }
+    }
+    let content = width - pad * 2.0
+    let header = k.tools != 0u64 || k.title != ""
+    let top = if header { 53.0f32 } else { 0.0f32 }
+    let edge = 16.0f32
+    let used = k.rows(content, scale, false, 7.0, 1000000.0)
+    if used < 0.0 { return }
+    if used + top + 2.0 * edge > lane.h {
+        edge = 8.0
+        // Wide landscape can fit both enlarged captions and an inline track.
+        k.layout.compact = (content >= 248.0 && scale < 1.32) || content >= 242.0 * scale || lane.h < 156.0
+        top = if header { 46.0 } else { 0.0 }
+        used = k.rows(content, scale, k.layout.compact, 1.0, lane.h - top - 2.0 * edge)
+        if k.layout.pages > 1u32 && !header {
+            top = 46.0
+            used = k.rows(content, scale, k.layout.compact, 1.0, lane.h - top - 2.0 * edge)
+        }
+        if used < 0.0 { return }
+    }
+    if k.layout.pages > 1u32 && content < 44.0 + k.tools.to_f32() * 44.0 { return }
+    k.layout.page = std.num.min(k.layout.page, k.layout.pages - 1u32)
+    let h = used + top + 2.0 * edge
+    let wide = lane.w > width + 212.0
+    let x = if wide { lane.right() - width - std.num.min((lane.w - width) * 0.23, 58.0f32) }
+        else { lane.x + (lane.w - width) * 0.5 }
+    let y = if !wide && v.height > v.width && lane.h > h + 40.0 { lane.bottom() - h - 12.0 }
+        else { lane.y + (lane.h - h) * 0.5 }
+    k.layout.body = rect(x, y, width, h)
+    let ox = x + pad
+    let oy = y + edge
+    let head = content - k.tools.to_f32() * 44.0
+    if top > 0.0 { k.layout.heading = rect(ox, oy, head, 44.0) }
+    for i in 0..k.tools { k.controls[i].box = rect(ox + head + 44.0 * i.to_f32(), oy, 44.0, 44.0) }
+    for i in k.tools..k.controls.len() {
+        k.controls[i].box.x += ox
+        k.controls[i].box.y += oy + top
+        if k.controls[i].field.kind == "slider" {
+            let box = k.controls[i].track(k.layout.compact)
+            let rail = slider.measure(box.w, s.lumen())
+            rail.height = box.h
+            k.controls[i].rail = rail
+        }
+    }
+}

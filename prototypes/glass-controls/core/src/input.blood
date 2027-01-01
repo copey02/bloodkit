@@ -1,0 +1,148 @@
+namespace glasscontrols
+
+fn Control.cancel(mut c: Control) {
+    let _ = c.slider.handle(c.rail, .Cancel)
+    c.radio.cancel()
+    c.drag = c.field.value
+    c.speed = 0.0
+}
+
+fn Kit.cancel(mut k: Kit) {
+    if k.target(k.held) is .Some(t) && t.field != "" { k.controls[t.index].cancel() }
+    k.held = ""
+    k.inside = false
+    k.dragging = false
+}
+
+pub fn Kit.viewport(mut k: Kit, view: contextmenu.View) {
+    let style = k.style.resolved()
+    if k.view == view && k.applied == style && k.layout.pages > 0u32 { return }
+    k.cancel()
+    k.hover = ""
+    k.view = view
+    k.applied = style
+    k.arrange()
+    k.refresh()
+}
+
+pub fn Kit.enable(mut k: Kit, id: str, enabled: bool) {
+    for i in 0..k.controls.len() {
+        if k.controls[i].field.id != id || k.controls[i].field.disabled != enabled { continue }
+        if k.target(k.held) is .Some(t) && t.field == id { k.cancel() }
+        k.controls[i].field.disabled = !enabled
+        k.controls[i].slider.spec.disabled = !enabled
+        k.refresh()
+        return
+    }
+}
+
+priv fn Control.select(mut c: Control, value: f32) {
+    let a = c.field.kind
+    if a == "slider" {
+        let _ = c.slider.handle(c.rail, .Set(.Low, value))
+        c.field.value = c.slider.value.low
+    } else if a == "radio" {
+        if value < 0.0 || value >= c.radio.items().len().to_f32() { return }
+        let _ = c.radio.handle(.Select(value.round().to_u32()))
+        c.field.value = (c.radio.choice() ?? 0u32).to_f32()
+    } else if a != "button" {
+        c.field.value = if value >= 0.5 { 1.0 } else { 0.0 }
+        c.drag = c.field.value
+    }
+}
+
+/// A host update is silent. It may change a read-only value, including
+/// one on another page. Cancel before replacing the active gesture.
+pub fn Kit.set(mut k: Kit, id: str, value: f32) {
+    if !std.f32.is_finite(value) { return }
+    for i in 0..k.controls.len() {
+        if k.controls[i].field.id != id { continue }
+        if k.target(k.held) is .Some(t) && t.field == id { k.cancel() }
+        let disabled = k.controls[i].field.disabled
+        k.controls[i].slider.spec.disabled = false
+        k.controls[i].select(value)
+        k.controls[i].slider.spec.disabled = disabled
+        k.refresh()
+        return
+    }
+}
+
+fn Kit.change(mut k: Kit, t: Target, key: str, value: f32 = 0.0, delta: i32 = 0i32) -> str {
+    if key == "adjust" && delta == 0i32 { return "" }
+    if t.field == "" {
+        if key != "activate" { return "" }
+        k.layout.page = if t.id == ":back" { k.layout.page - 1u32 } else { (k.layout.page + 1u32) % k.layout.pages }
+        k.refresh()
+        k.focus = ""
+        for item in k.targets.view_of() {
+            if item.field != "" && item.index >= k.tools && !item.disabled && (item.role != "radio" || item.selected) {
+                k.focus = item.id.clone()
+                break
+            }
+        }
+        if k.focus == "" { k.tab(false) }
+        return t.id.clone()
+    }
+    let i = t.index
+    let before = k.controls[i].field.value
+    if key == "set" {
+        if !std.f32.is_finite(value) || t.role == "button" { return "" }
+        k.controls[i].select(value)
+    } else if t.role == "slider" {
+        let rail = k.controls[i].rail
+        if key == "home" || key == "end" {
+            k.controls[i].select(if key == "home" { t.min } else { t.max })
+        } else if delta != 0i32 {
+            let _ = k.controls[i].slider.handle(rail, .Nudge(.Low, delta))
+            k.controls[i].field.value = k.controls[i].slider.value.low
+        }
+    } else if t.role == "radio" {
+        let e: segments.Event = if key == "home" { .First } else if key == "end" { .Last }
+            else if delta < 0i32 { .Previous } else if delta > 0i32 { .Next } else { .Select(t.option) }
+        let _ = k.controls[i].radio.handle(e)
+        k.controls[i].field.value = (k.controls[i].radio.choice() ?? 0u32).to_f32()
+    } else if key == "activate" {
+        if t.role == "button" { return t.field.clone() }
+        k.controls[i].select(1.0 - before)
+    } else if t.role == "switch" && delta != 0i32 {
+        k.controls[i].select(if delta > 0i32 { 1.0 } else { 0.0 })
+    }
+    let n = k.controls[i].field.value
+    if t.role == "radio" && k.focus != "" { k.focus = radio_id(t.field, n.to_u32()) }
+    if n == before { "" } else { t.field.clone() }
+}
+
+priv fn Kit.key(mut k: Kit, key: str) -> str {
+    k.cancel()
+    if key == "escape" { k.focus = ""; return "" }
+    if key == "tab" || key == "backtab" { k.tab(key == "backtab"); return "" }
+    let .Some(t) = k.target(k.focus) else { k.tab(false); return "" }
+    if key == "enter" || key == "space" { return k.change(t, "activate") }
+    if key == "home" || key == "end" { return k.change(t, key) }
+    let delta = match key {
+        "left" => -1i32, "right" => 1i32, "down" => if t.role == "radio" { 1i32 } else { -1i32 },
+        "up" => if t.role == "radio" { -1i32 } else { 1i32 },
+        "pageup" => 10i32, "pagedown" => -10i32, _ => 0i32,
+    }
+    if delta == 0i32 { return "" }
+    if t.role == "slider" || t.role == "radio" || t.role == "switch" { return k.change(t, key, 0.0, delta) }
+    k.tab(key == "left" || key == "up")
+    ""
+}
+
+pub fn Kit.handle(mut k: Kit, e: Event) -> str {
+    let id = ""
+    match e {
+        .Cancel => k.cancel(),
+        .Suspend => { k.cancel(); k.hover = "" },
+        .Focus(key) => k.focus = if k.target(key) is .Some(_) { key.clone() } else { "" },
+        .Activate(key) => { k.cancel(); if k.target(key) is .Some(t) { id = k.change(t, "activate") } },
+        .Adjust(key, delta) => { k.cancel(); if k.target(key) is .Some(t) { id = k.change(t, "adjust", 0.0, delta) } },
+        .Set(key, n) => { k.cancel(); if k.target(key) is .Some(t) { id = k.change(t, "set", n) } },
+        .Key(key) => id = k.key(key),
+        .Pointer(phase, p, time) => id = k.pointer(phase, p, time),
+    }
+    if id != "" && !id.starts_with(":") { k.revision = k.revision + 1u64 }
+    k.refresh()
+    id
+}

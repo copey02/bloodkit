@@ -1,0 +1,82 @@
+namespace glasscontrols
+
+fn travel(s: Style) -> f32 { 28.0 + (s.thumb - 25.0) * 0.5 }
+
+priv fn Control.toggle_drag(mut c: Control, offset: f32, distance: f32, duration: f32) {
+    let x = limit(c.field.value + offset / distance, 0.0, 1.0)
+    c.speed = (x - c.drag) * distance / limit(duration, 0.004, 0.075, 0.016)
+    c.drag = x
+    c.fill = Spring { value: x }
+}
+
+priv fn Control.radio_point(c: Control, p: contextmenu.Point, touch: bool) -> segments.Point {
+    if !c.wrapped() { return segments.Point { x: p.x - c.box.x, y: p.y - c.box.y, touch } }
+    for i in 0..c.radio.items().len() {
+        if c.pill(i.to_u32()).contains(p) {
+            return segments.Point { x: c.slots.rail.center(i.to_u32()), y: c.slots.rail.height * 0.5, touch }
+        }
+    }
+    segments.Point { x: -100.0, y: -100.0, touch }
+}
+
+/// A captured pointer stays on the same field. Only sliders continue to
+/// track beyond the panel. Lumen owns the grab offset and fine adjustment.
+fn Kit.pointer(mut k: Kit, phase: Phase, p: contextmenu.Point, time: f64) -> str {
+    if !p.valid() || !std.f64.is_finite(time) { k.cancel(); return "" }
+    if phase is .Hover { k.hover = k.hit(p); return "" }
+    if phase is .Down {
+        if k.held != "" { k.cancel(); return "" }
+        k.focus = ""
+        k.held = k.hit(p)
+        k.start = p
+        k.last = time
+        k.dragging = false
+    }
+    let .Some(t) = k.target(k.held) else { return "" }
+    let up = phase is .Up
+    let inside = t.box.contains(p)
+    k.inside = inside
+    let id = ""
+    if t.role == "slider" {
+        let b = k.controls[t.index].track(k.layout.compact)
+        let r = k.controls[t.index].rail
+        let pt = slider.Point { x: p.x - b.x, y: p.y - b.y, touch: k.view.touch }
+        if phase is .Down && !b.contains(p) {
+            // A press on a slider label focuses it without changing its value.
+            k.focus = t.id.clone()
+            k.cancel()
+            return ""
+        }
+        let e: slider.Event = if phase is .Down { .Down(pt) } else if up { .Up(pt) } else { .Move(pt) }
+        if k.controls[t.index].slider.handle(r, e) {
+            k.controls[t.index].field.value = k.controls[t.index].slider.value.low
+            id = t.field.clone()
+        }
+        k.dragging = k.controls[t.index].slider.dragging
+    } else if t.role == "radio" {
+        let pt = k.controls[t.index].radio_point(p, k.view.touch)
+        let e: segments.Event = if phase is .Down { .Down(pt) } else if up { .Up(pt) } else { .Move(pt) }
+        if k.controls[t.index].radio.handle(e) is .Some(next) {
+            k.controls[t.index].field.value = next.to_f32()
+            id = t.field.clone()
+        }
+    } else if t.role == "switch" {
+        let dx = p.x - k.start.x
+        let threshold = if k.view.touch { 6.0f32 } else { 2.0f32 }
+        if dx.abs() > threshold { k.dragging = true }
+        if k.dragging {
+            let distance = travel(k.applied)
+            k.controls[t.index].toggle_drag(dx, distance, (time - k.last).to_f32())
+            k.last = time
+        }
+        if up {
+            if (p.y - center(t.box).y).abs() > t.box.h * 0.5 + 24.0 { k.cancel(); return "" }
+            if k.dragging {
+                let next = k.controls[t.index].drag
+                id = k.change(t, "set", next)
+            } else if inside { id = k.change(t, "activate") }
+        }
+    } else if up && inside { id = k.change(t, "activate") }
+    if up { k.held = ""; k.inside = false; k.dragging = false }
+    id
+}

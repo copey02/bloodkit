@@ -1,0 +1,73 @@
+namespace glint
+
+test "waking a sleeping display link starts from the last visible pose" {
+    let w = Win {}
+    let v = contextmenu.View { width: 390.0, height: 791.0, touch: true }
+    let _ = w.present(v, 0.0, false)
+    assert(w.editor.handle(.Activate("enhance")) == "enhance")
+    assert(w.present(v, 480.0, false).moving)
+    assert(!w.present(v, 481.0, true).moving)
+}
+
+test "unfolding reserves the crease without clearing edits" {
+    let w = Win {}
+    let f = w.present(contextmenu.View { width: 372.0, height: 721.0, touch: true }, 0.0, true)
+    assert(f.targets.len() == 11u64)
+    let _ = w.editor.handle(.Set("light", 1.0))
+    let view = contextmenu.View { width: 951.0, height: 669.0, touch: true,
+        hinge: contextmenu.Box { x: 470.0, w: 12.0, h: 669.0 } }
+    assert(w.present(view, 1.0, true).layout.body.x > 482.0)
+    assert(w.editor.kit.get("light") == 1.0)
+}
+
+test "assistive adjustments and switch activations share the same state" {
+    let w = Win {}
+    let v = contextmenu.View { width: 940.0, height: 740.0 }
+    let _ = w.present(v, 0.0, true)
+    let _ = w.editor.handle(.Adjust("light", 1i32))
+    assert(w.editor.kit.get("light") == 0.0)
+    assert(w.editor.handle(.Activate("mono")) == "mono")
+    assert(w.editor.handle(.Adjust("color", 1i32)) == "")
+}
+
+test "the style controls copy the resolved accent and optical settings" {
+    let w = Win {}
+    w.editor.kit.style.refraction = 0.68
+    w.editor.kit.style.accent = 0x123456u32
+    let literal = w.editor.kit.style.literal()
+    assert(literal.contains("refraction: 0.680") && literal.contains("1193046u32"))
+}
+
+test "keyboard focus steps through the toolbar and treats radio pills as one stop" {
+    let w = Win {}
+    let v = contextmenu.View { width: 402.0, height: 778.0, touch: true }
+    let _ = w.present(v, 0.0, true)
+    for _ in 0u32..4u32 { let _ = w.editor.handle(.Key("tab")) }
+    assert(w.present(v, 0.1, true).focus == "enhance")
+    assert(w.editor.handle(.Key("space")) == "enhance")
+    let _ = w.editor.handle(.Key("tab"))
+    assert(w.editor.handle(.Key("right")) == "tone")
+    let _ = w.editor.handle(.Key("tab"))
+    assert(w.present(v, 0.2, true).focus == "color")
+    let _ = w.editor.handle(.Key("backtab"))
+    assert(w.present(v, 0.3, true).focus == "tone:2")
+}
+
+test "a spoken activation reports the committed state on the same target" {
+    let w = Win {}
+    w.editor.kit.viewport(contextmenu.View { width: 402.0, height: 778.0 })
+    let .Some(mono) = w.editor.kit.current("mono") else { assert(false); return }
+    let p = contextmenu.Point { x: mono.box.x + 10.0, y: mono.box.y + 10.0 }
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    // VoiceOver can synthesize a tap or send an explicit activation.
+    on(mut data, mut w, .Input(.Pointer(.Down, p, 0.0)), mut fx)
+    assert(fx.cmds.len() == 0u64)
+    on(mut data, mut w, .Input(.Pointer(.Up, p, 0.1)), mut fx)
+    assert(fx.cmds.len() == 2u64 && fx.cmds[0].kind == bloodkit.UI_FX_ANNOUNCE)
+    assert(fx.cmds[0].a == "Mono, checked")
+    on(mut data, mut w, .Input(.Activate("mono")), mut fx)
+    assert(fx.cmds.len() == 4u64 && fx.cmds[2].a == "Mono, unchecked")
+    on(mut data, mut w, .Input(.Activate("tone:2")), mut fx)
+    assert(fx.cmds.len() == 6u64 && fx.cmds[4].a == "Warm, selected")
+}

@@ -1,0 +1,85 @@
+/// Pack the grade and local rail geometry into the prototype's own glass
+/// mode. Preserve the framework's blur and saturation slots for the pyramid.
+priv fn glint_surface(mut ctx: RenderContext, r: Rect, g: contextmenu.Glass, l: glasscontrols.Lens,
+    grade: glasscontrols.Grade, accent: u32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    let mode = match l.kind {
+        "cell" => 1.0f32, "rail" => 2.0f32, "switch" => 3.0f32, "photo" => 4.0f32, _ => 0.0f32,
+    }
+    let rail = mode == 2.0 || mode == 3.0
+    if !g.opaque || mode == 4.0 {
+        ctx.needs_blur_pyramid = true
+        let sigma = g.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
+    }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r), clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4 { x: g.red, y: g.green, z: g.blue, w: g.amount },
+        fill_color_bottom: Vec4 { x: grade.saturation, y: grade.gain, z: grade.offset, w: grade.warmth },
+        border_color: color_to_vec4(Color.hex(accent, 1.0)),
+        params0: Vec4 { x: l.run, y: l.thickness, z: UI_MODE_LIQUID_GLASS, w: l.opacity },
+        params1: Vec4 { x: mode, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if g.opaque { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: l.center, y: g.blur, z: g.saturation, w: l.ticks.to_f32() },
+        params3: Vec4 { x: if rail { l.thumb_w * 0.5 } else { r.w * 0.5 },
+            y: if rail { l.thumb_h * 0.5 } else { r.h * 0.5 }, z: if rail { l.level } else { l.radius }, w: l.lift },
+        params4: Vec4 { x: 23.0, y: g.refraction, z: 0.0, w: if g.dark_ink { 1.0 } else { 0.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn panel_bounds(cr: Rect, b: contextmenu.Box) -> Rect {
+    Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+}
+
+priv fn panel_ink(mut ctx: RenderContext, r: Rect, mark: glasscontrols.Ink) needs { BkHost } {
+    let ink = Color.hex(mark.color, mark.alpha)
+    if mark.kind == "fill" {
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, ink, mark.size, 0.0, Color.clear())
+    } else if mark.kind == "focus" {
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, Color.clear(), mark.size, 2.5, Color.hex(0x96D5FFu32, 1.0))
+    } else if mark.kind == "icon" {
+        // Each glyph stays in its own target even for a wide SF Symbol.
+        ctx_push_clip(mut ctx, Rect.new(rect_center_x(r) - 22.0, rect_center_y(r) - 22.0, 44.0, 44.0))
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, mark.text, rect_center_x(r), rect_center_y(r),
+            mark.size, mark.weight, ink, VIBRANCY_NONE)
+        ctx_pop_clip(mut ctx)
+    } else if mark.kind == "text" {
+        let m = ctx_measure_text(mut ctx, mark.text, mark.size, mark.weight, false)
+        let extra = std.num.max(0.0f32, r.w - m.w)
+        let x = r.x
+        if mark.align == "center" { x = r.x + extra * 0.5 }
+        if mark.align == "right" { x = r.x + extra }
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, mark.text, x, rect_center_y(r) - m.h * 0.5,
+            r.w, mark.size, mark.weight, false, ink, VIBRANCY_NONE)
+    }
+}
+
+priv fn ui_draw_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: GlintPanel) needs { BkHost } {
+    // Keep just the status content light. UIKit still chooses the sheet
+    // appearance from the system and can change it while the app is open.
+    if ctx.is_ios_platform && rt.panel_area.w == 0.0 && ctx.handle != 0u64 {
+        host_ios_set_status_bar_style(ctx.handle, 1u32)
+    }
+    rt.panel_area = ctx_dir_rect(ctx, cr)
+    rt.panel_blocked = part.blocked
+    if part.blocked { rt.panel_capture = false }
+    let f = part.frame
+    if f.moving { rt.motion.moves = true }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let glass = part.style.finish(opaque)
+    ctx_push_decorative(mut ctx)
+    let safe_top = if ctx.is_ios_platform { std.num.min(65.0f32, cr.y) } else { 0.0f32 }
+    if safe_top > 0.0 || part.grade != (glasscontrols.Grade {}) {
+        let area = if ctx.is_ios_platform { Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h) } else { cr }
+        let photo = glasscontrols.Lens { id: ":photo", kind: "photo", box: contextmenu.Box {}, run: safe_top }
+        glint_surface(mut ctx, area, glass.plate, photo, part.grade, 0u32)
+    }
+    for lens in f.lenses.view_of() {
+        glint_surface(mut ctx, panel_bounds(cr, lens.box), glass.material(lens.kind), lens, part.grade, glass.style.accent)
+    }
+    for mark in f.ink.view_of() { panel_ink(mut ctx, panel_bounds(cr, mark.box), mark) }
+    ctx_pop_decorative(mut ctx)
+}
