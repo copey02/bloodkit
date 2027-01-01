@@ -1,0 +1,57 @@
+namespace glass
+
+@derive(Copy)
+enum Msg { Close, Run(u32) }
+@derive(Copy)
+struct Model {
+    state: ui.kit.MenuState = ui.kit.MenuState { open: true, highlighted: .Some(1u32) }
+    picked: u32 = 99u32
+    stock: bool = false
+}
+
+fn present(a: Model, mut v: ui.View<Msg>) {
+    let entries: Vec<ui.kit.MenuEntry> = Vec.new()
+    entries.push(.SectionHeader { label: "Photo" })
+    entries.push(.Action { id: "copy", label: "Copy", shortcut: "⌘C" })
+    entries.push(.Separator)
+    entries.push(.Action { id: "hide", label: "Hide", disabled: true })
+    entries.push(.Action { id: "trash", label: "Move to Trash", destructive: true })
+    let cfg = ui.kit.MenuConfig { width: 236.0, radius: 20.0, dismiss_on_outside: true }
+    if a.stock {
+        ui.kit.menu_with(mut v, "photo", a.state, entries.view_of(), .Dark, cfg, .Close) { i => .Run(i) }
+    } else {
+        glass.menu_with(mut v, "photo", a.state, entries.view_of(), .Dark, cfg, .Close) { i => .Run(i) }
+    }
+}
+
+fn handle(mut a: Model, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    match msg { .Close => a.state.open = false, .Run(i) => a.picked = i }
+    cmds
+}
+
+test "menu_with keeps the stock routes and callback indices for a mixed list" {
+    for stock in [true, false] {
+        let scene = ui.Scene.open<Msg>(128, 520.0, 500.0)
+        let host = ui.Window.headless(.Dark)
+        let a = Model { stock }
+        let panel = ui.key("photo").child("frame").child("middle").child("panel")
+        let _ = scene.step_with(a, mut host, ui.OutlineText {}, present)
+        let item = panel.index(4u64).child("box").child("item")
+        assert(scene.a11y.node(item) is .Some(_))
+        let off = panel.index(3u64).child("box").child("item")
+        scene.input_with(mut a, .Activate { id: off }, present, handle)
+        assert(a.picked == 99u32)
+        scene.input_with(mut a, .Activate { id: item }, present, handle)
+        assert(a.picked == 4u32)
+    }
+}
+
+test "the backdrop dismisses without selecting the row beneath" {
+    let scene = ui.Scene.open<Msg>(128, 520.0, 500.0)
+    let host = ui.Window.headless(.Dark)
+    let a = Model {}
+    let _ = scene.step_with(a, mut host, ui.OutlineText {}, present)
+    scene.input_with(mut a, .Down { x: 460.0, y: 52.0 }, present, handle)
+    scene.input_with(mut a, .Up { x: 460.0, y: 52.0 }, present, handle)
+    assert(!a.state.open && a.picked == 99u32)
+}

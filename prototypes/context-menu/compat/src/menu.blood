@@ -1,0 +1,103 @@
+namespace glass
+
+/// Drop-in form of ui.kit.menu_with. Keep the host's MenuState, dismissal
+/// policy, selection indices and accessibility routes, including separators.
+pub fn menu_with<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, state: ui.kit.MenuState,
+    entries: [ui.kit.MenuEntry], theme: ui.tokens.Theme, config: ui.kit.MenuConfig,
+    move on_close: Msg, on_select: |u32| -> Msg) {
+    let s = contextmenu.Style { width: config.width, radius: config.radius, row: 28.0 }
+    draw_menu(mut v, key, state, entries, theme, config, s, move on_close) { i => on_select(i) }
+}
+
+pub fn menu_styled<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, state: ui.kit.MenuState,
+    entries: [ui.kit.MenuEntry], theme: ui.tokens.Theme, cfg: ui.kit.MenuConfig, style: contextmenu.Style,
+    move on_close: Msg, on_select: |u32| -> Msg) {
+    draw_menu(mut v, key, state, entries, theme, cfg, style.resolved(), move on_close) { i => on_select(i) }
+}
+
+priv fn draw_menu<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, state: ui.kit.MenuState,
+    entries: [ui.kit.MenuEntry], theme: ui.tokens.Theme, cfg: ui.kit.MenuConfig, s: contextmenu.Style,
+    move on_close: Msg, on_select: |u32| -> Msg) {
+    if !state.open || entries.len() == 0u64 { let _ = move on_close; return }
+    let g = s.glass(contextmenu.Backdrop { dark: theme is .Dark })
+    let ink = ui.Color.from_rgb(if g.dark_ink { 0x0A1017u32 } else { 0xFFFFFFu32 }, 1.0)
+    let fill = ui.Color.srgb((g.red * 255.0).round().to_u8(), (g.green * 255.0).round().to_u8(),
+        (g.blue * 255.0).round().to_u8(), g.amount)
+    let frame = v.style(ui.Style { overlay: true, blocks_input: cfg.dismiss_on_outside })
+    let window = v.open_stack(key, ui.Box { w: .Fill, h: .Fill, style: frame })
+    if cfg.dismiss_on_escape { v.key(.Escape, ui.Mods {}, on_close.clone()) }
+    if cfg.dismiss_on_outside {
+        v.rect("backdrop", ui.Box.fill())
+        v.on_click(move on_close)
+        v.decorative()
+    }
+    let vertical = cfg.side is .Top || cfg.side is .Bottom
+    let above = if vertical { cfg.side is .Bottom } else { !(cfg.align is .Start) }
+    let below = if vertical { cfg.side is .Top } else { !(cfg.align is .End) }
+    let left = if vertical { !(cfg.align is .Start) } else { cfg.side is .Right }
+    let right = if vertical { !(cfg.align is .End) } else { cfg.side is .Left }
+    let margin = v.style(ui.Style { pad: ui.Insets.all(8.0) })
+    let col = v.open_col("frame", ui.Box { style: margin, w: .Fill, h: .Fill })
+    if above { v.spacer("top", .Fixed { pt: 0.0 }, .Fill) }
+    let mid = v.open_row("middle", ui.Box { w: .Fill, h: .Hug })
+    if left { v.spacer("left", .Fill, .Fixed { pt: 0.0 }) }
+    let glass = v.style(ui.Style {
+        overlay: true, blocks_input: true, glass: .Surface, glass_rim: .Some(ui.GlassRim { prism: g.refraction * 0.4 }),
+        radius: s.radius, frost: g.blur / 28.0, shadow_blur: 18.0, shadow_alpha: 0.16, bg: .Some(fill),
+        pad: ui.Insets.all(6.0), clip_children: cfg.max_height > 0.0,
+    })
+    let width: ui.Sizing = if s.width > 0.0 { .Fixed { pt: s.width } } else { .Hug }
+    let panel = v.open_col("panel", ui.Box { w: width, max_h: cfg.max_height, style: glass })
+    v.describe(ui.EXPANDED, "menu")
+    for i in 0..entries.len() {
+        match entries[i] {
+            .Separator => {
+                let line = v.open_col_ix(i, ui.Box { pad: ui.Insets.xy(8.0, 4.0) })
+                ui.kit.divider_h(mut v, "sep", theme)
+                v.end(move line)
+            },
+            .SectionHeader { label } => {
+                let row = v.open_row_ix(i, ui.Box { pad: ui.Insets.xy(10.0, 5.0) })
+                ui.kit.section_heading(mut v, "heading", label, theme)
+                v.end(move row)
+            },
+            .Action { id: _, label, shortcut, disabled, destructive } => {
+                let selected = !disabled && (state.highlighted is .Some(n) && n.to_u64() == i)
+                let fg = if destructive { ui.Color.from_rgb(if g.dark_ink { 0xBC1520u32 } else { 0xFF847Cu32 }, 1.0) } else { ink }
+                let row = v.open_row_ix(i, ui.Box { h: .Fixed { pt: s.row } })
+                let box = v.open_stack("box", ui.Box.fill())
+                let st = v.style(ui.Style {
+                    focus_for: v.scope_id().child("item"),
+                    color: .Some(fg), font: ui.Font.sized(14.0, ui.FACE_MEDIUM),
+                    pad: ui.Insets { left: 11.0, top: 0.0, right: if shortcut == "" { 10.0 } else { 52.0 }, bottom: 0.0 },
+                    opacity: if disabled { 0.46 } else { 1.0 },
+                    radius: std.num.min(s.row * 0.5, std.num.max(0.0f32, s.radius - 6.0)),
+                    bg: .Some(fg.with_alpha(if selected { 0.16 } else { 0.0 })),
+                    hover_bg: .Some(fg.with_alpha(0.14)), pressed_bg: .Some(fg.with_alpha(0.22)),
+                })
+                if disabled {
+                    v.text_box("label", label, .Fill, .Fill, st)
+                    v.describe(ui.DISABLED, shortcut)
+                } else {
+                    v.button_box("item", label, .Fill, .Fill, st, on_select(i.to_u32()))
+                    v.describe(if selected { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, shortcut)
+                }
+                if shortcut != "" {
+                    let hint = v.open_row("ornament", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(10.0, 0.0) })
+                    v.decorative()
+                    v.spacer("lead", .Fill, .Fill)
+                    ui.kit.kbd(mut v, "shortcut", shortcut, theme)
+                    v.end(move hint)
+                }
+                v.end(move box)
+                v.end(move row)
+            },
+        }
+    }
+    v.end(move panel)
+    if right { v.spacer("right", .Fill, .Fixed { pt: 0.0 }) }
+    v.end(move mid)
+    if below { v.spacer("bottom", .Fixed { pt: 0.0 }, .Fill) }
+    v.end(move col)
+    v.end(move window)
+}

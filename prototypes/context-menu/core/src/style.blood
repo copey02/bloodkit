@@ -1,0 +1,121 @@
+namespace contextmenu
+
+@derive(Copy, Eq)
+pub enum Material { Clear, Regular, Tinted }
+
+pub fn Material.at(i: u32) -> Material {
+    if i == 1u32 { .Regular } else if i == 2u32 { .Tinted } else { .Clear }
+}
+
+pub fn Material.blur(m: Material) -> f32 {
+    match m { .Clear => 1.5, .Regular => 9.0, .Tinted => 4.0 }
+}
+
+pub fn Material.tint(m: Material) -> f32 {
+    match m { .Clear => 0.05, .Regular => 0.2, .Tinted => 0.28 }
+}
+
+@derive(Copy, Eq)
+pub struct Style {
+    pub material: Material = .Clear
+    pub tint: f32 = -1.0
+    pub blur: f32 = -1.0
+    pub refraction: f32 = 0.92
+    pub liquid: f32 = 0.8
+    pub accent: u32 = 0x006AE3u32
+    pub radius: f32 = 25.0
+    pub width: f32 = 246.0
+    pub row: f32 = 40.0
+    pub icons: bool = true
+}
+
+fn cap(value: f32, fallback: f32, lo: f32, hi: f32) -> f32 {
+    if !std.f32.is_finite(value) { return fallback }
+    std.num.clamp(value, lo, hi)
+}
+
+pub fn Style.with_material(s: Style, m: Material) -> Style {
+    let next = s
+    next.material = m
+    next.tint = m.tint()
+    next.blur = m.blur()
+    next
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    let v = s
+    v.tint = if s.tint == -1.0 { s.material.tint() } else { cap(s.tint, s.material.tint(), 0.0, 1.0) }
+    v.blur = if s.blur == -1.0 { s.material.blur() } else { cap(s.blur, s.material.blur(), 0.0, 28.0) }
+    v.refraction = cap(s.refraction, 0.92, 0.0, 1.0)
+    v.liquid = cap(s.liquid, 0.8, 0.0, 1.0)
+    v.accent = s.accent & 0xFFFFFFu32
+    v.radius = cap(s.radius, 25.0, 0.0, 44.0)
+    v.width = cap(s.width, 246.0, 198.0, 356.0)
+    v.row = cap(s.row, 40.0, 32.0, 54.0)
+    v
+}
+
+priv fn decimal(value: f32) -> str {
+    let n = (value.to_f64() * 1000.0).round().to_u64()
+    let whole = n / 1000u64
+    let a = n / 100u64 % 10u64
+    let b = n / 10u64 % 10u64
+    let c = n % 10u64
+    if c > 0u64 { "${whole}.${a}${b}${c}" } else if b > 0u64 { "${whole}.${a}${b}" } else { "${whole}.${a}" }
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    let kind = match v.material { .Clear => "Clear", .Regular => "Regular", .Tinted => "Tinted" }
+    "contextmenu.Style {\n    material: .${kind}, tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    refraction: ${decimal(v.refraction)}, liquid: ${decimal(v.liquid)},\n    radius: ${decimal(v.radius)}, width: ${decimal(v.width)},\n    row: ${decimal(v.row)}, icons: ${v.icons}, accent: ${v.accent}u32,\n}"
+}
+
+priv fn linear(x: f32) -> f32 {
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+@derive(Copy, Eq)
+pub struct Backdrop {
+    pub luma: f32 = -1.0
+    pub dark: bool = false
+    pub opaque: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Glass {
+    pub dark_ink: bool
+    pub dark_accent_ink: bool
+    pub opaque: bool
+    pub red: f32
+    pub green: f32
+    pub blue: f32
+    pub amount: f32
+    pub saturation: f32
+    pub blur: f32
+    pub refraction: f32
+}
+
+/// The plate adapts to the metered photo. Highlighted rows use whichever
+/// of black and white has the higher contrast against the actual accent.
+pub fn Style.glass(s: Style, behind: Backdrop) -> Glass {
+    let st = s.resolved()
+    let r = (st.accent >> 16).to_f32() / 255.0
+    let g = ((st.accent >> 8) & 255u32).to_f32() / 255.0
+    let b = (st.accent & 255u32).to_f32() / 255.0
+    let opaque = behind.opaque
+    let stained = st.material is .Tinted && !opaque
+    let y = cap(behind.luma, -1.0, -1.0, 1.0)
+    let face = if stained { y + (0.2126 * r + 0.7152 * g + 0.0722 * b - y) * st.tint } else { y }
+    let dark_ink = if opaque || y < 0.0 { !behind.dark } else { face >= if behind.dark { 0.51 } else { 0.45 } }
+    let relative = 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b)
+    Glass {
+        dark_ink, dark_accent_ink: relative >= 0.17913, opaque,
+        red: if stained { r } else if dark_ink { 1.0 } else { 0.025 },
+        green: if stained { g } else if dark_ink { 1.0 } else { 0.035 },
+        blue: if stained { b } else if dark_ink { 1.0 } else { 0.055 },
+        amount: if opaque { 1.0 } else { st.tint },
+        saturation: if st.material is .Regular { 1.32 } else { 1.14 },
+        blur: if opaque { 0.0 } else { st.blur },
+        refraction: if opaque { 0.0 } else { st.refraction },
+    }
+}

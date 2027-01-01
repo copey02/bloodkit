@@ -1,0 +1,224 @@
+namespace contextmenu
+
+/// Group boundaries belong to the following action. They can never take focus.
+@derive(std.Json, Eq)
+pub struct Item {
+    pub id: str
+    pub label: str
+    pub symbol: str = ""
+    pub keys: str = ""
+    pub child: str = ""
+    pub separate: bool = false
+    pub disabled: bool = false
+    pub destructive: bool = false
+    pub checkable: bool = false
+    pub checked: bool = false
+    pub swatch: u32 = 0u32
+}
+
+@derive(std.Json, Eq)
+pub struct Page {
+    pub id: str
+    pub title: str = ""
+    pub items: Vec<Item> = Vec.new()
+}
+
+@derive(Copy, Eq)
+struct Level {
+    page: u64
+    active: i32 = -1i32
+    first: u64 = 0u64
+}
+
+/// One instance per window or invocation site. Only picking a leaf returns
+/// a nonempty command ID. The owner updates checkmarks and performs actions.
+pub struct Menu {
+    pub style: Style = Style {}
+    pub opened: bool = false
+    pub anchor: Point = Point {}
+    pub centered: bool = false
+    pages: Vec<Page> = Vec.new()
+    path: Vec<Level> = Vec.new()
+    prefix: str = ""
+    typing: f32 = 0.0
+    pointer: Pointer = Pointer {}
+    hover: i32 = -1i32
+    delay: f32 = 0.0
+    grace: f32 = 0.0
+    motion: Motion = Motion {}
+}
+
+pub fn Menu.depth(m: Menu) -> u64 { m.path.len() }
+
+pub fn Menu.active(m: Menu) -> i32 {
+    if m.depth() == 0u64 { -1i32 } else { m.path[m.depth() - 1u64].active }
+}
+
+pub fn Menu.current(m: Menu) -> str {
+    if m.depth() == 0u64 { "" } else { m.pages[m.path[m.depth() - 1u64].page].id.clone() }
+}
+
+priv fn index_of(pages: [Page], id: str) -> Option<u64> {
+    for i in 0..pages.len() { if pages[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Validate IDs before replacing the existing menu. A branch that returns
+/// to an ancestor is rejected on entry so a cyclic graph cannot grow the stack.
+pub fn Menu.set(mut m: Menu, move pages: Vec<Page>) -> bool {
+    if pages.len() == 0u64 { return false }
+    for p in 0..pages.len() {
+        let page = pages[p]
+        if page.id == "" || page.items.len() == 0u64 { return false }
+        for j in 0..p { if pages[j].id == page.id { return false } }
+        for i in 0..page.items.len() {
+            let r = page.items[i]
+            if r.id == "" || r.label == "" { return false }
+            for j in 0..i { if page.items[j].id == r.id { return false } }
+            if r.child != "" && index_of(pages.view_of(), r.child) is .None { return false }
+        }
+    }
+    m.pages = move pages
+    m.path.clear()
+    m.opened = false
+    m.motion = Motion {}
+    m.reset_input()
+    true
+}
+
+fn Menu.clear_hover(mut m: Menu) {
+    m.hover = -1i32
+    m.delay = 0.0
+    m.grace = 0.0
+}
+
+pub fn Menu.reset_input(mut m: Menu) {
+    m.pointer = Pointer {}
+    m.clear_hover()
+    m.prefix = ""
+    m.typing = 0.0
+}
+
+pub fn Menu.show(mut m: Menu, at: Point, keyboard: bool = false, root: str = "") -> bool {
+    if m.pages.len() == 0u64 || !at.valid() { return false }
+    let id = if root == "" { m.pages[0].id.clone() } else { root.clone() }
+    let .Some(page) = index_of(m.pages.view_of(), id) else { return false }
+    let face = if keyboard { Spring { value: 1.0 } }
+        else if !m.opened && m.anchor == at && m.depth() > 0u64 && m.path[0].page == page { m.motion.face }
+        else { Spring {} }
+    m.reset_input()
+    m.anchor = at
+    m.centered = false
+    m.opened = true
+    m.path.clear()
+    m.path.push(Level { page })
+    m.motion = Motion { face }
+    if keyboard { m.seek(true, true, "") }
+    true
+}
+
+pub fn Menu.center(mut m: Menu, keyboard: bool = false) -> bool {
+    if !m.show(Point {}, keyboard) { return false }
+    m.centered = true
+    true
+}
+
+pub fn Menu.dismiss(mut m: Menu) {
+    m.opened = false
+    m.reset_input()
+}
+
+fn Menu.back(mut m: Menu) {
+    if m.depth() > 1u64 {
+        let _ = m.path.pop() ?? Level { page: 0u64 }
+        m.clear_hover()
+        m.motion.reset_highlight()
+        m.motion.child = Spring { value: 1.0 }
+        m.prefix = ""
+    }
+}
+
+fn Menu.highlight(mut m: Menu, i: i32) {
+    let last = m.depth() - 1u64
+    if m.path[last].active == i { return }
+    m.path[last].active = i
+    m.clear_hover()
+}
+
+priv fn Menu.seek(mut m: Menu, forward: bool, edge: bool, query: str) {
+    m.motion.immediate = true
+    let at = m.path[m.depth() - 1u64]
+    let items = m.pages[at.page].items.view_of()
+    let n = items.len()
+    let idx = if edge || at.active < 0i32 { if forward { n - 1u64 } else { 0u64 } } else { at.active.to_u64() }
+    let found = -1i32
+    for _ in 0..n {
+        idx = (idx + if forward { 1u64 } else { n - 1u64 }) % n
+        if !items[idx].disabled && (query == "" || items[idx].label.lower().starts_with(query)) {
+            found = idx.to_i32()
+            break
+        }
+    }
+    if found >= 0i32 { m.highlight(found) }
+}
+
+@derive(Copy, Eq)
+enum Intent { Click, Hover, Activate, Forward }
+
+fn Menu.visit(mut m: Menu, i: i32, intent: Intent) -> str {
+    if !m.opened || i < 0i32 { return "" }
+    let at = m.path[m.depth() - 1u64]
+    let idx = i.to_u64()
+    if idx >= m.pages[at.page].items.len() { return "" }
+    let item = m.pages[at.page].items[idx].clone()
+    if item.disabled { return "" }
+    if item.child == "" {
+        if intent is .Forward || intent is .Hover { return "" }
+        m.dismiss()
+        return item.id.clone()
+    }
+    let .Some(target) = index_of(m.pages.view_of(), item.child) else { return "" }
+    for level in m.path.view_of() { if level.page == target { return "" } }
+    m.highlight(i)
+    m.clear_hover()
+    m.prefix = ""
+    m.path.push(Level { page: target })
+    m.motion.reset_highlight()
+    let keyboard = intent is .Forward || intent is .Activate
+    m.motion.child = Spring { value: if keyboard { 1.0 } else { 0.0 } }
+    if keyboard { m.seek(true, true, "") }
+    ""
+}
+
+/// Keyboard navigation is immediate. The host maps physical arrows to
+/// forward/back according to the writing direction and excludes IME input.
+pub fn Menu.key(mut m: Menu, key: str) -> str {
+    if !m.opened { return "" }
+    m.reset_input()
+    match key {
+        "down" | "home" => m.seek(true, key == "home", ""),
+        "up" | "end" => m.seek(false, key == "end", ""),
+        "enter" | "forward" => { let i = m.active(); return m.visit(i, if key == "forward" { .Forward } else { .Activate }) },
+        "back" | "escape" => {
+            if m.depth() > 1u64 { m.back() } else if key == "escape" { m.dismiss() }
+            m.motion.immediate = true
+        },
+        "dismiss" => m.dismiss(),
+        _ => (),
+    }
+    ""
+}
+
+pub fn Menu.typeahead(mut m: Menu, text: str) {
+    if !m.opened || text == "" { return }
+    m.clear_hover()
+    let ch = text.lower()
+    if m.typing <= 0.0 || m.prefix == ch { m.prefix = "" }
+    let extend = m.prefix != ""
+    m.prefix.push(ch)
+    m.typing = 1000.0
+    let query = m.prefix.clone()
+    let at = m.path[m.depth() - 1u64]
+    if extend && at.active >= 0i32 && m.pages[at.page].items[at.active.to_u64()].label.lower().starts_with(query) { return }
+    m.seek(true, false, query)
+}
