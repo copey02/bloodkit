@@ -24,15 +24,20 @@ cd build/glass-context-menu/native
 ./bin/bk check
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/Headlands.jpg"
-./bin/bk audit
-./bin/bk audit --stress
+for scene in menu submenu checked labels focused trash closed settings \
+  menu-clear menu-regular menu-tinted submenu-clear submenu-regular submenu-tinted trash-tinted; do
+  BK_LOOK_SCENE="$scene" ./bin/bk audit
+  BK_LOOK_SCENE="$scene" ./bin/bk audit --stress
+done
 ```
 
 The web outputs are in build/glass-context-menu. Open ContextMenu.html or
 Inline.html offline. Add `?canvas` for software rendering or `?v=2` for
 the open album submenu. Right-click, Control-click, hold for half a second
 on touch, or use the photo-name trigger. Hover over Add to Album and cross
-the neighboring actions diagonally. The pointer trajectory projects onto
+the neighboring actions diagonally. A mouse opens the trigger menu on the press,
+so one press, drag and release picks an action. Letting go where it started
+leaves the menu open. The pointer trajectory projects onto
 the near edge of the child panel. A pause over another action expires the
 corridor after 220 ms. Touch and narrow panes drill into the next page.
 
@@ -112,7 +117,9 @@ The Wasm sweep checks viewport and hinge containment, row targets and
 diagonal movement in both cascade directions. The browser suite checks
 the demo and independent module, keyboard behavior, RTL, touch, contrast and
 rendering. The [captures](captures) include both browser renderers and
-appearances at three clarity settings and with a submenu open. The proof
+appearances at three clarity settings, with a submenu open and with a named
+control, 20 in all. The proof measures every line of menu text against the
+real pixels behind it, at least 4.5:1, disabled actions aside. The proof
 compares the full host with the menu hidden, then every composited pixel
 outside a 48 px shadow allowance against that host. It also requires each
 clarity change to alter the rendered scene. The browser comparison does

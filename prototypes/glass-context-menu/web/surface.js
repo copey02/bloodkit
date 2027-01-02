@@ -29,7 +29,7 @@ function menuSurface(stage,card,model,host,childId) {
         const {item}=f.rows[index],b=document.createElement("button");
         b.type="button";b.tabIndex=-1;b.className="quick";
         b.dataset.index=index;b.dataset.panel=sub?"sub":"main";b.dataset.quick=item.id;
-        b.setAttribute("aria-label",item.label);b.title=item.label;
+        b.setAttribute("aria-label",item.label);
         b.setAttribute("role","menuitem");b.disabled=item.disabled;
         if(item.destructive)b.setAttribute("data-danger","");
         Object.assign(b.style,{insetInlineStart:px(box.x),top:px(box.y),width:px(box.w),height:px(box.h)});
@@ -116,7 +116,7 @@ function menuSurface(stage,card,model,host,childId) {
     const ox=rtl?r.w-f.origin.x:f.origin.x,oy=f.origin.y;
     const t=Math.max(0,progress)*f.progress;
     const alpha=Math.min(1,Math.max(0,t*1.6));
-    const zoom=1-(1-t)*(.1+.1*style.liquid);
+    const zoom=1-(1-t)*(.05+.05*style.liquid);
     const tx=x+ox*(1-zoom),ty=r.y+oy*(1-zoom);
     const p={x:dx+tx+r.w*zoom/2,y:dy+ty+r.h*zoom/2,w:r.w*zoom,h:r.h*zoom,
       radius:f.radius*zoom,side:0,offset:0,arrow:0,tension:Math.min(1,Math.abs(1-t))*style.liquid,opacity:alpha};
@@ -125,6 +125,7 @@ function menuSurface(stage,card,model,host,childId) {
     card.hidden=false; card.inert=!opened;
     card.toggleAttribute("data-dark-ink",!!g.uniforms[3]);
     card.toggleAttribute("data-dark-accent",g.darkAccentInk);
+    card.toggleAttribute("data-stained",style.material===2&&!opaque);
     card.toggleAttribute("data-opaque",opaque);
     Object.assign(card.style,{width:px(r.w),height:px(r.h),borderRadius:px(f.radius),
       transformOrigin:px(ox)+" "+px(oy),opacity:alpha,transform:"translate3d("+px(x)+","+px(r.y)+",0) scale("+zoom+")"});

@@ -21,6 +21,8 @@ pub struct Win {
     pub moving: bool = false
     pub trigger_down: bool = false
     pub refresh: bool = true
+    /// A named scene shows its menu open. The audit's clock stands still, so a spring would never open it.
+    pub settled: bool = false
 }
 
 pub enum Msg {
@@ -54,6 +56,18 @@ priv fn Win.show(mut w: Win, child: bool, keyboard: bool = false) {
 fn Win.prepare(mut w: Win) {
     if w.initialized { return }
     w.initialized = true
+    w.settled = w.scene != ""
+    if w.scene.ends_with("-clear") {
+        w.style.tint = 0.0
+        w.scene = w.scene.replace("-clear", "")
+    }
+    if w.scene.ends_with("-regular") { w.finish = 1u64; w.scene = w.scene.replace("-regular", "") }
+    if w.scene.ends_with("-tinted") {
+        w.finish = 2u64
+        w.style = w.style.with_material(.Tinted)
+        w.style.tint = 1.0
+        w.scene = w.scene.replace("-tinted", "")
+    }
     if w.scene == "settings" { w.settings = true }
     if w.scene == "regular" { w.finish = 1u64 }
     if w.scene == "tinted" { w.finish = 2u64 }
@@ -62,6 +76,7 @@ fn Win.prepare(mut w: Win) {
     w.load()
     if w.scene == "closed" { return }
     w.show(w.scene == "submenu" || w.scene == "checked")
+    if w.scene == "trash" { let _ = w.menu.key("end") }
     if w.scene == "labels" { w.menu.typeahead("l"); let _ = w.menu.key("forward") }
     if w.scene == "focused" { let _ = w.menu.key("home") }
 }
@@ -89,11 +104,11 @@ fn Win.present(mut w: Win, env: bloodkit.MenuEnvironment, width: f32, height: f3
     let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
     let rate = if w.playback == 0u64 { 1.0f32 } else if w.playback == 1u64 { 0.5f32 } else { 0.25f32 }
     w.time = now
-    let frame = w.menu.frame(view, dt, env.reduced, rate)
+    let frame = w.menu.frame(view, dt, env.reduced || w.settled, rate)
     w.moving = frame.moving
     let title = if w.photo.trashed { "Undo move to Trash" } else if w.notice != "" { w.notice.clone() } else { w.photo.name.clone() }
     bloodkit.GlassPanel { frame: move frame, style: w.style, trigger: bloodkit.menu_button(view), title,
-        appearance: w.appearance, undo: w.photo.trashed, blocked: w.settings }
+        appearance: w.appearance, pressed: w.trigger_down, undo: w.photo.trashed, blocked: w.settings }
 }
 
 fn Win.trigger(mut w: Win) -> str {
@@ -107,7 +122,7 @@ fn Win.trigger(mut w: Win) -> str {
 fn Win.key(mut w: Win, key: str) -> str {
     if key == "1" || key == "2" { w.show(key == "2", true); return "" }
     if key == "f" && !w.photo.trashed && (!w.menu.opened || (w.menu.depth() == 1u64 && !w.menu.typing())) {
-        w.menu.dismiss()
+        w.menu.vanish()
         return "favorite"
     }
     if !w.menu.opened {
@@ -150,6 +165,13 @@ fn Win.event(mut w: Win, e: bloodkit.MenuInput) -> str {
             let trigger = bloodkit.menu_button(w.view)
             if phase is .Down || phase is .Hold || phase is .Context {
                 w.trigger_down = !w.menu.opened && trigger.contains(pt) && !(phase is .Context)
+                // A mouse opens it on the press, so press, drag and release picks in one motion.
+                if w.trigger_down && phase is .Down && !w.photo.trashed {
+                    w.trigger_down = false
+                    let _ = w.trigger()
+                    w.menu.grab(pt)
+                    return ""
+                }
                 if w.trigger_down { return "" }
                 w.load()
             }
@@ -193,10 +215,10 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         },
         .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
         .Preview(id) => {
-            if !win.photo.trashed { ran = id.clone(); win.menu.dismiss() }
+            if !win.photo.trashed { ran = id.clone(); win.menu.vanish() }
         },
         .CopyName => {
-            if !win.photo.trashed { ran = "copy"; win.menu.dismiss() }
+            if !win.photo.trashed { ran = "copy"; win.menu.vanish() }
         },
         .Choose => fx.open_files("image", "Choose a photo"),
         .Photo => fx.pick_photo("photo"),

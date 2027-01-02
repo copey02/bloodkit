@@ -171,7 +171,7 @@ test "paging keeps every action accessible and the keyboard can jump to the last
     assert(m.measure(v).main.active_y() > 0.0 && m.key("enter") == "id-40")
 }
 
-test "keyboard focus is immediate while the pointer pill can change course without jumping" {
+test "the highlight is on its row in the next frame for keys and pointer alike" {
     let m = sample()
     let v = desktop()
     let _ = m.center(true)
@@ -181,16 +181,43 @@ test "keyboard focus is immediate while the pointer pill can change course witho
     let last = m.frame(v).layout.main
     assert(last.pill == last.active_y() && last.pill > first.pill)
     let _ = m.point(v, .Hover, point(first, 1u64))
-    let partial = m.frame(v, 16.0)
-    let y = partial.layout.main.pill
-    assert(partial.moving && first.pill < y && y < last.pill)
-    let _ = m.point(v, .Hover, point(first, 4u64))
-    assert(m.frame(v).layout.main.pill == y)
-    let settled = m.frame(v, 1000.0)
-    assert(!settled.moving && settled.layout.main.pill == last.pill)
-    let _ = m.point(v, .Hover, point(first, 1u64))
-    let reduced = m.frame(v, 0.0, true)
-    assert(!reduced.moving && reduced.layout.main.pill == first.pill)
+    let next = m.frame(v)
+    assert(!next.moving && next.layout.main.pill == first.pill && next.layout.main.highlight == 1.0)
+    let _ = m.point(v, .Hover, Point { x: first.body.right() + 90.0, y: first.body.y })
+    assert(m.frame(v).layout.main.highlight == 0.0 && m.opened)
+}
+
+test "keys close at once, a pointer fades, and opening never overshoots" {
+    let v = desktop()
+    let m = sample()
+    let _ = m.center(true)
+    let _ = m.key("escape")
+    let gone = m.frame(v)
+    assert(!gone.moving && gone.progress == 0.0 && gone.layout.main.rows.len() == 0u64)
+    let _ = m.center(true)
+    assert(m.key("enter") == "cut" && m.frame(v).progress == 0.0)
+    let _ = m.center()
+    for _ in 0..60u32 { assert(m.frame(v, 16.0).progress <= 1.0) }
+    let p = m.measure(v).main
+    assert(m.pick(p, 1i32) == "cut")
+    let fading = m.frame(v, 16.0)
+    assert(fading.moving && fading.progress > 0.3 && fading.progress < 1.0)
+}
+
+test "the press that opens a pull-down can drag on to an action or just let go" {
+    let v = desktop()
+    let m = sample()
+    let at = Point { x: 300.0, y: 560.0 }
+    let _ = m.show(Point { x: 290.0, y: 550.0 })
+    m.grab(at)
+    assert(m.held() && m.point(v, .Up, at) == "" && m.opened)
+    let _ = m.show(Point { x: 290.0, y: 550.0 })
+    m.grab(at)
+    let p = m.measure(v).main
+    let _ = m.point(v, .Move, point(p, 3u64))
+    assert(m.active() == 3i32 && m.point(v, .Up, point(p, 3u64)) == "copy" && !m.opened)
+    m.grab(at)
+    assert(!m.held())
 }
 
 test "a dismissal cannot dispatch twice and interrupted openings settle" {

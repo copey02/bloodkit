@@ -7,12 +7,18 @@ const model=contextEngine(bytes)();
 const defaults={material:0,tint:.05,blur:1.5,liquid:.8,refraction:.92,width:246,radius:25,row:40,accent:0x006ae3,icons:true};
 const ranges=[
   ["tint","Clarity tint",0,1,.01,"%"],["blur","Blur",0,28,.5," pt"],["refraction","Refraction",0,1,.01,"%"],
-  ["liquid","Spring",0,1,.01,"%"],["width","Width",198,356,1," pt"],["radius","Corners",0,44,1," pt"],
+  ["liquid","Liquid",0,1,.01,"%"],["width","Width",198,356,1," pt"],["radius","Corners",0,44,1," pt"],
   ["row","Row height",32,54,1," pt"]
 ];
 let mode=0,style={...defaults},dark=matchMedia("(prefers-color-scheme: dark)").matches;
 let renderer,ready=false,photoURL="",revision=0,noticeTimer,receiptTimer;
 let photo={name:"Headlands.jpg"},replay=false;
+// What the last input was. A change made with a key lands at once.
+let keys=false;
+const input=byKey=>{keys=byKey;demo.toggleAttribute("data-keys",byKey)};
+addEventListener("keydown",e=>{if(!/^(Shift|Alt|Meta|Control)$/.test(e.key))input(true)},true);
+addEventListener("pointerdown",()=>input(false),true);
+addEventListener("pointermove",e=>{if(e.movementX||e.movementY)input(false)},true);
 const touch=()=>matchMedia("(pointer:coarse)").matches;
 function backdrop() {
   const {left,top,width,height}=demo.getBoundingClientRect();
@@ -35,7 +41,7 @@ function title(text="") {
   $("status").textContent=photo.trashed?"Moved to Trash":text||photo.name;
   $("dots").replaceChildren(photo.trashed?"Undo":symbol("more",16));
   trigger.setAttribute("aria-label",photo.trashed?"Undo move to Trash":"Actions for "+photo.name);
-  trigger.title=photo.trashed?"Restore photo":touch()?"Touch and hold the photo":"Right-click the photo or press Shift+F10";
+  trigger.dataset.tip=photo.trashed?"Restore photo":touch()?"Touch and hold the photo":"Right-click the photo or press Shift+F10";
   if (text && !photo.trashed) receiptTimer=setTimeout(()=>title(),2000);
 }
 async function run({id,message,photo:next}) {
@@ -48,7 +54,8 @@ async function run({id,message,photo:next}) {
   title(message);
   $("live").textContent=message;
 }
-function selectTab(index) {
+function selectTab(index,still=keys) {
+  highlight.toggleAttribute("data-still",still);
   mode=index;
   tabs.forEach((tab,i)=>{
     tab.toggleAttribute("data-active",i===index);
@@ -61,6 +68,7 @@ function selectTab(index) {
 const control=mountContextMenu(stage,trigger,model,{
   renderer:()=>ready?renderer:null,backdrop,dark:()=>dark,style:()=>style,speed:()=>Number($("speed").value),
   touch,hinge,run,shortcuts:true,fallback,
+  restores:()=>photo.trashed,
   restore() {
     if (!photo.trashed) return false;
     control.dispatch("shortcut",{value:"restore"});return true;
@@ -80,10 +88,10 @@ const control=mountContextMenu(stage,trigger,model,{
 });
 function present(index) {
   replay=false;control.cancel();
-  control.dispatch("center");
+  control.dispatch("center",{keyboard:keys});
   if (index===1 && !photo.trashed) {
     // The example opens the first branch. Custom pages need no special IDs.
-    control.dispatch("pick",{index:1});
+    control.dispatch("pick",{index:1,keyboard:keys});
   }
   selectTab(photo.trashed?0:index);
   try {
@@ -94,15 +102,15 @@ function present(index) {
 function replayOpening() {
   control.cancel();
   if (!control.frame?.opened) present(mode);
-  else { replay=true;control.dispatch("key",{value:"dismiss"}) }
+  else { replay=true;control.dispatch("close") }
 }
-function resize() {
+function resize(still=true) {
   if (!embedded) demo.style.height=innerHeight+"px";
   demo.toggleAttribute("data-short",safe.clientHeight<407);
   const beside=!panel.hidden && safe.clientWidth>=640;
   demo.toggleAttribute("data-side",beside);demo.toggleAttribute("data-editor",!panel.hidden);
   stage.style.bottom=(!panel.hidden&&!beside?Math.min(panel.offsetHeight+16,Math.max(0,safe.clientHeight-236))+"px":"");
-  selectTab(mode);control.update();
+  selectTab(mode,still);control.update();
 }
 function setDark(value) {
   dark=value;demo.toggleAttribute("data-dark",dark);
@@ -111,11 +119,11 @@ function setDark(value) {
   control.update();
 }
 function togglePanel(visible) {
-  panel.hidden=!visible;
+  panel.toggleAttribute("data-still",keys); panel.hidden=!visible;
   $("tune").setAttribute("aria-expanded",String(visible));
   if (!visible) $("code").hidden=true;
   if (visible && !control.frame?.opened) present(mode);
-  resize();
+  resize(keys);
 }
 function showCode(text,label) {
   togglePanel(true);
@@ -155,7 +163,8 @@ async function upload(){
   } catch { if (active===renderer) fallback() }
 }
 function announce(text){
-  clearTimeout(noticeTimer); $("message").textContent=text; $("message").hidden=false;
+  clearTimeout(noticeTimer); $("message").textContent=text;
+  $("message").toggleAttribute("data-still",keys); $("message").hidden=false;
   noticeTimer=setTimeout(()=>$("message").hidden=true,1600);
 }
 async function showPhoto(file){
@@ -224,20 +233,55 @@ document.addEventListener("keydown",e=>{
   if (/^[12]$/.test(e.key)) present(Number(e.key)-1);
   if (e.key.toLowerCase()==="r" && !control.frame?.opened) replayOpening();
 });
+// Only a press that began on the photo closes things. One that slid off a button did not.
+let began;
+addEventListener("pointerdown",e=>began=e.target,true);
 demo.addEventListener("click",e=>{
-  if (e.target===safe || e.target===demo) {
+  if (e.target===began && (e.target===safe || e.target===demo)) {
     if (!panel.hidden) togglePanel(false);
-    else control.dispatch("key",{value:"dismiss"});
+    else control.dispatch("close");
   }
 });
+// Names for controls without a caption. The first waits, its neighbors do not.
+const tip=$("tip");
+let tipOwner=null,tipTimer,tipEnd=-1e9;
+const caption=el=>!el||el.getAttribute("aria-expanded")==="true"?"":
+  el===trigger?el.dataset.tip:el.matches(".tool,.proto-picker-replay")?el.getAttribute("aria-label"):"";
+function hideTip(){
+  clearTimeout(tipTimer);
+  if(!tip.hidden)tipEnd=performance.now();
+  tip.hidden=true;
+}
+function showTip(still){
+  const text=caption(tipOwner),host=demo.getBoundingClientRect(),r=tipOwner?.getBoundingClientRect();
+  if(!text||!r.width)return;
+  tip.textContent=text;tip.toggleAttribute("data-still",still);tip.hidden=false;
+  const x=Math.max(8,Math.min(r.left-host.left+(r.width-tip.offsetWidth)/2,host.width-tip.offsetWidth-8));
+  const above=r.top-host.top-tip.offsetHeight-8;
+  tip.style.left=x+"px";tip.style.top=(above<8?r.bottom-host.top+8:above)+"px";
+}
+function aimTip(el,still){
+  if(el===tipOwner)return;
+  hideTip();tipOwner=el;
+  if(!caption(el))return;
+  if(still||performance.now()-tipEnd<300)showTip(true);
+  else tipTimer=setTimeout(()=>showTip(false),500);
+}
+demo.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"&&!e.buttons)aimTip(e.target.closest("button"),false)});
+demo.addEventListener("pointerleave",()=>aimTip(null,false));
+// Closing the menu puts focus back on its trigger. That is no question about its name.
+demo.addEventListener("focusin",e=>{if(keys&&e.target!==trigger)aimTip(e.target.closest("button"),true)});
+demo.addEventListener("focusout",()=>{if(keys)aimTip(null,true)});
+addEventListener("pointerdown",hideTip,true);
+addEventListener("keydown",e=>{if(["Escape","Enter"," "].includes(e.key))hideTip()},true);
 demo.toggleAttribute("data-full",!embedded);
 art.decode().then(async()=>{
   const query=new URLSearchParams(location.search), initial=Number(query.get("v"));
   mode=initial===2?1:0;
   controls();setDark(dark);backend();title();present(mode);
   requestAnimationFrame(()=>requestAnimationFrame(()=>picker.setAttribute("data-ready","")));
-  addEventListener("resize",resize);
-  document.fonts.ready.then(resize);
+  addEventListener("resize",()=>{hideTip();resize()});
+  document.fonts.ready.then(()=>resize());
   if (!query.has("canvas")) {
     try { renderer=await webGPU(fallback); await upload() } catch { fallback() }
   }

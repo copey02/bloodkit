@@ -136,6 +136,66 @@ async function desktop(browser,gpu) {
   console.log(gpu?"WebGPU":"Canvas","keyboard, RTL, submenu intent, pointer drag, undo, clipboard and style passed");
 }
 
+// What the hand notices: names, presses, press-drag-release, instant highlights and keys.
+async function feel(browser,gpu) {
+  const {p,close}=await open(browser,gpu,{colorScheme:gpu?"dark":"light"});
+  const $=id=>p.locator("#"+id),mouse=p.mouse,press=k=>p.keyboard.press(k);
+  const over=async el=>mouse.move(...await center(el));
+  await idle(p);
+  assert.equal(await p.locator("[title]").count(),0);
+  // The first name waits, its neighbors do not.
+  await over($("dark"));await p.waitForTimeout(250);assert(await $("tip").isHidden());
+  await $("tip").waitFor();assert.equal(await $("tip").textContent(),"Dark appearance");
+  await over($("tune"));assert.equal(await $("tip").textContent(),"Appearance & Physics");
+  await mouse.down();assert(await $("tip").isHidden());await mouse.move(40,330);await mouse.up();
+  assert(await $("panel").isHidden(),"sliding off a button lets go of it");
+  await press("Escape");await raf(p);
+  let f=await frame(p);assert(!f.opened&&!f.moving,"Escape lands at once");
+  // A mouse opens the pull-down on the press. Letting go leaves it open.
+  const trigger=$("trigger");
+  await over(trigger);await mouse.down();
+  f=await frame(p);assert(f.opened===false||f.held);
+  await p.waitForFunction(()=>control.frame.opened&&control.frame.held);
+  await mouse.up();f=await idle(p);assert(f.opened&&f.layout.main.active===-1);
+  const peak=await p.evaluate(()=>{
+    window.peak=0;const look=()=>{window.peak=Math.max(window.peak,control.frame.progress);requestAnimationFrame(look)};look();return 0;
+  });
+  await trigger.click();f=await idle(p);assert(!f.opened,"a second press closes it");
+  // Press, drag, release picks in one motion, and the opening never overshoots.
+  await over(trigger);await mouse.down();
+  await p.waitForFunction(()=>control.frame.opened&&!control.frame.moving);
+  await mouse.move(...await center(row(p,"favorite")),{steps:5});await mouse.up();
+  assert(!(await idle(p)).opened);assert.deepEqual(await messages(p),["favorite"]);
+  assert(peak===0&&await p.evaluate(()=>window.peak)<=1);
+  // The highlight is under the pointer on the next frame.
+  await press("1");await raf(p);
+  f=await frame(p);assert(f.opened&&!f.moving&&f.progress===1,"keys open at once");
+  for (const id of ["trash","copy","favorite"]) {
+    await over(row(p,id));await raf(p);
+    f=await frame(p);assert.equal(f.layout.main.pill,f.layout.main.rows.find(r=>r.item.id===id).y);
+  }
+  // A press that slides off an action picks nothing, and the menu stays.
+  await mouse.down();await mouse.move(20,300);await mouse.up();
+  assert((await idle(p)).opened);assert.deepEqual(await messages(p),["favorite"]);
+  // The mouse lets it fade, and opening again turns it around midway.
+  const turn=await p.evaluate(()=>new Promise(done=>{
+    control.dispatch("close");let low=1;
+    const look=()=>{const f=control.frame;low=Math.min(low,f.progress);
+      if(!f.opened&&f.progress<.7&&f.progress>0){control.dispatch("center");done(f.progress);return}
+      requestAnimationFrame(look)};requestAnimationFrame(look);
+  }));
+  await raf(p);f=await frame(p);assert(f.opened&&turn>0&&f.progress>=turn*.5,"turned around at "+turn);
+  // Focus goes back to the trigger, its ring only after a key.
+  await press("Escape");await raf(p);
+  const ring=()=>trigger.evaluate(e=>getComputedStyle(e).outlineColor);
+  assert.equal(await p.evaluate(()=>document.activeElement.id),"trigger");
+  assert.equal(await ring(),"rgb(255, 255, 255)");assert(await $("tip").isHidden());
+  await mouse.move(300,300);await mouse.move(310,310);
+  assert.equal(await ring(),"rgba(0, 0, 0, 0)");
+  await close();
+  console.log(gpu?"WebGPU":"Canvas","names, slide-off, press-drag-release, highlight and keys at once passed");
+}
+
 async function phone(browser) {
   const {p,close}=await open(browser,false,{hasTouch:true,isMobile:true,viewport:{width:390,height:748}});
   await idle(p);await row(p,"album").tap();let f=await idle(p);
@@ -274,7 +334,7 @@ async function optics(browser,gpu) {
   return samples;
 }
 async function compare(browser) {
-  const cpu=await optics(browser,false),gpu=await optics(browser,true);
+  const [cpu,gpu]=await Promise.all([optics(browser,false),optics(browser,true)]);
   for(const name of Object.keys(cpu)){
     const a=cpu[name], b=gpu[name];
     assert.equal(a.white,b.white);
@@ -286,10 +346,8 @@ async function compare(browser) {
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try {
+    const only=process.argv[2],both=[false,true].filter(gpu=>!only||gpu===(only==="WebGPU"));
+    await Promise.all([...both.flatMap(gpu=>[desktop(browser,gpu),feel(browser,gpu)]),phone(browser),segments(browser)]);
     await compare(browser);
-    await desktop(browser,false);
-    await desktop(browser,true);
-    await phone(browser);
-    await segments(browser);
   } finally { await browser.close() }
 })().catch(e=>{console.error(e);process.exitCode=1});

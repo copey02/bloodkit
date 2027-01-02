@@ -5,7 +5,7 @@ function mountContextMenu(stage,trigger,model,host) {
   const contrast=matchMedia("(prefers-reduced-transparency: reduce), (prefers-contrast: more), (forced-colors: active)");
   const abort=new AbortController();
   const listen=(el,key,fn)=>el.addEventListener(key,fn,{signal:abort.signal});
-  let frame,raf=0,last=0,pointer=null,disposed=false,focus=false,composing=false,skipContext=0;
+  let frame,raf=0,last=0,pointer=null,disposed=false,focus=false,composing=false,skipContext=0,lead=0,handled=false,touched=-1e9;
   const rtl=()=>getComputedStyle(stage).direction==="rtl";
   function update() {
     if (!disposed && !raf) raf=requestAnimationFrame(paint);
@@ -19,7 +19,9 @@ function mountContextMenu(stage,trigger,model,host) {
   function paint(now) {
     raf=0;
     const r=bounds(),view=host.backdrop();
-    const elapsed=last?Math.max(0,now-last):0;
+    // After a rest the first frame already shows one step, except under a long press.
+    const elapsed=last?Math.max(0,now-last):lead;
+    lead=0;
     const before=frame;
     frame=model.frame(elapsed,reduced.matches,host.speed());
     const {layout,opened,moving,held,progress}=frame;
@@ -43,6 +45,7 @@ function mountContextMenu(stage,trigger,model,host) {
   function dispatch(kind,fields={}) {
     const result=model.send(kind,fields);
     if (result.id) host.run(result);
+    if (!last && kind!=="hold") lead=16.7;
     if (kind==="context" || kind==="show" || kind==="center") focus=true;
     if (!result.opened && (result.id||kind==="key" && fields.value==="escape")) {
       trigger.setAttribute("aria-expanded","false");
@@ -72,10 +75,12 @@ function mountContextMenu(stage,trigger,model,host) {
   }
   function move(e) {
     if (e.pointerId===pointer) dispatch("move",where(e));
-    else if (pointer===null && e.pointerType==="mouse" && frame?.opened) dispatch("hover",where(e));
+    // A tap sends a mouse move of its own right after it.
+    else if (pointer===null && e.pointerType==="mouse" && frame?.opened && performance.now()-touched>50) dispatch("hover",where(e));
   }
   function up(e) {
     if (e.pointerId!==pointer) return;
+    if (e.pointerType!=="mouse") touched=performance.now();
     release(); dispatch("up",where(e));
   }
   function cancel() {
@@ -121,7 +126,7 @@ function mountContextMenu(stage,trigger,model,host) {
       }
       return;
     }
-    if (!stage.contains(e.target) && e.target!==document.body && e.target!==trigger) return;
+    if (e.key!=="Escape" && !stage.contains(e.target) && e.target!==document.body && e.target!==trigger) return;
     const keys={ArrowDown:"down",ArrowUp:"up",ArrowLeft:rtl()?"forward":"back",ArrowRight:rtl()?"back":"forward",
       Home:"home",End:"end",Enter:"enter",Escape:"escape"," ":"enter"};
     if (e.key===" " && frame.typing) { e.preventDefault();dispatch("type",{value:" "});return }
@@ -146,13 +151,25 @@ function mountContextMenu(stage,trigger,model,host) {
     const b=e.target.closest("button[data-index]");
     if (e.detail===0 && b) dispatch("pick",{child:b.dataset.panel==="sub",index:Number(b.dataset.index),keyboard:true});
   });
+  function pull(keyboard) {
+    const box=trigger.getBoundingClientRect(),r=bounds();
+    dispatch("show",{keyboard,x:rtl()?r.right-box.right:box.left-r.left,y:box.bottom<=r.top?0:box.top-r.top});
+  }
+  // A mouse opens it on the press, so press, drag and release picks in one motion.
+  listen(trigger,"pointerdown",e=>{
+    handled=false;
+    if (e.pointerType!=="mouse" || e.button!==0 || e.ctrlKey || pointer!==null || host.restores?.()) return;
+    handled=true;
+    if (frame?.opened) { dispatch("close");return }
+    pull(false);
+    pointer=e.pointerId; stage.setPointerCapture(pointer);
+    dispatch("grab",where(e));
+  });
   listen(trigger,"click",e=>{
+    if (e.detail && handled) { handled=false;return }
     if (host.restore?.()) return;
-    if (frame?.opened) dispatch("key",{value:"dismiss"});
-    else {
-      const box=trigger.getBoundingClientRect(),r=bounds();
-      dispatch("show",{keyboard:e.detail===0,x:rtl()?r.right-box.right:box.left-r.left,y:box.bottom<=r.top?0:box.top-r.top});
-    }
+    if (frame?.opened) dispatch(e.detail?"close":"key",{value:"dismiss"});
+    else pull(e.detail===0);
   });
   listen(trigger,"contextmenu",e=>{ e.preventDefault(); dispatch("center") });
   listen(document,"keydown",key);

@@ -4,13 +4,14 @@ namespace loomkit
 struct Spring { value: f32 = 0.0, speed: f32 = 0.0 }
 
 // Bound the integration step so a delayed frame cannot fling the menu.
-// A new target retains the current velocity, even mid-dismissal.
-fn Spring.follow(mut s: Spring, target: f32, dt: f32, snap: bool, rate: f32, damping: f32) -> bool {
+// A new target retains the current velocity, even mid-dismissal. Critically
+// damped: nobody threw the menu, so it never bounces.
+fn Spring.follow(mut s: Spring, target: f32, dt: f32, snap: bool, rate: f32) -> bool {
     if !snap {
         let rest = std.num.min(0.4f32, dt)
         while rest > 0.0 {
             let t = std.num.min(rest, 1.0f32 / 240.0)
-            let force = rate * (target - s.value) - 2.0 * damping * s.speed
+            let force = rate * (target - s.value) - 2.0 * s.speed
             s.speed = s.speed + t * rate * force
             s.value = s.value + t * s.speed
             rest = rest - t
@@ -23,16 +24,8 @@ fn Spring.follow(mut s: Spring, target: f32, dt: f32, snap: bool, rate: f32, dam
 
 @derive(Copy, Eq)
 struct Motion {
-    immediate: bool = false
     face: Spring = Spring {}
     child: Spring = Spring { value: 1.0 }
-    position: Spring = Spring {}
-    strength: Spring = Spring {}
-}
-
-fn Motion.reset_highlight(mut m: Motion) {
-    m.position = Spring {}
-    m.strength = Spring {}
 }
 
 @derive(std.Json, Eq)
@@ -52,33 +45,18 @@ pub fn Menu.frame(mut m: Menu, v: View, ms: f32 = 0.0, reduced: bool = false, sp
     m.timer(v, elapsed)
     let dt = elapsed * 0.001 * cap(speed, 1.0, 0.1, 2.0)
     let opening = m.opened
-    let liquid = m.style.resolved().liquid
     let moving = m.motion.face.follow(if opening { 1.0 } else { 0.0 }, dt, reduced,
-        if opening { 27.0 } else { 44.0 }, if opening { 1.0 - liquid * 0.31 } else { 1.0 })
-    if m.motion.child.follow(1.0, dt, reduced, 33.0, 0.79) { moving = true }
+        if opening { 27.0 } else { 44.0 })
+    if m.motion.child.follow(1.0, dt, reduced, 33.0) { moving = true }
     if !opening && m.motion.face.value <= 0.0 { m.path.clear() }
     let l = m.measure(v)
     let side = l.sub.body.w > 0.0
-    let target = if side { l.sub.active_y() } else { l.main.active_y() }
-    let on = target >= 0.0
-    let y = if on { target } else { m.motion.position.value }
-    let initial = m.motion.strength.value == 0.0
-    let snap = reduced || m.motion.immediate
-    m.motion.immediate = false
-    if m.motion.position.follow(y, dt, snap || initial, 61.0, 0.92) { moving = true }
-    if m.motion.strength.follow(if on { 1.0 } else { 0.0 }, dt, snap, 63.0, 1.0) { moving = true }
-    let opacity = m.motion.strength.value
-    if side {
-        l.main.pill = l.main.active_y()
-        l.main.highlight = 1.0
-        l.sub.pill = m.motion.position.value
-        l.sub.highlight = opacity
-        l.sub.progress = m.motion.child.value
-    } else {
-        l.main.pill = m.motion.position.value
-        l.main.highlight = opacity
-        l.main.progress = m.motion.child.value
-    }
+    // The highlight is under the pointer on the next frame. Easing it would trail one row behind.
+    l.main.pill = l.main.active_y()
+    l.main.highlight = if l.main.pill >= 0.0 { 1.0 } else { 0.0 }
+    l.sub.pill = l.sub.active_y()
+    l.sub.highlight = if l.sub.pill >= 0.0 { 1.0 } else { 0.0 }
+    if side { l.sub.progress = m.motion.child.value } else { l.main.progress = m.motion.child.value }
     if m.pointer.waiting || m.hover >= 0i32 || m.grace > 0.0 || m.typing > 0.0 { moving = true }
     Frame { layout: move l, opened: m.opened, moving, held: m.held(), typing: m.typing(), progress: m.motion.face.value }
 }

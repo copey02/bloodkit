@@ -10,6 +10,32 @@ const file=pathToFileURL(resolve(out,"ContextMenu.html")).href;
 const tick=p=>p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
 mkdirSync(dir,{recursive:true});
 
+const linear=c=>(c/=255)<=.04045?c/12.92:((c+.055)/1.055)**2.4;
+const light=p=>.2126*linear(p[0])+.7152*linear(p[1])+.0722*linear(p[2]);
+const ratio=(a,b)=>(Math.max(light(a),light(b))+.05)/(Math.min(light(a),light(b))+.05);
+// Every line of text against the real pixels behind it. Disabled actions are exempt.
+async function legible(p,name){
+  const words=await p.evaluate(()=>[...document.querySelectorAll(".menu:not([hidden]) :is(button:not([aria-disabled=true])>:is(span,kbd),.section),#status")]
+    .filter(el=>el.offsetWidth&&el.textContent&&getComputedStyle(el).visibility==="visible").map(el=>{
+      const range=document.createRange();range.selectNodeContents(el);
+      const r=range.getBoundingClientRect(),b=el.getBoundingClientRect(),right=Math.min(r.right,b.right);
+      const ink=getComputedStyle(el).color.match(/[\d.]+/g).map(Number);
+      return {text:el.textContent,ink,x:r.x,y:r.y,w:right-r.x,h:r.height};
+    }));
+  const hide=await p.addStyleTag({content:".menu :is(span,kbd,.section),#status{-webkit-text-fill-color:transparent!important;text-shadow:none!important}"});
+  await tick(p);
+  const bare=PNG.sync.read(await p.screenshot());
+  await hide.evaluate(el=>el.remove());await tick(p);
+  let low=99,which="";
+  for(const {text,ink,x,y,w,h} of words)for(let j=2;j<h-2;j+=2)for(let i=0;i<w;i+=2){
+    const k=(Math.round(y+j)*bare.width+Math.round(x+i))*4,under=[...bare.data.subarray(k,k+3)],a=ink[3]??1;
+    const n=ratio(under.map((c,i)=>c+(ink[i]-c)*a),under);
+    if(n<low){low=n;which=text}
+  }
+  if(process.env.PROBE)console.log(name,words.length,"texts",low.toFixed(2),which);
+  else assert(words.length>8&&low>=4.5,name+" "+which+" "+low);
+}
+
 async function embed(browser,renderer){
   const p=await browser.newPage({offline:true,reducedMotion:"reduce"});
   try{
@@ -51,6 +77,7 @@ async function capture(browser,renderer,scheme){
       await tick(p);
       const b=await p.locator("#photoMenu").boundingBox();
       const shot=PNG.sync.read(await p.screenshot({path:prefix+name+".png"}));
+      await legible(p,[renderer,scheme,name].join(" "));
       const hide=await p.addStyleTag({content:"#stage{visibility:hidden!important}"});
       const host=PNG.sync.read(await p.screenshot()).data;
       await hide.evaluate(el=>el.remove());
@@ -68,18 +95,24 @@ async function capture(browser,renderer,scheme){
     await p.waitForSelector("#childMenu:visible");await tick(p);
     assert.equal(await p.locator("[data-quick]").count(),4);
     await p.screenshot({path:prefix+"submenu.png"});
+    for(const [name,material,tint,blur] of [["ultra",0,0,1.5],["tinted",2,1,4],["regular",1,.2,9]]){
+      await p.evaluate(o=>{Object.assign(style,o);sync()},{material,tint,blur});await tick(p);
+      await legible(p,[renderer,scheme,"submenu",name].join(" "));
+    }
     await p.keyboard.press("Escape");await tick(p);
     await p.locator('[data-quick="favorite"]').click();await tick(p);
     assert(await p.evaluate(()=>photo.favorite));
+    await p.locator("#dark").focus();await p.keyboard.press("Shift+Tab");await p.keyboard.press("Tab");
+    assert(await p.locator("#tip").isVisible());await p.waitForTimeout(250);
+    await p.screenshot({path:prefix+"name.png"});
     console.log(renderer,scheme,"host pixels unchanged, quick action and submenu passed");
   }finally{await p.close()}
 }
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try{
-    for(const renderer of ["canvas","webgpu"]){
-      await embed(browser,renderer);
-      for(const scheme of ["light","dark"])await capture(browser,renderer,scheme);
-    }
+    const only=process.argv[2]?.toLowerCase();
+    await Promise.all(["canvas","webgpu"].filter(r=>!only||r===only).flatMap(renderer=>
+      [embed(browser,renderer),capture(browser,renderer,"light"),capture(browser,renderer,"dark")]));
   }finally{await browser.close()}
 })().catch(e=>{console.error(String(e).slice(0,900));process.exitCode=1});

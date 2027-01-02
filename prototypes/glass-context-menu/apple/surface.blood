@@ -58,6 +58,17 @@ priv fn menu_foreground(g: loomkit.Glass, alpha: f32) -> Color {
     if g.dark_ink { Color.hex(0x090F17u32, alpha) } else { Color.white(alpha) }
 }
 
+/// A red that still reads as a symbol over a saturated tint.
+priv fn menu_alert(g: loomkit.Glass, alpha: f32) -> Color {
+    Color.hex(if g.dark_ink { 0x70000Bu32 } else { 0xFFD3D3u32 }, alpha)
+}
+
+/// The quiet fill of an open parent row. White text over a colored plate
+/// needs a darker fill, since a pale one would eat its contrast.
+priv fn menu_wash(g: loomkit.Glass, style: loomkit.Style, alpha: f32) -> Color {
+    if style.material is .Tinted && !g.dark_ink { Color.black(0.16 * alpha) } else { menu_foreground(g, 0.13 * alpha) }
+}
+
 priv fn menu_rows(mut ctx: RenderContext, panel: loomkit.Panel, plate: GlassPanel, r: Rect, g: loomkit.Glass,
     zoom: f32, alpha: f32, branch: bool) needs { BkHost } {
     if panel.rows.len() == 0u64 { return }
@@ -72,7 +83,7 @@ priv fn menu_rows(mut ctx: RenderContext, panel: loomkit.Panel, plate: GlassPane
         let a = panel.rows[q.index.to_u64()].item
         let cx = r.x + (q.box.x + q.box.w * 0.5) * zoom
         let cy = r.y + (q.box.y + 22.0) * zoom
-        let ink = if a.destructive { Color.hex(if g.dark_ink { 0xAD1426u32 } else { 0xFF9999u32 }, alpha) } else { fg }
+        let ink = if a.destructive { menu_alert(g, alpha) } else { fg }
         ctx_add_symbol(mut ctx, layer, a.symbol, cx, cy, 19.0 * zoom, 550u32, ink, VIBRANCY_NONE)
     }
     let row_h = panel.rows[0].h
@@ -83,7 +94,7 @@ priv fn menu_rows(mut ctx: RenderContext, panel: loomkit.Panel, plate: GlassPane
     if panel.highlight >= 0.01 {
         let a = alpha * panel.highlight
         let accent = if danger { 0xC92330u32 } else { plate.style.accent }
-        let color = if branch { color_with_alpha(fg, 0.13 * a) } else { Color.hex(accent, a) }
+        let color = if branch { menu_wash(g, plate.style, a) } else { Color.hex(accent, a) }
         let inset = (if plate.frame.held { 8.0f32 } else { 6.0f32 }) * zoom
         let band = Rect.new(r.x + inset, r.y + y * zoom, r.w - inset * 2.0, row_h * zoom)
         let radius = std.num.clamp((panel.radius - 6.0) * zoom, 0.0, row_h * zoom * 0.5)
@@ -93,7 +104,7 @@ priv fn menu_rows(mut ctx: RenderContext, panel: loomkit.Panel, plate: GlassPane
     for row in panel.rows.view_of() {
         let item = row.item
         let lit = !branch && panel.highlight > 0.57 && (row.y - y).abs() < row.h * 0.48
-        let a = alpha * if item.disabled { 0.46 } else { 1.0 }
+        let a = alpha * if item.disabled { 0.62 } else { 1.0 }
         let ink = if lit {
             if !item.destructive && g.dark_accent_ink { Color.black(a) } else { Color.white(a) }
         } else if item.destructive {
@@ -115,7 +126,7 @@ priv fn menu_rows(mut ctx: RenderContext, panel: loomkit.Panel, plate: GlassPane
                 ctx_add_rect(mut ctx, layer, Rect.new(cx - d * 0.5, cy - d * 0.5, d, d), Color.hex(item.swatch, a),
                     d * 0.5, 0.5, color_with_alpha(ink, a * 0.3))
             } else {
-                let tint = if item.destructive && !lit { Color.hex(if g.dark_ink { 0x70000Bu32 } else { 0xFFC2C1u32 }, a) } else { ink }
+                let tint = if item.destructive && !lit { menu_alert(g, a) } else { ink }
                 ctx_add_symbol(mut ctx, layer, item.symbol, cx, cy, size, 510u32, tint, VIBRANCY_NONE)
             }
             start = start + size * 1.23 + 10.0 * zoom
@@ -142,7 +153,7 @@ priv fn menu_paint(mut ctx: RenderContext, win: u64, layer: u32, first: u64, cr:
     let b = panel.body
     if b.w <= 0.0 || b.h <= 0.0 { return }
     let t = std.num.max(0.0f32, plate.frame.progress) * panel.progress
-    let zoom = 1.0 - (1.0 - t) * (0.1 + 0.1 * plate.style.liquid)
+    let zoom = 1.0 - (1.0 - t) * (0.05 + 0.05 * plate.style.liquid)
     let alpha = std.num.clamp(t * 1.6, 0.0, 1.0)
     if alpha <= 0.0 { return }
     let settled = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
@@ -168,9 +179,10 @@ priv fn ui_draw_glass_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, win
     menu_paint(mut ctx, win, layer, first, cr, l.sub, panel, false, dark, opaque)
     let b = panel.trigger
     if !panel.frame.opened && b.w > 1.0 {
-        let r = Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+        let inset = if panel.pressed { b.h * 0.015 } else { 0.0f32 }
+        let r = Rect.new(cr.x + b.x + inset, cr.y + b.y + inset, b.w - inset * 2.0, b.h - inset * 2.0)
         let g = panel.style.glass(loomkit.Backdrop { luma: ui_panel_luma(ctx, win, layer, first, r), dark, opaque })
-        ui_panel_surface(mut ctx, r, g, b.h * 0.5, 1.0)
+        ui_panel_surface(mut ctx, r, g, r.h * 0.5, 1.0)
         let ink = menu_foreground(g, 1.0)
         menu_text(mut ctx, panel.title, r.x + 17.0, r.y + 22.0, b.w - 57.0, 14.0, 575u32, ink)
         ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, if panel.undo { "arrow.uturn.backward" } else { "ellipsis" },

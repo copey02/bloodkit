@@ -31,7 +31,7 @@ def web():
     src = HERE / "web"
     shared = HERE.parent / "segments/web"
     page = (src / "index.html").read_text()
-    styles = [ART.parent / "web/picker.css", shared / "style.css", PANEL / "web/style.css", src / "menu.css"]
+    styles = [ART.parent / "web/picker.css", shared / "style.css", PANEL / "web/style.css", src / "menu.css", src / "demo.css"]
     scripts = [shared / "icons.js", src / "icons.js", src / "bridge.js",
                src / "surface.js", src / "menu.js", src / "demo.js"]
     page = page.replace("/*STYLE*/", "\n".join(path.read_text() for path in styles))
