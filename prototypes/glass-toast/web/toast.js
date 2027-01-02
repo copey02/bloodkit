@@ -24,10 +24,13 @@ function mountCenter(root, center, host) {
   const clear=document.createElement("button");
   clear.className="clear-all";clear.textContent="Clear All";clear.hidden=true;
   root.append(clear);
-  clear.onclick=()=>{center.clear();focusBack?.focus({preventScroll:true});update()};
+  clear.onclick=()=>{beforeInput();land();center.clear();focusBack?.focus({preventScroll:true});update()};
   let target=0;
   let lastNotice="", lastKey, focusBack;
+  // What the last input was. A change made with a key lands on the next frame.
+  let keys=false, still=false;
   const update = () => { if (!raf && !document.hidden) raf = requestAnimationFrame(draw) };
+  function land() { if (keys) still=true }
   function advance(ms) {
     const segments=window.viewport?.segments || window.visualViewport?.segments;
     let fold=host.fold?.()||{};
@@ -37,7 +40,7 @@ function mountCenter(root, center, host) {
       fold=a.right<=b.left?{fold_x:(a.right+b.x)/2-r.left}:{fold_y:(a.bottom+b.y)/2-r.top};
     }
     paneHeight=fold.fold_y?fold.fold_y-6:root.clientHeight;
-    return center.frame({ ...fold,width:root.clientWidth, height:root.clientHeight, reduced:media.matches,
+    return center.frame({ ...fold,width:root.clientWidth, height:root.clientHeight, reduced:media.matches || still,
       rtl:getComputedStyle(root).direction==="rtl", scale:host.scale() }, ms*speed);
   }
   function tick(now) {
@@ -62,21 +65,23 @@ function mountCenter(root, center, host) {
     hovered=false;
     pause();
   }
+  addEventListener("keydown", () => { keys=true }, {capture:true,signal});
+  for (const type of ["pointerdown","pointermove"]) addEventListener(type, () => { keys=false }, {capture:true,signal});
   root.addEventListener("pointerenter", e => {
     if (e.pointerType!=="mouse") return;
     hovered=true; pause();
   }, {signal});
   root.addEventListener("pointerleave", e => { if (e.pointerType==="mouse") unhover() }, {signal});
-  root.addEventListener("focusin", () => { focused=true; pause() }, {signal});
+  root.addEventListener("focusin", () => { focused=true; beforeInput(); land(); pause() }, {signal});
   root.addEventListener("focusout", e => {
     if (root.contains(e.relatedTarget)) return;
-    focused=false; if (!hovered) center.expand(false); pause();
+    focused=false; beforeInput(); land(); if (!hovered) center.expand(false); pause();
   }, {signal});
   function cancel() {
     if (!pointer) return;
     center.input(pointer.id,"cancel",0,0,performance.now());
     const {element, pid} = pointer;
-    pointer=null;
+    pointer=null; element.removeAttribute("data-press");
     if (element.hasPointerCapture(pid)) element.releasePointerCapture(pid);
     update();
   }
@@ -93,14 +98,14 @@ function mountCenter(root, center, host) {
     const find = sel => el.querySelector(sel);
     find(".close").append(symbol("close",15));
     const dismiss=find(".dismiss"), label=find(".label"), action=find(".action");
-    const dismissNow = () => { beforeInput(); returnFocus(el); center.dismiss(id); update() };
+    const dismissNow = () => { beforeInput(); land(); returnFocus(el); center.dismiss(id); update() };
     dismiss.onclick = e => { if (e.detail===0) dismissNow() };
     action.onclick = () => {
       beforeInput();
       if (center.action(id)) { returnFocus(el); update() }
     };
     const toggle = () => {
-      if (frame.count>1 && style.stack===0) { beforeInput(); center.expand(!frame.expanded); update() }
+      if (frame.count>1 && style.stack===0) { beforeInput(); land(); center.expand(!frame.expanded); update() }
     };
     label.onclick = e => { if (e.detail===0) toggle() };
     label.onkeydown = e => {
@@ -112,19 +117,20 @@ function mountCenter(root, center, host) {
       beforeInput();
       el.setPointerCapture(e.pointerId);
       pointer={element:el, pid:e.pointerId, id, x:e.clientX, y:e.clientY, dismiss:dismiss.contains(e.target), moved:false};
+      el.toggleAttribute("data-press",pointer.dismiss);
       center.input(id,"down",e.clientX,e.clientY,e.timeStamp);
       update();
     };
     el.onpointermove = e => {
       if (e.pointerId!==pointer?.pid) return;
-      if (Math.max(Math.abs(e.clientX-pointer.x),Math.abs(e.clientY-pointer.y))>=5) pointer.moved=true;
+      if (Math.max(Math.abs(e.clientX-pointer.x),Math.abs(e.clientY-pointer.y))>=5) { pointer.moved=true; el.removeAttribute("data-press") }
       center.input(id,"move",e.clientX,e.clientY,e.timeStamp);
       update();
     };
     el.onpointerup = e => {
       if (e.pointerId!==pointer?.pid) return;
       const p=pointer;
-      pointer=null;
+      pointer=null; el.removeAttribute("data-press");
       const tap=!p.moved && Math.hypot(e.clientX-p.x,e.clientY-p.y)<5;
       if (tap && (p.dismiss || (hovered && style.stack===0))) {
         center.input(id,"cancel",0,0,e.timeStamp);
@@ -168,7 +174,6 @@ function mountCenter(root, center, host) {
     glyph(n.glyph,p.kind,p.spin,p.mix);
     glyph(n.old,p.oldKind,p.spin,1-p.mix);
     dismiss.setAttribute("aria-label","Dismiss "+p.title);
-    dismiss.title="Dismiss";
     const expandable=frame.count>1 && style.stack===0;
     if (expandable) {
       label.tabIndex=0;
@@ -178,7 +183,6 @@ function mountCenter(root, center, host) {
       label.removeAttribute("role"); label.removeAttribute("tabindex"); label.removeAttribute("aria-expanded");
     }
     el.toggleAttribute("data-morph",p.ink<1 || p.mix<1);
-    label.title=expandable ? (frame.expanded?"Collapse notifications":"Expand notifications") : p.title;
     const rich=!!p.body && p.h>=63;
     el.toggleAttribute("data-rich",rich);
     const body=label.querySelector("small"),stamp=label.querySelector("time"),bar=label.querySelector("progress");
@@ -212,7 +216,7 @@ function mountCenter(root, center, host) {
   function draw(now) {
     raf=0; clearTimeout(timer);
     if (document.hidden || !root.clientWidth || !root.clientHeight) { last=0; return }
-    frame=tick(now);
+    frame=tick(now); still=false;
     const current=new Set(frame.cards.map(p=>p.id));
     for (const [key,n] of nodes) if (!current.has(key)) {
       returnFocus(n.el); n.el.remove(); nodes.delete(key);
@@ -237,17 +241,19 @@ function mountCenter(root, center, host) {
       const r=Math.max(...shown.map(p=>p.x+p.w/2)), b=Math.max(...shown.map(p=>p.y+p.h/2));
       Object.assign(bridge.style,{left:l+"px",top:t+"px",width:r-l+"px",height:b-t+"px"});
     }
-    clear.hidden=shown.length<2 || !(frame.expanded||style.stack===1);
-    if(!clear.hidden){
+    let bare=shown.length<2 || !(frame.expanded||style.stack===1);
+    clear.toggleAttribute("data-still",keys);
+    if(!bare){
       const low=Math.min(...shown.map(p=>p.y-p.h/2)),high=Math.max(...shown.map(p=>p.y+p.h/2));
       const y=style.origin<3?high+6:low-50;
-      clear.hidden=y<0||y+44>paneHeight;
-      if(!clear.hidden&&!bridge.hidden){
+      bare=y<0||y+44>paneHeight;
+      if(!bare&&!bridge.hidden){
         bridge.style.top=Math.min(low,y)+"px";
         bridge.style.height=Math.max(high,y+44)-Math.min(low,y)+"px";
       }
       clear.style.top=y+"px";clear.style.left=(newest.x-48)+"px";
     }
+    if(clear.hidden!==bare)clear.hidden=bare;
     if(target){
       const node=nodes.get(target);
       if(!node)target=0;
@@ -280,13 +286,14 @@ function mountCenter(root, center, host) {
     play(sample,pin,button) {
       cancel(); focusBack=button; center.play(sample,pin); last=performance.now(); update();
     },
-    navigate(forward){beforeInput();target=center.navigate(forward);update()},
+    navigate(forward){beforeInput();land();target=center.navigate(forward);update()},
     progress(id,f){beforeInput();const ok=center.progress(id,f);update();return ok},
     clear(){center.clear();update()},
+    // Escape lands at once. A host that dismisses on its own gets the exit.
     dismiss() {
       const p=frame?.cards.find(c=>!c.closing && nodes.get(c.id).el.contains(document.activeElement)) ||
               frame?.cards.find(c=>!c.closing && c.slot===0);
-      if (p) { beforeInput(); center.dismiss(p.id); update() }
+      if (p) { beforeInput(); land(); center.dismiss(p.id); update() }
     },
     show(notice) {
       beforeInput();

@@ -11,6 +11,11 @@ const ranges=[
   ["inset","Inset",8,80,1," pt"],["gap","Gap",4,24,1," pt"],["duration_ms","Lifetime",0,10000,100," s"]
 ];
 let customOrigin=false;
+// What the last input was. A change made with a key lands at once.
+let keys=false;
+const input=byKey=>{keys=byKey;demo.toggleAttribute("data-keys",byKey)};
+addEventListener("keydown",e=>{if(!/^(Shift|Alt|Meta|Control)$/.test(e.key))input(true)},true);
+addEventListener("pointerdown",()=>input(false),true);
 let style={...defaults}, mode=0, dark=matchMedia("(prefers-color-scheme: dark)").matches;
 let renderer, ready=false, photoURL="", revision=0, noticeTimer;
 const control=mountCenter(root,center,{
@@ -35,7 +40,8 @@ async function upload(){
   } catch { if (active===renderer) fallback() }
 }
 function announce(text){
-  clearTimeout(noticeTimer); $("message").textContent=text; $("message").hidden=false;
+  clearTimeout(noticeTimer); $("message").textContent=text;
+  $("message").toggleAttribute("data-still",keys); $("message").hidden=false;
   noticeTimer=setTimeout(()=>$("message").hidden=true,1600);
 }
 async function showPhoto(file){
@@ -57,12 +63,13 @@ async function showPhoto(file){
     if (ticket===revision) announce("This image couldn’t be opened");
   }
 }
-function resize(){
+function resize(still=true){
   if (!embedded) demo.style.height=innerHeight+"px";
   demo.toggleAttribute("data-short",demo.clientHeight<418);
   demo.toggleAttribute("data-side",!panel.hidden && demo.clientWidth>=630);
   const reserve=style.inset+(mode===3 && style.stack!==2 ? (style.stack===1?176:94):68);
   demo.style.setProperty("--panel-bottom",Math.min(reserve,demo.clientHeight-202)+"px");
+  highlight.toggleAttribute("data-still",still);
   highlight.style.width=tabs[mode].offsetWidth+"px";
   highlight.style.transform="translateX("+tabs[mode].offsetLeft+"px)";
   control.update();
@@ -78,7 +85,7 @@ function play(next,pin=false){
     url.searchParams.set("v",mode+1);
     history.replaceState(null,"",url);
   } catch { /* Embedded viewers may have opaque origins. */ }
-  resize(); control.play(mode,pin,tabs[mode]);
+  resize(keys); control.play(mode,pin,tabs[mode]);
 }
 function setDark(value){
   dark=value; demo.toggleAttribute("data-dark",dark);
@@ -87,7 +94,7 @@ function setDark(value){
   control.update();
 }
 function togglePanel(visible){
-  panel.hidden=!visible;
+  panel.toggleAttribute("data-still",keys); panel.hidden=!visible;
   $("tune").setAttribute("aria-expanded",String(visible));
   if (!visible) $("code").hidden=true;
   control.edit(visible); resize();
@@ -121,7 +128,7 @@ function controls(){
   origins.forEach((name,i)=>{
     const label=document.createElement("label"), radio=document.createElement("input");
     Object.assign(radio,{type:"radio",name:"origin",id:"origin"+i,value:i});
-    radio.setAttribute("aria-label",name); label.title=name;
+    radio.setAttribute("aria-label",name);
     radio.onchange=()=>{ customOrigin=true; style.origin=i; sync("origin") };
     label.append(radio); $("anchors").querySelector("div").append(label);
   });
@@ -178,6 +185,36 @@ document.addEventListener("keydown",e=>{
     if (picker.contains(e.target)) tabs[mode].focus();
   }
 });
+// Names for controls without a caption. The first waits, its neighbors do not.
+const tip=$("tip");
+let tipOwner=null,tipTimer,tipEnd=-1e9;
+const caption=el=>el&&el.getAttribute("aria-expanded")!=="true"&&el.matches(".tool,.proto-picker-replay")?el.getAttribute("aria-label"):"";
+function hideTip(){
+  clearTimeout(tipTimer);
+  if(!tip.hidden)tipEnd=performance.now();
+  tip.hidden=true;
+}
+function showTip(still){
+  const text=caption(tipOwner),host=demo.getBoundingClientRect(),r=tipOwner?.getBoundingClientRect();
+  if(!text||!r.width)return;
+  tip.textContent=text;tip.toggleAttribute("data-still",still);tip.hidden=false;
+  const x=Math.max(8,Math.min(r.left-host.left+(r.width-tip.offsetWidth)/2,host.width-tip.offsetWidth-8));
+  const above=r.top-host.top-tip.offsetHeight-8;
+  tip.style.left=x+"px";tip.style.top=(above<8?r.bottom-host.top+8:above)+"px";
+}
+function aimTip(el,still){
+  if(el===tipOwner)return;
+  hideTip();tipOwner=el;
+  if(!caption(el))return;
+  if(still||performance.now()-tipEnd<300)showTip(true);
+  else tipTimer=setTimeout(()=>showTip(false),500);
+}
+demo.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"&&!e.buttons)aimTip(e.target.closest("button"),false)});
+demo.addEventListener("pointerleave",()=>aimTip(null,false));
+demo.addEventListener("focusin",e=>{if(keys)aimTip(e.target.closest("button"),true)});
+demo.addEventListener("focusout",()=>{if(keys)aimTip(null,true)});
+addEventListener("pointerdown",hideTip,true);
+addEventListener("keydown",e=>{if(["Escape","Enter"," "].includes(e.key))hideTip()},true);
 demo.toggleAttribute("data-full",!embedded);
 art.decode().then(async()=>{
   const initial=Number(new URLSearchParams(location.search).get("v"));
@@ -188,11 +225,12 @@ art.decode().then(async()=>{
   if (embedded && mode===0) center.frame({width:root.clientWidth,height:root.clientHeight},185);
   requestAnimationFrame(()=>requestAnimationFrame(()=>picker.setAttribute("data-ready","")));
   addEventListener("resize",()=>{
+    hideTip();
     if(customOrigin)return resize();
     style.origin=innerWidth<600?1:2;
     sync();
   });
-  document.fonts.ready.then(resize);
+  document.fonts.ready.then(()=>resize());
   if (!new URLSearchParams(location.search).has("canvas")) {
     try { renderer=await webGPU(fallback); await upload() } catch { fallback() }
   }

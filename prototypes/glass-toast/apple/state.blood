@@ -21,6 +21,10 @@ pub struct Win {
     pub hovering: bool = false
     pub hidden: bool = false
     pub freeze: bool = false
+    /// A named scene shows its cards in place. The audit's clock stands still, so a spring would never open them.
+    pub settled: bool = false
+    /// The last change came from a key, so its motion lands on the next frame.
+    pub still: bool = false
 }
 
 pub enum Msg {
@@ -37,6 +41,19 @@ pub fn init_data() -> Data needs { std.sys.Process } {
 pub fn init_win() -> Win needs { std.sys.Env } {
     let win = Win {}
     let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene.ends_with("-dark") { win.appearance = 2u64; scene = scene.replace("-dark", "") }
+    if scene.ends_with("-clear") {
+        win.finish = 0u64
+        win.style = win.style.with_material(.Clear)
+        win.style.tint = 0.0
+        scene = scene.replace("-clear", "")
+    }
+    if scene.ends_with("-tinted") {
+        win.finish = 2u64
+        win.style = win.style.with_material(.Tinted)
+        win.style.tint = 1.0
+        scene = scene.replace("-tinted", "")
+    }
     if scene == "settings" { win.settings = true }
     if scene == "top" { win.origin = 2u64 }
     if scene == "regular" { win.finish = 1u64 }
@@ -44,12 +61,20 @@ pub fn init_win() -> Win needs { std.sys.Env } {
     if scene == "fan" { win.stack = 1u64; win.origin = 0u64 }
     if scene == "dark" { win.appearance = 2u64 }
     if scene == "rounded" { win.shape = 1u64 }
+    win.settled = scene != ""
     win.demo.center.configure(win.material())
-    if scene == "stack" || scene == "fan" { win.demo.play(3u32, true) }
+    if scene == "stack" || scene == "fan" {
+        win.demo.play(3u32, true)
+        win.demo.step(beaconkit.View { width: 0.0, height: 0.0 }, 400.0)
+    }
     else if scene == "error" || scene == "sent" {
         win.demo.play(if scene == "error" { 2u32 } else { 1u32 }, true)
         win.demo.step(beaconkit.View { width: 0.0, height: 0.0 }, if scene == "sent" { 5500.0 } else { 1500.0 })
-    } else if scene == "loading" { win.demo.play(1u32, true); win.freeze = true }
+    } else if scene == "loading" {
+        win.demo.play(1u32, true)
+        win.demo.step(beaconkit.View { width: 0.0, height: 0.0 }, 1820.0)
+        win.freeze = true
+    }
     else { win.demo.play(0u32, true) }
     win
 }
@@ -124,6 +149,8 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         },
         .Clear => win.demo.clear(),
         .Navigate(forward) => {
+            win.before_input(fx.now())
+            win.still = true
             let id = win.demo.center.navigate(forward)
             if id != 0u32 {
                 let card = win.demo.center.cards[win.demo.center.index(id)]
@@ -132,6 +159,7 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
         },
         .Dismiss => {
             win.before_input(fx.now())
+            win.still = true
             let id = win.demo.center.focus
             let _ = win.demo.center.dismiss(if id == 0u32 { win.demo.center.front() } else { id })
         },

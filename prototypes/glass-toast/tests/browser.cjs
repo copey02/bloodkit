@@ -45,7 +45,7 @@ async function desktop(browser,gpu){
   await p.waitForFunction(()=>control.frame.next>0 && !control.frame.moving);
   await p.waitForTimeout(650);
   const exit=await p.evaluate(()=>new Promise(resolve=>{
-    document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape"}));
+    dispatchEvent(new PointerEvent("pointerdown"));control.dismiss();
     requestAnimationFrame(()=>resolve(control.frame.cards.at(-1)));
   }));
   assert.ok(exit?.closing && exit.opacity>0, "idle time must not swallow the exit");
@@ -282,12 +282,66 @@ async function phone(browser){
   await close();
   console.log("Narrow touch layout, reduced motion, replace and direct dismissal passed");
 }
+// Presses, names, and the difference between a click and a key.
+async function feel(browser,gpu){
+  const {page:p,close}=await open(browser,gpu,{colorScheme:gpu?"light":"dark"},"?v=4");
+  const $=id=>p.locator("#"+id),mouse=p.mouse,press=k=>p.keyboard.press(k);
+  const over=async el=>{const b=await el.boundingBox();await mouse.move(b.x+b.width/2,b.y+b.height/2)};
+  const next=()=>p.evaluate(()=>new Promise(done=>requestAnimationFrame(()=>requestAnimationFrame(()=>done()))));
+  const shown=el=>el.evaluate(e=>+getComputedStyle(e).opacity);
+  await p.waitForFunction(()=>control.frame.count===3&&!control.frame.moving);
+  assert.equal(await p.locator("[title]").count(),0);
+  // The first name waits, its neighbors do not.
+  await over($("dark"));await p.waitForTimeout(250);assert.ok(await $("tip").isHidden());
+  await $("tip").waitFor();assert.equal(await $("tip").textContent(),"Dark glass");
+  await over($("tune"));assert.equal(await $("tip").textContent(),"Appearance & Physics");
+  await mouse.down();assert.ok(await $("tip").isHidden());await mouse.move(200,250);await mouse.up();
+  assert.ok(await $("panel").isHidden(),"sliding off a button lets go of it");
+  // Arrow keys open the stack on the next frame, the mouse lets it glide.
+  await press("ArrowDown");await next();
+  let f=await frame(p);assert.ok(f.expanded&&!f.moving&&f.cards.every(c=>c.interactive));
+  const clear=p.locator(".clear-all");
+  assert.equal(await shown(clear),1);
+  await press("ArrowDown");await next();
+  await press("Escape");await next();
+  f=await frame(p);assert.equal(f.cards.length,2);assert.ok(!f.moving,"Escape lands at once");
+  await p.evaluate(()=>document.activeElement.blur());await next();
+  assert.ok(await clear.isHidden());
+  const front=f.cards.at(-1);
+  await mouse.move(front.x,front.y);await next();
+  f=await frame(p);assert.ok(f.expanded&&f.moving);
+  await idle(p);await p.waitForFunction(()=>!demo.getAnimations({subtree:true}).some(a=>a.transitionProperty));
+  // Leaving fades Clear All, and returning turns it around.
+  const part=p.evaluate(()=>new Promise(done=>{
+    const el=document.querySelector(".clear-all"),end=performance.now()+2500;
+    const look=()=>{const n=+getComputedStyle(el).opacity;n>0&&n<1||performance.now()>end?done(n):requestAnimationFrame(look)};look();
+  }));
+  await mouse.move(30,250);
+  assert.ok(await part>0&&await part<1,"fade "+await part);
+  await mouse.move(front.x,front.y);await p.waitForFunction(()=>getComputedStyle(document.querySelector(".clear-all")).opacity==="1");
+  // Dismiss shows its press and a drag from it is not a click.
+  const x=p.locator(".toast[data-ready] .dismiss").last();
+  await over(x);await mouse.down();
+  assert.equal(await p.locator("[data-press]").count(),1);
+  const b=await x.boundingBox();
+  await mouse.move(b.x+b.width/2+30,b.y+b.height/2);await next();
+  assert.equal(await p.locator("[data-press]").count(),0);
+  await p.waitForTimeout(120);await mouse.up();await idle(p);
+  assert.equal((await frame(p)).count,2);
+  // An action acts on release and lets go when the press slides off.
+  const act=p.locator(".toast[data-ready] .action").last();
+  await over(act);await mouse.down();await mouse.move(200,300);await mouse.up();
+  assert.equal((await frame(p)).count,2);
+  await close();
+  console.log((gpu?"WebGPU":"Canvas")+" feel passed · names, slide-off, keys at once, Clear All and presses");
+}
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try {
-    await Promise.all([desktop(browser,false),desktop(browser,true),phone(browser)]);
-    const {captures:cpu,tones:a}=await optics(browser,false);
-    const {captures:gpu,tones:b}=await optics(browser,true);
+    const only=process.argv[2];
+    const both=[false,true].filter(gpu=>!only||gpu===(only==="WebGPU"));
+    await Promise.all([...both.flatMap(gpu=>[desktop(browser,gpu),feel(browser,gpu)]),phone(browser)]);
+    const [{captures:cpu,tones:a},{captures:gpu,tones:b}]=await Promise.all([optics(browser,false),optics(browser,true)]);
     assert.equal(a.length,b.length);
     assert.ok(a.every((v,i)=>Math.abs(v-b[i])<3),"gray ramp differs between renderers");
     for(const name of Object.keys(cpu)){

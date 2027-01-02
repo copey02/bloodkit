@@ -18,6 +18,7 @@ struct Gesture {
     y: f32 = 0.0
     at: f64 = 0.0
     last: f32 = 0.0
+    peak: f32 = 0.0
     speed: f32 = 0.0
     horizontal: bool = false
     dragging: bool = false
@@ -29,7 +30,8 @@ pub fn Center.cancel(mut s: Center) {
     s.moving = true
 }
 
-priv fn rubber(x: f32) -> f32 { x * 0.48 / (1.0 + x.abs() / 65.0) }
+/// Each point moves the card less than the last, and never more than 20.
+priv fn rubber(x: f32) -> f32 { x / (1.5 + x.abs() / 20.0) }
 
 /// Points stay relative to the original capture region. The moving toast
 /// cannot change the drag's coordinate space. A release returns true on dismiss.
@@ -68,6 +70,7 @@ pub fn Center.input(mut s: Center, p: Pointer) -> bool {
             g.at = p.ms
         }
         g.last = distance
+        g.peak = std.num.max(g.peak, if g.horizontal { distance.abs() } else { distance })
         s.cards[i].motion.dx.set(if g.horizontal { x } else { rubber(x) })
         s.cards[i].motion.dy.set(if !g.horizontal && distance >= 0.0 { y } else { rubber(y) })
         s.moving = true
@@ -80,9 +83,10 @@ pub fn Center.input(mut s: Center, p: Pointer) -> bool {
         return false
     }
     let directed = if g.horizontal { distance.abs() } else { distance }
-    let threshold = if g.horizontal { std.num.min(96.0f32, s.cards[i].pose.w * 0.34) } else { 32.0f32 }
-    let flick = directed > 10.0 && g.speed.abs() >= 520.0 && distance * g.speed > 0.0
-    let release = directed >= threshold || flick
+    // Pulling back 10 points from the furthest reach is a change of mind.
+    let kept = directed > g.peak - 10.0
+    let flick = directed > 10.0 && g.speed.abs() >= 500.0 && distance * g.speed > 0.0
+    let release = kept && (directed >= 45.0 || flick)
     let velocity = if release { g.speed } else { std.num.clamp(g.speed, -320.0, 320.0) }
     if g.horizontal { s.cards[i].motion.dx.speed = velocity }
     else { s.cards[i].motion.dy.speed = velocity * outward }

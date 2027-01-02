@@ -13,7 +13,7 @@ open ../../build/glass-toast/Toast.html
 
 The build also writes a compact Inline.html and an embeddable Beacon.mjs plus Beacon.css. Both pages carry the artwork, shader and import-free Wasm inline. Append `?canvas` to force the fallback or `?v=4` to start on Stack. Choose a local photograph or drop one onto the page.
 
-Use 1–4 to switch examples and R to replay. Hover or tap the stack to expand. Arrow Up and Arrow Down move through notifications. Escape dismisses the selected card. Swipe sideways or toward the presentation edge to dismiss. Hover, focus and the tuner pause expiry. Export work continues while expiry is paused. Reduced Motion skips the springs. Increased contrast and reduced transparency select an opaque surface.
+Use 1–4 to switch examples and R to replay. Hover or tap the stack to expand. Arrow Up and Arrow Down move through notifications. Escape dismisses the selected card. Swipe sideways or toward the presentation edge to dismiss. A swipe of 45 points or a flick dismisses, and pulling back 10 points keeps the card. Arrow keys and Escape land at once, while the pointer springs. Hover, focus and the tuner pause expiry. Export work continues while expiry is paused. Reduced Motion skips the springs. Increased contrast and reduced transparency select an opaque surface.
 
 Appearance & Physics exposes material, tint, blur, refraction, spring strength, lifetime, accent, placement and stack behavior. For the capture endpoints choose Clear with tint 0 or Tinted with tint 1. Copy Blood initializer gives the resolved style for the current settings.
 
@@ -68,10 +68,13 @@ cd ../../build/glass-toast/native
 ./bin/bk check
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/Headlands.jpg"
-./bin/bk audit
-./bin/bk audit --stress
+for scene in save stack fan error loading sent rounded settings \
+  save-clear save-tinted fan-clear fan-tinted loading-clear sent-tinted error-clear; do
+  BK_LOOK_SCENE="$scene" ./bin/bk audit
+  BK_LOOK_SCENE="$scene" ./bin/bk audit --stress
+done
 ```
 
-The browser tests check both offline renderers, gestures, keyboard, contrast, refraction and the standalone embed. The proof script writes 24 PNGs in captures. It compares every decoded host pixel with notifications hidden across clarity settings and compares the visible composite outside the card and shadow to that reference. It also checks that Regular changes over the bright sky between appearances. The Wasm sweep covers 21,504 card layouts plus separate fold, gesture and progress cases.
+The browser tests check both offline renderers, gestures, keyboard, contrast, refraction and the standalone embed. The proof script writes 28 PNGs in captures. It measures every line of text against the real pixels behind it, at least 4.5:1 in Light and Dark at each clarity setting. It compares every decoded host pixel with notifications hidden across clarity settings and compares the visible composite outside the card and shadow to that reference. It also checks that Regular changes over the bright sky between appearances. The Wasm sweep covers 21,504 card layouts plus separate fold, gesture and progress cases.
 
 Beacon builds on Relay's queue and the #122 optics in prototypes/toast. The build reads the existing shaders, Canvas renderer, controls, photo and hinge helper. Apple hooks and compiled Metal libraries are staged only in the generated bk new workspace under build/glass-toast. The captures are Chrome evidence. Native visual inspection, device rotation and spoken VoiceOver verification remain pending.
