@@ -1,0 +1,239 @@
+namespace chordkit
+
+/// Dynamic Type. Up to the largest standard size the whole layout zooms with the text, so glass, symbols and spacing
+/// keep their proportions. At the accessibility sizes, or where a zoomed layout has no room, the same controls become
+/// one list with wrapped text in full size. Its pages turn, and nothing is cut short.
+pub struct Entry {
+    pub id: str
+    pub text: str
+    pub note: str = ""
+    pub symbol: str = ""
+    /// A heading has no id and cannot be pressed.
+    pub selected: bool = false
+    /// 0 is no switch, 1 is off and 2 is on.
+    pub switch: u32 = 0u32
+    pub disabled: bool = false
+    pub ink: u32 = 0u32
+}
+
+pub struct Reader {
+    page: u64 = 0u64
+    pages: u64 = 0u64
+    key: str = ""
+}
+
+@derive(Copy)
+pub struct Tone { ink: u32, back: u32, accent: u32 }
+
+/// The lines one entry shows on one page. An entry that is higher than a page goes on over the next.
+@derive(Copy)
+struct Slice { entry: u64, from: u64, to: u64, page: u64, height: f32 }
+
+/// The size of a text that is `size` at the default setting. As in UIKit, titles grow less than running text.
+fn grow(size: f32, scale: f32) -> f32 {
+    if scale <= 1.0 || size <= 17.0 { return size * scale }
+    size * (1.0 + (scale - 1.0) * std.num.max(0.36f32, 1.0 - (size - 17.0) * 0.0377))
+}
+
+/// How much the whole layout may zoom, or 0 where the list takes over.
+fn zoom(v: contextmenu.View, width: f32, height: f32) -> f32 {
+    if v.scale <= 1.0 { return 1.0 }
+    if v.scale > 1.36 || v.width < width * v.scale || v.height < height * v.scale { return 0.0 }
+    v.scale
+}
+
+fn within(v: contextmenu.View, k: f32) -> contextmenu.View {
+    contextmenu.View { width: v.width / k, height: v.height / k, touch: v.touch, scale: 1.0, hinge: enlarge(v.hinge, 1.0 / k) }
+}
+
+fn enlarge(b: contextmenu.Box, k: f32) -> contextmenu.Box { contextmenu.Box { x: b.x * k, y: b.y * k, w: b.w * k, h: b.h * k } }
+
+/// Zooms a finished frame. Below the default size only the text gets smaller, so controls stay easy to hit.
+fn magnify(mut f: glasscontrols.Frame, k: f32, scale: f32) {
+    if scale < 1.0 {
+        for i in 0u64..f.ink.len() { if f.ink[i].kind == "text" { f.ink[i].size *= scale } }
+        return
+    }
+    if k == 1.0 { return }
+    for i in 0u64..f.ink.len() {
+        f.ink[i].box = enlarge(f.ink[i].box, k)
+        f.ink[i].size *= k
+    }
+    for i in 0u64..f.lenses.len() {
+        f.lenses[i].box = enlarge(f.lenses[i].box, k)
+        f.lenses[i].radius *= k
+    }
+    for i in 0u64..f.targets.len() {
+        f.targets[i].box = enlarge(f.targets[i].box, k)
+        if f.targets[i].role == "textbox" { f.targets[i].number *= k }
+    }
+    f.layout.body = enlarge(f.layout.body, k)
+}
+
+fn has(set: str, c: u32) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+
+/// A little more than San Francisco needs, so a line that fits here fits on the screen.
+fn advance(text: str, size: f32, weight: u32) -> f32 {
+    let w = 0.0f32
+    for c in text.chars() {
+        w += if c > 0x2E7Fu32 { 1.04f32 } else if c == 0x2026u32 { 0.9 } else if c > 127u32 { 0.68 }
+            else if has("iljI.,:;'|! ", c) { 0.3 } else if has("ftr()-/", c) { 0.4 }
+            else if has("mwMW%@", c) { 0.93 } else if c >= 65u32 && c <= 90u32 { 0.74 } else { 0.61 }
+    }
+    w * size * (if weight > 600u32 { 1.04 } else { 1.0 })
+}
+
+fn wrap(text: str, size: f32, weight: u32, width: f32) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let line = ""
+    for word in text.split(" ") {
+        let next = if line == "" { word.clone() } else { "$line $word" }
+        if line != "" && advance(next, size, weight) > width { lines.push(move line); line = word.clone() } else { line = move next }
+        // A word that is wider than the line goes on below.
+        while advance(line, size, weight) > width && line.len() > 1u64 {
+            let end = line.len()
+            while end > 1u64 && advance(line[0u64..end], size, weight) > width { end = line.floor_char_boundary(end - 1u64) }
+            if end == 0u64 { break }
+            lines.push(line[0u64..end].clone())
+            line = line[end..line.len()].clone()
+        }
+    }
+    if line != "" { lines.push(move line) }
+    lines
+}
+
+/// One entry, measured for a width.
+struct Folded { lines: Vec<str>, main: u64, size: f32, note: f32, left: f32, width: f32, mark: f32 }
+
+fn fold(e: Entry, scale: f32, width: f32) -> Folded {
+    let head = e.id == ""
+    let size = if head { grow(13.0, scale) } else { grow(15.0, scale) }
+    let mark = if e.switch > 0u32 { 66.0f32 } else if e.selected { size + 8.0 } else { 0.0 }
+    let icon = if e.symbol == "" { 0.0f32 } else { std.num.min(40.0f32, 19.0 * scale) + 14.0 }
+    // The symbol is there for the eye only, and makes room for the words.
+    if width - icon - mark < size * 5.4 { icon = 0.0 }
+    let room = width - 28.0 - icon - mark
+    let lines = wrap(e.text, size, 620u32, room)
+    let main = lines.len()
+    let note = grow(13.0, scale)
+    if e.note != "" { for line in wrap(e.note, note, 500u32, room).view_of() { lines.push(line.clone()) } }
+    Folded { lines: move lines, main, size, note, left: 14.0 + icon, width: room, mark }
+}
+
+fn Folded.line(f: Folded, i: u64) -> f32 { (if i < f.main { f.size } else { f.note }) * 1.24 }
+
+fn Folded.height(f: Folded, from: u64, to: u64) -> f32 {
+    let h = 0.0f32
+    for i in from..to { h += f.line(i) }
+    std.num.max(h + 18.0, 48.0f32)
+}
+
+fn slices(all: Vec<Folded>, height: f32) -> Vec<Slice> {
+    let out: Vec<Slice> = Vec.new()
+    let page = 0u64
+    let left = height
+    for e in 0u64..all.len() {
+        let from = 0u64
+        let n = all[e].lines.len()
+        while from < n {
+            let to = n
+            while to > from + 1u64 && all[e].height(from, to) > left { to -= 1u64 }
+            // An entry stays whole when a page of its own can hold it.
+            if left < height && (all[e].height(from, to) > left || (to < n && all[e].height(from, n) <= height)) {
+                page += 1u64; left = height; continue
+            }
+            let h = all[e].height(from, to)
+            out.push(Slice { entry: e, from, to, page, height: h })
+            left -= h
+            from = to
+        }
+    }
+    out
+}
+
+fn Reader.turn(mut r: Reader, next: bool) {
+    if next { if r.page + 1u64 < r.pages { r.page += 1u64 } } else if r.page > 0u64 { r.page -= 1u64 }
+}
+
+/// YES for the two buttons under the list.
+fn Reader.press(mut r: Reader, id: str) -> bool {
+    if id != ":more" && id != ":back" { return false }
+    r.turn(id == ":more")
+    true
+}
+
+/// Draws the entries in `room`. `key` names what they are about: another one starts at its first page.
+fn Scene.reader(mut s: Scene, mut r: Reader, key: str, entries: Vec<Entry>, room: contextmenu.Box, scale: f32, tone: Tone) -> contextmenu.Box {
+    if r.key != key { r.key = key.clone(); r.page = 0u64 }
+    let width = std.num.min(room.w, 720.0f32)
+    let x = room.x + (room.w - width) * 0.5
+    let all: Vec<Folded> = Vec.new()
+    for e in entries.view_of() { all.push(fold(e, scale, width - 16.0)) }
+    let parts = slices(all, room.h - 16.0)
+    let foot = 0.0f32
+    if parts.len() > 0u64 && parts[parts.len() - 1u64].page > 0u64 {
+        foot = std.num.clamp(21.0 * scale, 46.0f32, 62.0f32)
+        parts = slices(all, room.h - 16.0 - foot)
+    }
+    r.pages = if parts.len() == 0u64 { 0u64 } else { parts[parts.len() - 1u64].page + 1u64 }
+    r.page = std.num.min(r.page, if r.pages == 0u64 { 0u64 } else { r.pages - 1u64 })
+    let h = 0.0f32
+    for p in parts.view_of() { if p.page == r.page { h += p.height } }
+    let tall = if foot > 0.0 { room.h } else { h + 16.0 }
+    let plate = box(x, room.bottom() - tall, width, tall)
+    s.plate("reader", plate, 26.0)
+    s.fill(plate, 26.0, tone.back, 0.66)
+    let y = plate.y + 8.0
+    let first = true
+    for p in parts.view_of() {
+        if p.page != r.page { continue }
+        let e = entries[p.entry]
+        let f = all[p.entry]
+        let b = box(plate.x + 8.0, y, width - 16.0, p.height)
+        let ink = if e.ink != 0u32 { e.ink } else { tone.ink }
+        let alpha = if e.disabled { 0.55f32 } else { 1.0f32 }
+        if !first && e.id != "" { s.fill(box(b.x + 14.0, b.y, b.w - 28.0, 0.75), 0.0, tone.ink, 0.16) }
+        first = false
+        if e.id != "" {
+            if s.hot == e.id { s.fill(inset(b, 1.0, 2.0), 15.0, tone.ink, if s.down == e.id { 0.21 } else { 0.12 }) }
+            let name = if e.note == "" { e.text.clone() } else { "${e.text}, ${e.note}" }
+            s.hit(e.id, name, b, if e.switch > 0u32 { "checkbox" } else { "button" }, Status { disabled: e.disabled, selected: e.selected || e.switch == 2u32 })
+        }
+        let sum = 0.0f32
+        for i in p.from..p.to { sum += f.line(i) }
+        let at = b.y + (b.h - sum) * 0.5
+        let mid = at + f.line(p.from) * 0.5
+        if p.from == 0u64 {
+            if f.left > 14.0 { s.icon(e.symbol, b.x + 14.0 + (f.left - 28.0) * 0.5, mid, std.num.min(40.0f32, 19.0 * scale), ink, alpha) }
+            if e.switch > 0u32 {
+                let t = box(b.right() - 68.0, mid - 15.0, 54.0, 30.0)
+                s.fill(t, 15.0, if e.switch == 2u32 { 0x099453u32 } else { 0x808895u32 }, 1.0)
+                s.fill(box(if e.switch == 2u32 { t.right() - 28.0 } else { t.x + 2.0 }, t.y + 2.0, 26.0, 26.0), 13.0, 0xFFFFFFu32, 1.0)
+            } else if e.selected { s.icon("checkmark", b.right() - 14.0 - f.size * 0.5, mid, f.size * 0.8, tone.accent) }
+        }
+        for i in p.from..p.to {
+            let main = i < f.main
+            s.label(f.lines[i], box(b.x + f.left, at, f.width, f.line(i)), if main { f.size } else { f.note },
+                if e.id == "" { 680u32 } else if main { 600u32 } else { 480u32 }, "left", ink, alpha * (if main { 1.0 } else { 0.86 }))
+            at += f.line(i)
+        }
+        y += p.height
+    }
+    if foot > 0.0 {
+        let w = (width - 16.0) * 0.5
+        for i in 0u64..2u64 {
+            let id = if i == 0u64 { ":back" } else { ":more" }
+            let off = if i == 0u64 { r.page == 0u64 } else { r.page + 1u64 >= r.pages }
+            let b = box(plate.x + 8.0 + w * i.to_f32(), plate.bottom() - 8.0 - foot, w, foot)
+            let spot = box(b.x + 3.0, b.y + 3.0, b.w - 6.0, b.h - 3.0)
+            s.fill(spot, spot.h * 0.5, tone.ink, if off { 0.05 } else if s.down == id { 0.28 } else if s.hot == id { 0.2 } else { 0.13 })
+            s.icon(if i == 0u64 { "chevron.up" } else { "chevron.down" }, spot.x + spot.w * 0.5, spot.y + spot.h * 0.5,
+                std.num.min(30.0f32, 15.0 * scale), tone.ink, if off { 0.4 } else { 1.0 })
+            s.hit(id, if i == 0u64 { "Previous page" } else { "Next page" }, b, "button", Status { disabled: off })
+        }
+    }
+    plate
+}
