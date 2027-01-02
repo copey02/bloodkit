@@ -1,0 +1,101 @@
+namespace mariner
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+priv fn accent() -> bloodkit.Color { bloodkit.Color.hex(marinerkit.Style {}.accent, 1.0) }
+
+pub struct Win {
+    pub demo: voyage.Demo = voyage.Demo {}
+    pub settings: bool = false
+    pub saved: marinerkit.Style = marinerkit.Style {}
+    pub color: bloodkit.Color = accent()
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(marinerkit.Event), Events(Vec<marinerkit.Event>, bool), Close, Discard, Reset, Copy }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, a: marinerkit.Appearance, now: f64, reduced: bool) -> voyage.Scene {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        let _ = w.demo.frame(v, a, 0.0, true)
+        if w.scene == "sidebar" && !w.demo.bar.sidebar_open() { let _ = w.demo.handle(.Key("sidebar")) }
+        if w.scene == "closed" && w.demo.bar.sidebar_open() { let _ = w.demo.handle(.Key("sidebar")) }
+        if w.scene == "icons" || w.scene == "list" || w.scene == "columns" { let _ = w.demo.handle(.Key(w.scene.clone())) }
+        if w.scene == "search" {
+            let _ = w.demo.handle(.Key("search"))
+            let _ = w.demo.handle(.Edit(":search", "Italy"))
+        }
+        if w.scene == "clear" { w.demo.bar.style.tint = 0.0 }
+        if w.scene == "tinted" { w.demo.bar.style.tint = 1.0 }
+        w.scene = ""
+        return w.demo.frame(v, a, 0.0, true)
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.demo.frame(v, a, dt, reduced)
+    w.moving = f.frame.panel.moving
+    f
+}
+
+// Translate committed Quill edits without owning marked text or selection.
+fn text_event(e: quillkit.Event) -> Msg {
+    if e.kind == "key" { return .Input(.Key(e.text.clone())) }
+    .Input(.Edit(e.id.clone(), e.text.clone()))
+}
+
+priv fn Win.receive(mut win: Win, event: marinerkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    let before = win.demo.bar.focus.clone()
+    let action = win.demo.handle(event)
+    let id = win.demo.bar.focus
+    if !(event is .Focus(_)) && !(event is .Blur(_)) && (id != before || action == "focus") {
+        if id == ":search" { fx.focus_field(id) }
+        else if before == ":search" { fx.unfocus() }
+    }
+    if action == "style" {
+        win.saved = win.demo.bar.style
+        win.settings = true
+    }
+    let message = win.demo.bar.take_announcement()
+    if message != "" { fx.announce(message) }
+    if action == "tint" || action == "favorite" || action == "view" {
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Close => win.settings = false,
+        .Discard => {
+            win.demo.bar.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.demo.bar.style = marinerkit.Style {}
+            win.color = bloodkit.Color.hex(win.demo.bar.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.demo.bar.style.literal()); fx.announce("Blood style copied") },
+    }
+}

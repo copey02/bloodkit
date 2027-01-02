@@ -47,17 +47,30 @@ def bundle():
     b64 = PANELS["b64"]
     wasm = b64(OUT / "mariner.wasm")
     code = f'const bytes=Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\n'
-    code += PANELS["renderer"](GLINT / "web")
+    renderer = PANELS["renderer"](GLINT / "web")
+    renderer = swap(renderer, "let shadow = lensShadow(q,u.body.w,p/u.screen.z);",
+                    "let shadow = lensShadow(q,u.body.w,p/u.screen.z)*select(0.42,0.18,u.body.z==0.0);")
+    code += swap(renderer, "unit(shade*255))*(1-a);", "unit(shade*255))*(1-a)*(r===0?.18:.42);")
     ink = (PANELS["VANTAGE"] / "web/ink.js").read_text()
-    ink = swap(ink, '    let text=item.text;', '    g.beginPath();g.rect(b.x,b.y-5,b.w,b.h+10);g.clip();\n    let text=item.text;')
+    ink = swap(ink, '    let text=item.text;', '    g.beginPath();g.rect(b.x-2,b.y-5,b.w+4,b.h+10);g.clip();\n    let text=item.text;')
     ink = swap(ink, '"chevron.forward","sidebar.left"', '"chevron.forward","sidebar.left","sidebar.right"')
     code += swap(ink, "'-apple-system,BlinkMacSystemFont,", "'-apple-system,BlinkMacSystemFont,system-ui,")
-    for name in ("drop", "surface"):
-        code += (GLINT / f"web/{name}.js").read_text() + "\n"
+    code += (GLINT / "web/drop.js").read_text() + "\n"
+    # The wide sidebar samples the wallpaper. Toolbar groups above opaque
+    # paper use the same solid backdrop as Metal, without a second GPU device.
+    surface = (GLINT / "web/surface.js").read_text()
+    grade = surface[surface.index("      const {saturation"):surface.index("      const rgb=")]
+    surface = swap(surface, grade, "")
+    code += swap(surface, "        const {id,radius", """        const profile=item.kind==="plate"?f.grade:f.paper;
+        const {saturation,gain,offset,warmth}=profile;
+        const grade=[saturation,gain,offset,warmth],palette=glintMatrix(profile);
+        const {id,radius""") + "\n"
     for name in ("bridge", "mariner"):
         code += (web / f"{name}.js").read_text() + "\n"
     code += "const createMariner=marinerEngine(bytes);\n"
     css = (GLINT / "web/controls.css").read_text() + (web / "mariner.css").read_text()
+    # Preserve application layout and input, including rich media in host slots.
+    css = swap(css, ".glint canvas,.glint img,", ".mariner>canvas,.mariner>.glint-photo,.mariner-photos>img,")
     (OUT / "Mariner.mjs").write_text(code + "export { createMariner, mountMariner };\n")
     (OUT / "Mariner.css").write_text(css)
     page = swap((web / "index.html").read_text(), "/*STYLE*/", css + (web / "demo.css").read_text())
@@ -65,7 +78,8 @@ def bundle():
     demo = "const images=" + json.dumps(images) + ";\n" + (web / "demo.js").read_text()
     page = swap(page, "/*SCRIPT*/", code + demo)
     for name, mode in (("Mariner.html", "full"), ("Inline.html", "inline")):
-        (OUT / name).write_text(swap(page, "HOST_MODE", mode))
+        output = swap(page, "HOST_HEIGHT", "100dvh" if mode == "full" else "574px")
+        (OUT / name).write_text(swap(output, "HOST_MODE", mode))
         print(OUT / name)
 
 
@@ -74,7 +88,7 @@ def main():
     parser.add_argument("target", choices=["stage", "check", "test", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, PANELS["panel_optics"], ART)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, ART)
         return
     packages(SOURCE)
     if target == "stage":
