@@ -41,13 +41,14 @@ function mountSlider(create, host, {
     return input;
   });
   host.replaceChildren(rail);
-  let pointer=null,rect,rtl,current,request=0,replay=0,last=0,closed=false;
+  let pointer=null,rect,rtl,current,request=0,replay=0,last=0,closed=false,over="";
   function draw(now=performance.now()) {
     if(closed)return;
-    const dt=last?Math.max(0,now-last):0;
+    const dt=last?Math.min(40,Math.max(0,now-last)):0;
     last=Math.max(last,now);
     const f=model.draw(dt*speed(),reduced.matches);
     f.rtl=rtl;
+    if(over&&!f.held){const lens=f[over];lens.w*=1.05;lens.h*=1.05}
     if(rtl){
       f.a.x=f.width-f.a.x;f.b.x=f.width-f.b.x;
       f.start=f.width-f.start;f.end=f.width-f.end;
@@ -63,7 +64,7 @@ function mountSlider(create, host, {
     if(!bubble.hidden){
       const upper=f.active==="high";
       bubble.textContent=format(upper?f.high:f.low,+upper);
-      bubble.style.left=Math.max(42,Math.min(f.width-42,upper?f.b.x:f.a.x))+"px";
+      bubble.style.translate=Math.max(42,Math.min(f.width-42,upper?f.b.x:f.a.x)).toFixed(2)+"px";
     }
     controls.forEach((input,i)=>{
       const value=i?f.high:f.low;
@@ -125,7 +126,18 @@ function mountSlider(create, host, {
     controls[+(current.active==="high")].focus({preventScroll:true});
     rail.setAttribute('data-pointer','');
   };
-  rail.onpointermove=e=>{if(e.pointerId===pointer)send("move",point(e))};
+  // The thumb under a resting mouse grows a little, at once.
+  function hover(e){
+    let next="";
+    if(e?.pointerType==="mouse"&&!e.buttons&&!current.disabled){
+      const box=rail.getBoundingClientRect(),x=(e.clientX-box.left)*current.width/box.width;
+      const near=part=>Math.abs(x-current[part].x)<=Math.max(22,current[part].w/2);
+      next=spec.range&&near("b")&&(!near("a")||Math.abs(x-current.b.x)<Math.abs(x-current.a.x))?"b":near("a")?"a":"";
+    }
+    if(next!==over){over=next;if(!closed)draw()}
+  }
+  rail.onpointermove=e=>{if(e.pointerId===pointer)send("move",point(e));else hover(e)};
+  rail.onpointerleave=()=>hover();
   rail.onpointerup=e=>{
     if(e.pointerId!==pointer)return;
     release();send("up",point(e));
@@ -142,7 +154,8 @@ function mountSlider(create, host, {
   return {
     resize, cancel, draw:()=>draw(), literal:()=>model.literal(),
     get frame(){return current},
-    reset(low,high=0){cancel();send("reset",{x:low,y:high})},
+    // A reset glides. One made with a key lands at once.
+    reset(low,high=0,still=false){cancel();send("reset",{x:low,y:high});if(still){model.draw(1000,true);draw()}},
     replay(){
       if(closed||rail.hidden||current.disabled)return;
       cancel();

@@ -35,6 +35,7 @@ pub struct State {
     pub fine: bool = false
     pub immediate: bool = false
     pub excess: f32 = 0.0
+    moved: bool = false
     origin: f32 = 0.0
     previous: f32 = 0.0
     offset: f32 = 0.0
@@ -112,6 +113,7 @@ priv fn State.begin(mut s: State, r: Rail, p: Point) {
     s.threshold = if p.touch { 8.0 } else { 2.0 }
     s.start_rail = r
     s.held = true
+    s.moved = false
     s.immediate = false
     s.fine = p.fine
     if !grab { let hit = s.spec.at((p.x - r.inset) / r.travel); s.adjust(s.active.clone(), hit) }
@@ -123,7 +125,9 @@ priv fn State.track(mut s: State, r: Rail, p: Point) {
     s.fine = !s.spec.toggle && (p.fine || distance >= 64.0)
     if s.fine { s.offset -= dx * if distance >= 128.0 { 0.95 } else { 0.8 } }
     s.previous = p.x
-    if (p.x - s.origin).abs() >= s.threshold { s.dragging = true }
+    let away = (p.x - s.origin).abs()
+    if away >= s.threshold { s.dragging = true }
+    if away >= 8.0 { s.moved = true }
     if !s.dragging { return }
 
     let raw = p.x + s.offset
@@ -152,7 +156,7 @@ priv fn State.track(mut s: State, r: Rail, p: Point) {
 /// During a gesture, render preview. A true result is a single committed change.
 /// Cancel, a lost pointer or a different layout restores the prior value.
 pub fn State.handle(mut s: State, r: Rail, event: Event) -> bool {
-    if event is .Reset(v) { let next = bounded(s.spec, v); return s.finish(next, true) }
+    if event is .Reset(v) { let next = bounded(s.spec, v); return s.finish(next, false) }
     if s.spec.disabled { return false }
     match event {
         .Down(p) => {
@@ -167,7 +171,9 @@ pub fn State.handle(mut s: State, r: Rail, event: Event) -> bool {
             }
             s.track(r, p)
             if event is .Up(_) && s.spec.toggle {
-                s.preview.low = if s.dragging { s.preview.low.round() } else { 1.0 - s.value.low }
+                // A click that wobbles still flips the switch. A press that slides off above or below does not.
+                let off = p.y < -12.0 || p.y > r.height + 12.0
+                s.preview.low = if s.moved { s.preview.low.round() } else if off { s.value.low } else { 1.0 - s.value.low }
             }
             if event is .Up(_) { return s.finish(s.preview.clone(), false) }
         },

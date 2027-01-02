@@ -4,11 +4,18 @@ Object.assign(icons,{
   clear:'<path d="M3 11a9 9 0 1 1 2 7M3 4v7h7"/>',
   saturation:'<path d="M12 2C9 6 4.7 10.6 4.7 14.7a7.3 7.3 0 0 0 14.6 0C19.3 10.6 15 6 12 2Z"/><path d="M12 10v8.8a4.3 4.3 0 0 0 4.3-4.2c0-1.1-1.7-3.4-4.3-6.5Z" fill="currentColor" stroke="none"/>',
   degrees:'<path d="M8 12.8V5a3 3 0 1 1 6 0v7.8a5.2 5.2 0 1 1-6 0ZM11 10v7m6-12h3m-3 4h2"/><circle cx="11" cy="17" r="1.8" fill="currentColor"/>',
+  trim:'<path d="M8 4H4v16h4M16 4h4v16h-4M8.5 12h7"/>',
+  adjust:'<circle cx="12" cy="12" r="8.5"/><path d="M12 3.5a8.5 8.5 0 0 1 0 17Z" fill="currentColor"/>',
   levels:'<path d="M3 18v-3m3.6 3V9m3.6 9V5m3.6 13v-6m3.6 6V8m3.6 10v-4" stroke-width="2.3"/>'
 });
 const $=id=>document.getElementById(id);
 const demo=$("demo"),art=$("art"),stage=$("stage"),panel=$("panel");
 const make=sliderEngine(bytes);
+// What the last input was. A change made with a key lands at once.
+let keys=false;
+const input=byKey=>{keys=byKey;demo.toggleAttribute("data-keys",byKey)};
+addEventListener("keydown",e=>{if(!/^(Shift|Alt|Meta|Control)$/.test(e.key))input(true)},true);
+addEventListener("pointerdown",()=>input(false),true);
 const initialPhoto=art.src;
 const flat=matchMedia("(prefers-reduced-transparency: reduce)");
 const contrast=matchMedia("(prefers-contrast: more)");
@@ -25,9 +32,9 @@ const definitions=[
   ],
   [{key:"kelvin",label:"Temperature",icon:"degrees",min:3000,max:8000,steps:20,unit:"K",display:Math.round}],
   [{key:"black",other:"white",label:"Levels",icon:"levels",min:0,max:255,steps:255,gap:48,range:true,display:Math.round}],
-  [{key:"start",other:"end",label:"Trim",icon:"levels",min:-30,max:30,range:true,gap:12,unit:"s",display:n=>n.toFixed(2)},
+  [{key:"start",other:"end",label:"Trim",icon:"trim",min:-30,max:30,range:true,gap:12,unit:"s",display:n=>(n<0?"−":"")+Math.abs(n).toFixed(2)},
    {key:"brightness",label:"Brightness",icon:"sun",min:0,max:100,unit:"%",display:Math.round},
-   {key:"enabled",label:"Adjustments",icon:"degrees",toggle:true,display:n=>n>=.5?"On":"Off"}]
+   {key:"enabled",label:"Adjustments",icon:"adjust",toggle:true,display:n=>n>=.5?"On":"Off"}]
 ];
 const ranges=[
   ["thumb","Thumb",16,34,1," pt"],["track","Track",2,14,.5," pt"],
@@ -50,7 +57,8 @@ function adjust(){
   $("matrix").setAttribute("values",[...svg,0,0,0,1,0].join(" "));
 }
 function announce(text){
-  clearTimeout(noticeTimer);$("message").textContent=text;$("message").hidden=false;
+  clearTimeout(noticeTimer);$("message").textContent=text;
+  $("message").toggleAttribute("data-still",keys);$("message").hidden=false;
   noticeTimer=setTimeout(()=>$("message").hidden=true,1800);
 }
 function backend(){
@@ -113,11 +121,11 @@ function bars(canvas,f){
   canvas.style.width=f.travel+"px";
   const g=canvas.getContext("2d"),pitch=w/histogram.length;
   g.clearRect(0,0,w,h);
-  const fill=`rgba(${rgb(f.style.accent).map(n=>Math.round(n*255))},.85)`;
+  const fill=`rgba(${railColor(f.style.accent,dark)},.92)`;
   for(let i=0;i<histogram.length;i++){
     const t=(i+.5)/histogram.length;
     const active=t>=f.low/255&&t<=f.high/255;
-    g.fillStyle=active?fill:dark?"#ffffff4a":"#0c183e3d";
+    g.fillStyle=active?fill:dark?"#ffffff66":"#0c183e66";
     const height=Math.round(histogram[i]*h);
     g.fillRect(Math.round((f.rtl?histogram.length-1-i:i)*pitch),h-height,Math.max(1,Math.round(pitch-scale)),height);
   }
@@ -188,11 +196,12 @@ function makeRow(def){
 const picker=document.querySelector(".proto-picker");
 const highlight=picker.querySelector(".proto-picker-highlight");
 const tabs=[...picker.querySelectorAll(".proto-picker-item:not(.proto-picker-replay)")];
-function moveHighlight(){
+function moveHighlight(still=true){
+  highlight.toggleAttribute("data-still",still);
   const t=tabs[mode];
   highlight.style.width=t.offsetWidth+"px";highlight.style.transform="translateX("+t.offsetLeft+"px)";
 }
-function resize(){
+function resize(tabsToo=true){
   if(!embedded)demo.style.height=innerHeight+"px";
   demo.toggleAttribute("data-short",demo.clientHeight<418);
   const segments=window.viewport?.segments||window.visualViewport?.segments;
@@ -201,13 +210,14 @@ function resize(){
     stage.style.left=pane.x+pane.width/2+"px";
     stage.style.width=Math.min(406,pane.width-32)+"px";
   }else{stage.style.left="";stage.style.width=""}
-  moveHighlight();
+  if(tabsToo)moveHighlight();
   for(const row of rows){row.rect=null;row.control.resize(style)}
   const bottom=demo.getBoundingClientRect().bottom-stage.getBoundingClientRect().top;
   demo.style.setProperty("--panel-bottom",(demo.clientWidth>=1010?14:Math.ceil(bottom)+10)+"px");
 }
 function activate(next){
   if(next<0||next>=tabs.length)return;
+  const still=keys||next===mode;
   for(const r of rows)r.control.close();
   rows=[];stage.replaceChildren();mode=next;
   stage.toggleAttribute("data-ruler",mode===1);
@@ -224,7 +234,7 @@ function activate(next){
     defaults=Object.fromEntries(Object.entries(rows[0].control.frame.style).map(([k,n])=>[k,+n.toFixed(3)]));
     style={...defaults};
   }
-  resize();
+  resize(false);moveHighlight(still);
 }
 function setDark(value){
   dark=value;demo.toggleAttribute("data-dark",dark);
@@ -232,7 +242,7 @@ function setDark(value){
   $("dark").replaceChildren(symbol(dark?"sun":"moon"));redraw();
 }
 function togglePanel(visible){
-  panel.hidden=!visible;
+  panel.toggleAttribute("data-still",keys);panel.hidden=!visible;
   $("tune").setAttribute("aria-expanded",String(visible));
   if(!visible)$("code").hidden=true;
 }
@@ -274,8 +284,8 @@ $("restore").onclick=()=>showPhoto(null);
 $("clear").onclick=()=>{
   for(const r of rows)r.control.cancel();
   Object.assign(edits,original);adjust();
-  for(const r of rows)r.control.reset(original[r.def.key],original[r.def.other]);
-  redraw();announce("Adjustments reset");
+  for(const r of rows)r.control.reset(original[r.def.key],original[r.def.other],keys);
+  announce("Adjustments reset");
 };
 $("reset").onclick=()=>{style={...defaults};$("speed").value="1";sync()};
 $("copy").onclick=async()=>{
@@ -304,7 +314,36 @@ setDark(dark);backend();adjust();
 const initial=Number(new URLSearchParams(location.search).get("v"));
 activate([1,2,3,4].includes(initial)?initial-1:0);controls();
 requestAnimationFrame(()=>requestAnimationFrame(()=>picker.setAttribute("data-ready","")));
-addEventListener("resize",resize);
+// Names for controls without a caption. The first waits, its neighbors do not.
+const tip=$("tip");
+let tipOwner=null,tipTimer,tipEnd=-1e9;
+const caption=el=>el&&el.getAttribute("aria-expanded")!=="true"&&(el.matches(".tool,.proto-picker-replay"))?el.getAttribute("aria-label"):"";
+function hideTip(){
+  clearTimeout(tipTimer);
+  if(!tip.hidden)tipEnd=performance.now();
+  tip.hidden=true;
+}
+function showTip(still){
+  const text=caption(tipOwner),host=demo.getBoundingClientRect(),r=tipOwner?.getBoundingClientRect();
+  if(!text||!r.width)return;
+  tip.textContent=text;tip.toggleAttribute("data-still",still);tip.hidden=false;
+  const x=Math.max(8,Math.min(r.left-host.left+(r.width-tip.offsetWidth)/2,host.width-tip.offsetWidth-8));
+  tip.style.left=x+"px";tip.style.top=r.bottom-host.top+8+"px";
+}
+function aimTip(el,still){
+  if(el===tipOwner)return;
+  hideTip();tipOwner=el;
+  if(!caption(el))return;
+  if(still||performance.now()-tipEnd<300)showTip(true);
+  else tipTimer=setTimeout(()=>showTip(false),500);
+}
+demo.addEventListener("pointermove",e=>{if(e.pointerType==="mouse"&&!e.buttons)aimTip(e.target.closest("button"),false)});
+demo.addEventListener("pointerleave",()=>aimTip(null,false));
+demo.addEventListener("focusin",e=>{if(keys)aimTip(e.target.closest("button"),true)});
+demo.addEventListener("focusout",()=>{if(keys)aimTip(null,true)});
+addEventListener("pointerdown",hideTip,true);
+addEventListener("keydown",e=>{if(["Escape","Enter"," "].includes(e.key))hideTip()},true);
+addEventListener("resize",()=>{hideTip();resize()});
 for(const pref of [contrast,flat])pref.addEventListener("change",redraw);
 document.fonts.ready.then(resize);
 art.decode().then(async()=>{

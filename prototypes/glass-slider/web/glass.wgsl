@@ -56,7 +56,7 @@ fn track(p:vec2f) -> vec4f {
     let tick=mix(left,right,k/u.marks.x);
     let major=i32(k)%5==0;
     let tickD=max(abs(x-tick)-select(.68,1.05,major),abs(y+2.)-select(6.,10.,major));
-    let a=cover(tickD)*select(.54,.84,major);
+    let a=cover(tickD)*select(.64,.88,major);
     let b=stripe(x,y-13.,left,right,max(1.,radius*.5));
     let hue=mix(vec3f(.06,.47,1.),vec3f(1.,.59,.08),saturate(t));
     return vec4f(ink*a+hue*b,a+b);
@@ -66,9 +66,11 @@ fn track(p:vec2f) -> vec4f {
   let start=select(left,u.a.x,u.marks.y>0.);
   let end=select(u.a.x,u.b.x,u.marks.y>0.);
   let filled=stripe(x,y,start,end,radius);
-  let alpha=mix(.37+.13*dark,1.,u.accent.w);
+  let alpha=mix(.55-.05*dark,1.,u.accent.w);
+  // The fill keeps 3:1 against light and dark glass.
+  let mark=mix(u.accent.rgb*.78,mix(u.accent.rgb,vec3f(1),.1),dark);
   let opacity=max(0.,total-filled)*alpha;
-  return vec4f(ink*opacity+u.accent.rgb*filled,opacity+filled);
+  return vec4f(ink*opacity+mark*filled,opacity+filled);
 }
 
 // Capsule distance with a continuous normal, including very narrow range handles.

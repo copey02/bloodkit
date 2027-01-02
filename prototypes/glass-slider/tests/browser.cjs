@@ -165,6 +165,78 @@ async function desktop(browser,gpu){
   console.log((gpu?"WebGPU":"Canvas")+" passed · photo pixels, gestures, capture, levels, keyboard, RTL, replay, styling, drop, histogram and reduced motion");
 }
 
+// Presses, names, transitions and the difference between a click and a key.
+async function feel(browser,gpu){
+  const {page,close}=await open(browser,gpu,{colorScheme:gpu?"light":"dark"});
+  const $=id=>page.locator("#"+id),mouse=page.mouse,key=k=>page.keyboard.press(k);
+  const over=async el=>{const b=await el.boundingBox();await mouse.move(b.x+b.width/2,b.y+b.height/2)};
+  const shift=()=>page.evaluate(()=>highlight.getAnimations().length);
+  assert.equal(await page.locator("[title]").count(),0);
+  await page.waitForSelector(".proto-picker[data-ready]");
+  // The first name waits, its neighbors do not, and a press puts it away.
+  await over($("photos"));await page.waitForTimeout(250);assert(await $("tip").isHidden());
+  await $("tip").waitFor();assert.equal(await $("tip").textContent(),"Choose a photo");
+  await over($("clear"));assert.equal(await $("tip").textContent(),"Reset adjustments");
+  assert(await $("tip").isVisible());
+  await mouse.down();assert(await $("tip").isHidden());
+  // Sliding off a pressed button lets go of it.
+  await page.evaluate(()=>{edits.exposure=1});
+  await mouse.move(300,180);await mouse.up();
+  assert.equal(await page.evaluate(()=>edits.exposure),1);
+  await page.evaluate(()=>{edits.exposure=0});
+  // A mouse moves the picker's highlight. A key places it.
+  await page.getByRole("button",{name:"Range",exact:true}).click();assert(await shift()>0);
+  await key("2");assert.equal(await shift(),0);
+  // Opening the panel can turn around midway.
+  const scale=()=>page.evaluate(()=>+getComputedStyle(panel).opacity);
+  await $("tune").click();await page.waitForTimeout(40);
+  const early=await scale();
+  assert(early>0&&early<1,"the panel eases in from "+early);
+  await page.evaluate(()=>togglePanel(false));
+  assert(await scale()<=1);
+  await page.waitForFunction(()=>getComputedStyle(panel).display==="none");
+  await $("tune").focus();await key("Enter");
+  assert.equal(await scale(),1);assert.equal(await page.evaluate(()=>panel.getAnimations().length),0);
+  await key("Escape");assert(await $("panel").isHidden());
+  // A resting mouse grows the thumb. A wide step glides, its key does not.
+  let {x,y}=await geometry(page);
+  const rest=(await frame(page)).a.w;
+  await mouse.move(x(.5),y);assert((await frame(page)).a.w>rest);
+  await mouse.move(x(.5),y-90);near((await frame(page)).a.w,rest);
+  await page.locator(".glass-slider input").focus();await key("ArrowRight");
+  let f=await frame(page);near(f.a.x,f.inset+.55*f.travel);assert(!f.moving);
+  await key("ArrowLeft");
+  await mouse.move(x(.5),y);await mouse.down();await mouse.move(x(.55)+1,y);
+  const path=await page.evaluate(()=>new Promise(done=>{
+    const seen=[];const step=()=>{const f=rows[0].control.frame;seen.push((f.a.x-f.inset)/f.travel);seen.length<18?requestAnimationFrame(step):done(seen)};step();
+  }));
+  assert(path.every((n,i)=>!i||n>=path[i-1]-1e-4)&&path.at(-1)<.5502,"the step never overshoots");
+  await mouse.up();await idle(page);
+  // Focus is only drawn for a keyboard.
+  const ring=()=>page.evaluate(()=>getComputedStyle(document.activeElement).outlineColor);
+  assert.match(await ring(),/, 0\)|transparent/);
+  await key("ArrowLeft");assert.doesNotMatch(await ring(),/, 0\)|transparent/);
+  // A reset made with the pointer glides, from the keyboard it lands.
+  await key("1");
+  const exposure=page.getByRole("slider",{name:"Exposure",exact:true});
+  await exposure.focus();await key("End");
+  await $("clear").click();
+  assert.equal(await page.evaluate(()=>edits.exposure),0);
+  await idle(page);f=await frame(page);near(f.a.x,f.width/2);
+  await exposure.focus();await key("End");
+  await $("clear").focus();await key("Enter");
+  f=await frame(page);assert(!f.moving);near(f.a.x,f.width/2);
+  // A wobbly click still flips the switch. A press that slides off does not.
+  await key("4");
+  const sw=page.getByRole("switch"),box=await page.locator(".glass-slider").nth(2).boundingBox();
+  const checked=()=>sw.getAttribute("aria-checked");
+  await mouse.move(box.x+40,box.y+24);await mouse.down();await mouse.move(box.x+36,box.y+25);await mouse.up();
+  assert.equal(await checked(),"false");
+  await mouse.move(box.x+12,box.y+24);await mouse.down();await mouse.move(box.x+12,box.y+90);await mouse.up();
+  assert.equal(await checked(),"false");
+  await close();console.log((gpu?"WebGPU":"Canvas")+" feel passed · names, slide-off, mid-flight panel, hover, steps, focus, reset and switch");
+}
+
 async function touch(browser){
   const {page,close}=await open(browser,false,{hasTouch:true,isMobile:true,viewport:{width:390,height:844}},"?v=2");
   const c=await page.context().newCDPSession(page);
@@ -191,6 +263,7 @@ async function touch(browser){
 
 (async()=>{
   const browser=await chromium.launch({channel:"chrome",headless:true});
-  try{await desktop(browser,true);await desktop(browser,false);await touch(browser)}
+  const only=process.argv[2],both=[true,false].filter(gpu=>!only||gpu===(only==="WebGPU"));
+  try{await Promise.all([...both.flatMap(gpu=>[desktop(browser,gpu),feel(browser,gpu)]),touch(browser)])}
   finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

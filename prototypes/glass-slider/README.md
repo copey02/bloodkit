@@ -18,6 +18,8 @@ The build writes full-window Slider.html and compact Inline.html. Both include t
 - **Range** edits black and white points on a histogram of the source. Drag between handles to translate the whole interval.
 - **Trim** adjusts a bipolar interval, brightness and the switch that previews the original photo. The switch has a 54 × 24 pt track on desktop and 64 × 28 pt on touch, inside a 48 pt high interaction region.
 
+Wide steps and a pointer reset glide on a critically damped spring. Keys always land at once. The ends give up to 18 points and settle back. A switch forgives a wobbly click, and a press that slides off above or below it changes nothing. Controls without a caption show their name after 500 ms, and at once for their neighbors or with the keyboard.
+
 Press and drag to expand a white thumb into a lens. Hold Shift or move at least 64 pt vertically away from the track for one-fifth speed. At 128 pt the speed drops to one-twentieth. Use arrows for one increment, Shift with arrows for ten, Home or End for the accessible bounds, and Escape to cancel. Reduced Motion follows the pointer without stretching. The web tuner offers three clarity presets, custom optics, spring timing, accent and **Copy Blood initializer**.
 
 ## Embed in Blood
@@ -68,10 +70,14 @@ cd ../../build/glass-slider/native
 ./bin/bk check
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/Headlands.jpg"
-./bin/bk audit
-./bin/bk audit --stress
+for scene in "" stepped range trim settings \
+  continuous-clear continuous-tinted stepped-clear stepped-tinted range-tinted trim-clear trim-tinted \
+  continuous-held stepped-held range-held trim-held; do
+  BK_LOOK_SCENE="$scene" ./bin/bk audit
+  BK_LOOK_SCENE="$scene" ./bin/bk audit --stress
+done
 ```
 
 The builder reads the shared #122 optics source for WGSL and Metal. Canvas evaluates the bevel, refraction, tint and reflection in JavaScript. The adapters sample the photo and track at displaced coordinates. The spring constants and lens magnification are prototype tuning choices. No Apple runtime behavior was measured for exact parity.
 
-The proof suite compares decoded pixels with the adjustment panel hidden across all clarity presets and checks the exterior of the visible composite. It also compares the active lens against zero refraction, checks idle white, increased contrast, the standalone module, switch and trim input, and simulated viewport segments. The captures directory contains Chrome results. Native hooks are staged only in the disposable bk new app. Apple builds and audits do not establish on-device rendering, haptics or VoiceOver behavior. Mac visual capture is pending screen unlock. The native Duo adapter estimates the fold at the unfolded canvas midpoint.
+The proof suite measures captions (4.5:1) and both halves of each rail (3:1) on real pixels in Light and Dark at every clarity stop. It also compares decoded pixels with the adjustment panel hidden across all clarity presets and checks the exterior of the visible composite. It also compares the active lens against zero refraction, checks idle white, increased contrast, the standalone module, switch and trim input, and simulated viewport segments. The captures directory contains Chrome results. Native hooks are staged only in the disposable bk new app. Apple builds and audits do not establish on-device rendering, haptics or VoiceOver behavior. Mac visual capture is pending screen unlock. The native Duo adapter estimates the fold at the unfolded canvas midpoint.

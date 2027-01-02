@@ -7,6 +7,33 @@ const {PNG}=require("pngjs");
 const out=resolve(__dirname,"../../../build/glass-slider");
 const folder=resolve(__dirname,"../captures");
 mkdirSync(folder,{recursive:true});
+const linear=c=>(c/=255)<=.04045?c/12.92:((c+.055)/1.055)**2.4;
+const light=p=>.2126*linear(p[0])+.7152*linear(p[1])+.0722*linear(p[2]);
+const ratio=(a,b)=>(Math.max(light(a),light(b))+.05)/(Math.min(light(a),light(b))+.05);
+// Every caption against the glass behind it, and both halves of each rail, on real pixels.
+async function legible(page,name){
+  const read=async()=>PNG.sync.read(await page.screenshot());
+  const at=(png,x,y)=>{const i=(Math.round(y)*png.width+Math.round(x))*4;return [...png.data.subarray(i,i+3)]};
+  const {words,ink,rails}=await page.evaluate(()=>({
+    words:[...document.querySelectorAll(".readout,.scale")].map(el=>{const r=el.getBoundingClientRect();return [r.x,r.y,r.width,r.height]}),
+    ink:getComputedStyle(stage).color.match(/\d+/g).map(Number),
+    rails:mode===1?[]:[...document.querySelectorAll(".glass-slider")].map((el,i)=>{
+      const r=el.getBoundingClientRect();return {x:r.x,y:r.y,f:rows[i].control.frame}})
+  }));
+  const shown=await read(),hide=await page.addStyleTag({content:".readout *,.scale *{visibility:hidden}"}),bare=await read();
+  await hide.evaluate(el=>el.remove());
+  let text=99,rail=99;
+  for(const [x,y,w,h] of words)for(let j=0;j<h;j+=2)for(let i=0;i<w;i+=2)text=Math.min(text,ratio(ink,at(bare,x+i,y+j)));
+  for(const {x,y,f} of rails){
+    if(f.width<100)continue;
+    for(let i=f.start+6;i<f.end-6;i+=2){
+      if([f.a.x,f.range?f.b.x:f.a.x,(f.start+f.end)/2].some(n=>Math.abs(i-n)<27))continue;
+      rail=Math.min(rail,ratio(at(shown,x+i,y+24),at(shown,x+i,y+33)));
+    }
+  }
+  if(process.env.PROBE)console.log(name,"text",text.toFixed(2),"rail",rail.toFixed(2));
+  else assert(text>=4.5&&rail>=3,name+" text "+text+" rail "+rail);
+}
 async function proof(browser,backend,scheme){
   const page=await browser.newPage({offline:true,viewport:{width:864,height:564},colorScheme:scheme});
   page.setDefaultTimeout(6500);
@@ -30,12 +57,20 @@ async function proof(browser,backend,scheme){
     await mouse.up();
     await page.waitForFunction(()=>rows.every(r=>!r.control.frame.moving));
   };
+  const settled=()=>page.waitForFunction(()=>!stage.getAnimations({subtree:true}).length&&!picker.getAnimations({subtree:true}).length);
+  // Visit another tab first, so both frames below have the same layers.
+  await page.evaluate(()=>{activate(1);activate(0)});await settled();
   const idle=PNG.sync.read(await shot("idle"));
-  const bounds=await page.locator("#stage").boundingBox();
+  const bounds=await page.locator("#stage").boundingBox(),tabs=await page.locator(".proto-picker").boundingBox();
   let host,regular;
   for(const [i,name] of ["ultra-clear","regular","fully-tinted"].entries()){
     await page.selectOption("#clarity",{index:i},{force:true});
+    for(const n of [1,2,3,0]){
+      await page.evaluate(n=>activate(n),n);
+      await legible(page,[backend,scheme,name,n].join(" "));
+    }
     const box=await hold(0);
+    await settled();
     const frame=PNG.sync.read(await shot(name));
     const k=(Math.round(box.y+24)*frame.width+Math.round(box.x+box.width/2))*4;
     assert(idle.data[k]>249&&idle.data[k+1]>249&&idle.data[k+2]>249);
@@ -43,8 +78,11 @@ async function proof(browser,backend,scheme){
     if(i===1)regular=frame.data;
     for(let y=0;y<frame.height;y++)for(let x=0;x<frame.width;x++){
       if(y>=bounds.y-60&&x>=bounds.x-30&&x<=bounds.x+bounds.width+30)continue;
+      // The picker's moving highlight rasters its captions slightly differently.
+      if(y<tabs.y+tabs.height+40&&x>=tabs.x-30&&x<=tabs.x+tabs.width+30)continue;
       const j=(y*frame.width+x)*4;
-      assert.equal(frame.data.readUInt32LE(j),idle.data.readUInt32LE(j));
+      // Chrome can round a channel by one when it recomposites the filter.
+      for(let c=0;c<3;c++)assert(Math.abs(frame.data[j+c]-idle.data[j+c])<=1,["changed outside the panel at",x,y,frame.data[j+c],idle.data[j+c]].join(" "));
     }
     await page.evaluate(()=>stage.style.visibility="hidden");
     const pixels=PNG.sync.read(await page.screenshot()).data;
@@ -84,6 +122,11 @@ async function proof(browser,backend,scheme){
   await page.evaluate(()=>Promise.all(document.querySelector(".proto-picker").getAnimations({subtree:true}).filter(a=>a.effect.getTiming().iterations!==Infinity).map(a=>a.finished)));
   await shot("tuner");
   await page.evaluate(()=>togglePanel(false));
+  await page.waitForFunction(()=>getComputedStyle(panel).display==="none"&&!demo.getAnimations({subtree:true}).length);
+  await page.locator("#clear").focus();await page.keyboard.press("Shift+Tab");
+  assert(await page.locator("#tip").isVisible());
+  await shot("name");
+  await page.evaluate(()=>document.activeElement.blur());
   await page.emulateMedia({contrast:"more"});
   await page.waitForFunction(()=>contrast.matches);
   const bg=await page.locator("#stage").evaluate(el=>getComputedStyle(el,"::before").backgroundColor);
@@ -128,6 +171,7 @@ async function embed(browser){
   const browser=await chromium.launch({channel:"chrome",headless:true});
   try{
     await embed(browser);
-    for(const backend of ["webgpu","canvas"])for(const scheme of ["light","dark"])await proof(browser,backend,scheme);
+    const only=process.argv[2]?.toLowerCase();
+    await Promise.all(["webgpu","canvas"].filter(b=>!only||b===only).flatMap(b=>["light","dark"].map(s=>proof(browser,b,s))));
   }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

@@ -1,7 +1,8 @@
 namespace dialkit
 
 /// Step an analytic critically damped spring. Retargeting keeps the current velocity.
-/// The thumb follows the pointer directly. Only its lift and elasticity settle.
+/// The thumb follows the pointer directly. Lift, elasticity, wide tick steps
+/// and a reset settle.
 @derive(Copy, Eq)
 struct Spring {
     value: f32 = 0.0
@@ -26,15 +27,16 @@ priv fn Spring.advance(mut v: Spring, goal: f32, omega: f32, seconds: f32) -> bo
     true
 }
 
-@derive(Copy, Eq)
+@derive(Eq)
 pub struct Motion {
     low: Spring = Spring {}
     high: Spring = Spring {}
     end: Spring = Spring {}
     stretch: Spring = Spring {}
     previous: f32 = 0.0
-    switch_x: Spring = Spring {}
-    initialized: bool = false
+    low_x: Spring = Spring {}
+    high_x: Spring = Spring {}
+    rail: Rail = Rail {}
     tracking: bool = false
 }
 
@@ -63,10 +65,10 @@ priv fn thumb(style: Style, x: f32, lift: f32, velocity: f32, limit: f32) -> Len
     Lens { x, w: std.num.min(limit, width), h: height, lift }
 }
 
-/// The extra travel uses the iOS rubber band curve. Keep it inside the
-/// surrounding glass, even if the user drags far outside the window.
-priv fn tension(over: f32, travel: f32) -> f32 {
-    over * 0.55 / (1.0 + 0.55 * over.abs() / travel)
+/// The extra travel uses the iOS rubber band curve. Its limit keeps the thumb
+/// inside the surrounding glass, and every extra point still moves it a little.
+priv fn tension(over: f32) -> f32 {
+    over * 0.55 / (1.0 + 0.55 * over.abs() / 18.0)
 }
 
 /// Call with elapsed milliseconds and stop requesting frames at rest.
@@ -80,9 +82,22 @@ pub fn frame(mut m: Motion, state: State, r: Rail, style: Style, elapsed_ms: f32
     let low = r.x(state.spec, state.preview.low)
     let high = r.x(state.spec, state.preview.high)
     let pos = if state.active is .High { high } else { low }
-    let over = if held { std.num.clamp(tension(state.excess, r.travel), -16.0, 16.0) * s.elasticity } else { 0.0f32 }
+    let over = if held { tension(state.excess) * s.elasticity } else { 0.0f32 }
     let moving = false
-    if reduced || state.immediate || s.response == 0.0 {
+    let snap = reduced || state.immediate || s.response == 0.0
+    // A new layout has no motion. Steps wide enough to see glide to the next tick.
+    let wide = state.spec.steps > 0u32 && r.travel >= 6.0 * state.spec.steps.to_f32()
+    if snap || m.rail != r || (held && !wide) {
+        m.rail = r
+        m.low_x.set(low)
+        m.high_x.set(high)
+    } else {
+        let pace = if held { 85.0 } else { 7100.0 / std.num.max(45.0f32, s.response) }
+        let a = m.low_x.advance(low, pace, dt)
+        let b = state.spec.range && m.high_x.advance(high, pace, dt)
+        moving = a || b
+    }
+    if snap {
         m.low.set(a)
         m.high.set(b)
         m.stretch.set(0.0)
@@ -93,7 +108,7 @@ pub fn frame(mut m: Motion, state: State, r: Rail, style: Style, elapsed_ms: f32
         let left = m.low.advance(a, omega * 1.25, dt)
         let right = m.high.advance(b, omega * 1.25, dt)
         let stretch = m.stretch.advance(std.num.min(1.0f32, speed / 930.0), omega * 1.7, dt)
-        moving = left || right || stretch
+        moving = moving || left || right || stretch
         if held { m.end.set(over) }
         else if m.end.advance(0.0, omega * 0.56, dt) { moving = true }
     }
@@ -106,16 +121,12 @@ pub fn frame(mut m: Motion, state: State, r: Rail, style: Style, elapsed_ms: f32
         let height = if r.width >= 64.0 { 28.0f32 } else { 24.0f32 }
         let lift = m.low.value
         let diameter = height - 4.0 + 11.0 * lift
-        if !m.initialized || reduced || held || state.immediate || s.response == 0.0 {
-            m.switch_x.set(low)
-            m.initialized = true
-        } else if m.switch_x.advance(low, 7100.0 / std.num.max(45.0f32, s.response), dt) { moving = true }
-        let knob = Lens { x: m.switch_x.value, w: diameter + lift * (5.0 + 6.0 * m.stretch.value), h: diameter, lift }
+        let knob = Lens { x: m.low_x.value, w: diameter + lift * (5.0 + 6.0 * m.stretch.value), h: diameter, lift }
         return Frame { low: knob, start: r.inset, end: r.width - r.inset, thickness: height, moving }
     }
     let range = state.spec.range
-    let x = low + left + if range { 0.0 } else { right }
-    let y = high + right
+    let x = m.low_x.value + left + if range { 0.0 } else { right }
+    let y = m.high_x.value + right
     // Squeeze the two glass shapes before the handles would obscure each other.
     let limit = if range { std.num.min(r.width, std.num.max(13.0f32, y - x - 2.0)) } else { r.width }
     Frame {

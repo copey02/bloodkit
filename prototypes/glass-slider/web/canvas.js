@@ -26,14 +26,14 @@ function canvasGlass(canvas) {
     output.clearRect(0,0,canvas.width,canvas.height);
     output.setTransform(scale,0,0,scale,margin*scale,margin*scale);
     const ink=dark?[247,252,255]:[18,31,48];
-    const fill=rgb(s.accent).map(x=>Math.round(x*255)), railAlpha=opaque?1:dark?.5:.37;
+    const fill=rgb(s.accent).map(x=>Math.round(x*255)),mark=railColor(s.accent,dark),railAlpha=opaque?1:dark?.5:.55;
     const from=f.range?a.x:start,to=f.range?b.x:a.x;
     const lo=Math.min(from,to),hi=Math.max(from,to);
     if(ticks>0){
       for(let i=0;i<=ticks;i++){
         const x=start+(end-start)*i/ticks;
         const major=i%5===0, half=major?10:6;
-        output.fillStyle=`rgba(${ink},${major?.84:.54})`;
+        output.fillStyle=`rgba(${ink},${major?.88:.64})`;
         output.fillRect(x-(major?1:.68),cy-2-half,major?2:1.36,2*half);
       }
       const color=output.createLinearGradient(start,0,end,0);
@@ -41,7 +41,7 @@ function canvasGlass(canvas) {
       line(output,start,end,cy+13,Math.max(2,h*.5),color);
     } else {
       line(output,start,end,cy,h,`rgba(${ink},${railAlpha})`);
-      line(output,from,to,cy,h,`rgb(${fill})`);
+      line(output,from,to,cy,h,`rgb(${mark})`);
     }
     if(ticks<0){output.fillStyle="rgb("+ink+")";output.fillRect((start+end)/2-.9,cy-9,1.8,18)}
     function paint({x:cx,w,h:heightPt,lift}) {
@@ -73,13 +73,13 @@ function canvasGlass(canvas) {
           const v=Math.max(0,Math.min(crop.height-1,Math.floor((margin+cy+py)*scale)));
           const offset=(v*crop.width+u)*4;
           const active=px>=lo&&px<=hi;
-          let stripeColor=active?fill:ink;
+          let stripeColor=active?mark:ink;
           let stripe=cap(.5+(h*.5-Math.abs(py))*scale)*(active?1:railAlpha);
           if(ticks>0){
             const k=Math.round((px-start)/(end-start)*ticks);
             const major=k%5===0;
             const local=Math.abs(px-(start+k/ticks*(end-start)));
-            stripe=cap(.5+((major?1.05:.68)-local)*scale)*(major?.84:.54);
+            stripe=cap(.5+((major?1.05:.68)-local)*scale)*(major?.88:.64);
             if(k<0||k>ticks||Math.abs(py+2)>(major?10:6))stripe=0;
             stripeColor=ink;
           } else if(px<Math.min(start,end)||px>Math.max(start,end))stripe=0;

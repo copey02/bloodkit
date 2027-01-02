@@ -39,6 +39,8 @@ pub struct SliderRow {
     pub line: f32 = 22.0
     pub panel_h: f32 = 0.0
     pub padding: f32 = 18.0
+    /// For a switch, the distance from its label to its track.
+    pub lead: f32 = 0.0
 }
 
 fn SliderRow.track_y(row: SliderRow) -> f32 {
@@ -58,6 +60,7 @@ priv struct SliderTrack {
     id: str
     motion: dialkit.Motion = dialkit.Motion {}
     time: f64 = 0.0
+    moving: bool = false
 }
 
 priv fn ui_slider_event(d: UiCanvasDragEv, part: dialkit.Part, start: f32, width: f32, height: f32, touch: bool) -> dialkit.Event {
@@ -110,9 +113,12 @@ priv fn ui_slider_frame(mut rt: UiWindowRuntime, part: GlassSlider, reduced: boo
         if rt.slider_tracks[i].id == part.id { index = i; break }
     }
     if index == rt.slider_tracks.len() { rt.slider_tracks.push(SliderTrack { id: part.id.clone() }) }
-    let elapsed = fmin_f32(32.0, ((rt.last_now_s - rt.slider_tracks[index].time) * 1000.0).to_f32())
+    // The first frame after a rest must not spend the time asleep.
+    let most = if rt.slider_tracks[index].moving { 32.0f32 } else { 16.7f32 }
+    let elapsed = fmin_f32(most, ((rt.last_now_s - rt.slider_tracks[index].time) * 1000.0).to_f32())
     rt.slider_tracks[index].time = rt.last_now_s
     let f = dialkit.frame(mut rt.slider_tracks[index].motion, part.state, part.rail, part.style, elapsed, reduced)
+    rt.slider_tracks[index].moving = f.moving
     if f.moving { rt.motion.moves = true }
     f
 }
@@ -126,7 +132,7 @@ priv fn ui_slider_panel(mut ctx: RenderContext, r: Rect, light: bool, flat: bool
         let bg = if light { Color.hex(0xF2F4F7u32, 1.0) } else { Color.hex(0x111519u32, 1.0) }
         ctx_add_rect(mut ctx, layer, r, bg, radius, 1.0, ctx.palette.border_strong)
     } else {
-        let tint = if light { Color.hex(0xF7FCFFu32, 0.70) } else { Color.hex(0x0C151Fu32, 0.75) }
+        let tint = if light { Color.hex(0xF7FCFFu32, 0.74) } else { Color.hex(0x0C151Fu32, 0.75) }
         ctx_add_frosted_glass(mut ctx, layer, r, radius, tint, 16.0, 1.55)
         let edge = fmax_f32(0.55, 1.0 / fmax_f32(1.0, ctx.scale))
         ctx_add_rect(mut ctx, layer, r, Color.clear(), radius, edge, Color.white(if light { 0.62 } else { 0.27 }))
@@ -159,16 +165,23 @@ priv fn ui_slider_rail(mut ctx: RenderContext, r: Rect, part: GlassSlider, f: di
     ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
 }
 
-priv fn ui_slider_histogram(mut ctx: RenderContext, r: Rect, part: GlassSlider, photo: u32, ink: Color) needs { BkHost } {
+priv fn ui_slider_histogram(mut ctx: RenderContext, r: Rect, part: GlassSlider, photo: u32, ink: Color, light: bool) needs { BkHost } {
     let bins: [f32; 80] = [0.0; 80]
     if photo != 0u32 { BkHost.slider_histogram(ctx.handle, photo, mut bins) }
     let step = part.rail.travel / 80.0
+    // The lens shader paints the rail in the same color.
+    let mark = if light { Color.hex(0u32, 0.92) } else { Color.white(0.92) }
+    let accent = Color.hex(part.style.accent, 0.92)
+    let (own, rest) = if light { (0.78f32, 0.0f32) } else { (0.9f32, 0.1f32) }
+    mark.r = accent.r * own + rest
+    mark.g = accent.g * own + rest
+    mark.b = accent.b * own + rest
     let a = part.state.spec.ratio(part.state.preview.low)
     let b = part.state.spec.ratio(part.state.preview.high)
     for k in 0..80u64 {
         let ratio = (k.to_f32() + 0.5) / 80.0
         let selected = ratio >= a && ratio <= b
-        let color = if selected { Color.hex(part.style.accent, 0.94) } else { color_with_alpha(ink, 0.28) }
+        let color = if selected { mark } else { color_with_alpha(ink, 0.4) }
         let h = fmax_f32(1.0, bins[k] * 48.0)
         let x = r.x + part.rail.inset + step * k.to_f32()
         let bar = Rect.new(x, r.y + 15.0 - h, fmax_f32(1.0, step - 0.85), h)
@@ -213,7 +226,7 @@ priv fn ui_slider_labels(mut ctx: RenderContext, cr: Rect, r: Rect, part: GlassS
         let text = row.captions[i]
         let m = ctx_measure_text(mut ctx, text, mark, 540u32, false)
         let x = r.x + part.rail.inset + gap * i.to_f32() - m.w * 0.5
-        let _ = ctx_add_text_truncated(mut ctx, layer, text, x, rect_bottom(r) + 1.0, m.w + 1.0, mark, 540u32, false, ink, VIBRANCY_NONE)
+        let _ = ctx_add_text_truncated(mut ctx, layer, text, x, rect_bottom(r) + 4.0, m.w + 1.0, mark, 540u32, false, ink, VIBRANCY_NONE)
     }
 }
 
@@ -230,19 +243,29 @@ priv fn ui_draw_slider(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect
         ui_slider_panel(mut ctx, panel, light, flat)
     }
     if part.state.spec.toggle {
-        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, row.label, r.x - 145.0, r.y + 14.0,
-            140.0, 15.0, 590u32, false, ink, VIBRANCY_NONE)
+        let size = fmin_f32(row.font, 21.0)
+        let middle = r.y + r.h * 0.5
+        let left = r.x - row.lead + 5.0
+        if row.symbol != "" {
+            ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, row.symbol, left + size * 0.57, middle, size, 480u32, ink, VIBRANCY_NONE)
+            left += size + 9.0
+        }
+        let label = ctx_measure_text(mut ctx, row.label, size, 590u32, false)
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, row.label, left, middle - label.h * 0.5,
+            fmax_f32(1.0, r.x - left - 8.0), size, 590u32, false, ink, VIBRANCY_NONE)
     } else { ui_slider_labels(mut ctx, cr, r, part, ink) }
-    if row.histogram { ui_slider_histogram(mut ctx, r, part, photo, ink) }
+    if row.histogram { ui_slider_histogram(mut ctx, r, part, photo, ink, light) }
     ui_slider_rail(mut ctx, r, part, f, light, flat)
-    if part.state.held && !part.state.spec.toggle {
+    // The value fades with the lens, so letting go midway never makes it blink.
+    let shown = if ctx_reduce_motion(ctx) { if part.state.held { 1.0f32 } else { 0.0f32 } } else { fmax_f32(f.low.lift, f.high.lift) }
+    if shown > 0.02 && !part.state.spec.toggle {
         let x = if part.state.active is .High { f.high.x } else { f.low.x }
         let width = fmin_f32(r.w, ctx_measure_text(mut ctx, row.readout, 13.0, 590u32, false).w + 26.0)
         let left = r.x + fclamp_f32(x - width * 0.5, 0.0, r.w - width)
-        let pill = Rect.new(left, fmax_f32(cr.y, r.y - row.line - 34.0), width, 28.0)
-        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, Color.hex(0x102031u32, 0.96), 14.0, 0.0, Color.clear())
+        let pill = Rect.new(left, fmax_f32(cr.y, r.y - row.line - 34.0 + 5.0 * (1.0 - shown)), width, 28.0)
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, Color.hex(0x102031u32, 0.96 * shown), 14.0, 0.0, Color.clear())
         let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, row.readout, pill.x + 13.0, pill.y + 6.0,
-            width - 23.0, 13.0, 590u32, false, Color.white(1.0), VIBRANCY_NONE)
+            width - 23.0, 13.0, 590u32, false, Color.white(shown), VIBRANCY_NONE)
     }
     ctx_pop_decorative(mut ctx)
 }

@@ -1,6 +1,8 @@
 // The canvas extends beyond the rail so lifting and dragging past an end cannot clip the lens.
 const margin = 24;
 const rgb = color => [(color>>16)/255, ((color>>8)&255)/255, (color&255)/255];
+// The fill keeps 3:1 against light and dark glass.
+const railColor = (accent,dark) => rgb(accent).map(c=>Math.round(255*(dark?c+(1-c)*.1:c*.78)));
 function sizeSurface(canvas, f, scale) {
   const width=f.width+margin*2, height=f.height+margin*2;
   const w=Math.round(width*scale), h=Math.round(height*scale);

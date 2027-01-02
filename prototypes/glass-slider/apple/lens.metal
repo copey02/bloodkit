@@ -17,7 +17,7 @@ static float4 sliderTrack(UIVertexOut in, float2 p) {
         bool major = int(k) % 5 == 0;
         float dx = abs(p.x - mix(left, right, k / steps)) - (major ? 1.05 : 0.68);
         float dy = abs(p.y + 2.0) - (major ? 10.0 : 6.0);
-        float a = saturate(0.5 - max(dx, dy) * scale) * (major ? 0.84 : 0.54);
+        float a = saturate(0.5 - max(dx, dy) * scale) * (major ? 0.88 : 0.64);
         float b = sliderStripe(p - float2(0.0, 13.0), left, right, max(1.0, radius * 0.5), scale);
         float3 hue = mix(float3(0.06, 0.47, 1.0), float3(1.0, 0.59, 0.08), saturate(t));
         return float4(ink * a + hue * b, a + b);
@@ -27,9 +27,11 @@ static float4 sliderTrack(UIVertexOut in, float2 p) {
     float total = sliderStripe(p, left, right, radius, scale);
     float filled = sliderStripe(p, range ? in.params3.x : left,
                                 range ? in.fillColorBottom.x : in.params3.x, radius, scale);
-    float alpha = in.params1.z > 0.5 ? 1.0 : 0.37 + 0.13 * dark;
+    float alpha = in.params1.z > 0.5 ? 1.0 : 0.55 - 0.05 * dark;
+    // The fill keeps 3:1 against light and dark glass.
+    float3 mark = mix(in.fillColor.rgb * 0.78, mix(in.fillColor.rgb, float3(1.0), 0.1), dark);
     float rest = max(0.0, total - filled) * alpha;
-    return float4(ink * rest + in.fillColor.rgb * filled, rest + filled);
+    return float4(ink * rest + mark * filled, rest + filled);
 }
 
 static float3 sliderSurface(float2 p, float2 size) {
