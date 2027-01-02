@@ -1,0 +1,136 @@
+namespace chordkit
+
+pub struct Studio {
+    pub overlay: glasscontrols.Frame = glasscontrols.Frame {}
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    pub window: contextmenu.Box = contextmenu.Box {}
+    active: bool = true
+    light: bool = false
+    clarity: u64 = 1u64
+    placement: str = "Default"
+    previous: str = "Default"
+    hidden: str = ""
+    hot: str = ""
+    down: str = ""
+    menu: bool = false
+    grid: bool = false
+    pub filter: bool = false
+    pub query: str = ""
+    sidebar: bool = false
+    folder: str = "Projects"
+    last: str = "Recents"
+    offset: u64 = 0u64
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn layout_name(i: u64) -> str {
+    match i {
+        0u64 => "Left Half", 1u64 => "Right Half", 2u64 => "Fill", 3u64 => "Center",
+        4u64 => "Top Left", 5u64 => "Top Right", 6u64 => "Bottom Left", 7u64 => "Bottom Right",
+        _ => "Return to Previous Size",
+    }
+}
+
+fn is_layout(id: str) -> bool {
+    for i in 0u64..9u64 { if layout_name(i) == id { return true } }
+    false
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.notice = ""
+    if id == "zoom" { d.active = true; d.menu = true; return }
+    d.menu = false; d.hot = ""
+    if is_layout(id) {
+        let next = if id == layout_name(8u64) { d.previous.clone() } else { id.clone() }
+        if next != d.placement {
+            d.previous = d.placement.clone()
+            d.placement = next.clone()
+        }
+        d.notice = d.placement.clone()
+        return
+    }
+    match id {
+        "active" => d.active = !d.active,
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "close" | "mini" => d.hidden = id.clone(),
+        "restore" => { d.hidden = ""; d.active = true },
+        "view" => { d.grid = !d.grid; d.offset = 0u64 },
+        "sidebar" => d.sidebar = !d.sidebar,
+        "search" => { d.filter = !d.filter; d.query = ""; d.sidebar = false; d.offset = 0u64 },
+        "share" => d.notice = "Share preview · ${d.folder}",
+        "next" | "down" => { if d.offset < 9u64 { d.offset += 1u64 } },
+        "prev" | "up" => { if d.offset > 0u64 { d.offset -= 1u64 } },
+        "back" | "forward" => {
+            let tmp = d.folder.clone()
+            d.folder = d.last.clone(); d.last = tmp
+            d.offset = 0u64
+        },
+        "escape" | "" | ":search" => {},
+        _ => {
+            d.last = d.folder.clone(); d.folder = id.clone()
+            d.offset = 0u64; d.sidebar = false; d.active = true
+        },
+    }
+}
+
+fn Studio.hover(mut d: Studio, id: str) {
+    if id == "zoom" && d.active { d.menu = true }
+    d.hot = id.clone()
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Key(id) => { if id == "escape" || id == "up" || id == "down" { d.press(id) } },
+        .Activate(id) => d.press(id),
+        .Filter(q) => { d.query = q.clone(); d.offset = 0u64 },
+        .Focus(id) => d.hover(id),
+        .Scroll(next) => { if !d.menu { d.press(if next { "next" } else { "prev" }) } },
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in d.targets.view_of() {
+                if t.box.contains(p) {
+                    id = t.id.clone()
+                    if id == "zoom" {
+                        let dx = p.x - t.box.x
+                        if dx < 23.0 { id = "close" } else if dx < 46.0 { id = "mini" }
+                    }
+                    break
+                }
+            }
+            match phase {
+                .Down | .Hold => d.down = id.clone(),
+                .Hover => d.hover(id),
+                .Up => { if d.down == id { d.press(id) }; d.down = "" },
+                .Cancel => d.down = "",
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.hot = ""; d.menu = false },
+        _ => {},
+    }
+}
+
+pub fn Studio.description(d: Studio) -> str { "Cascade window, ${d.folder}, ${d.placement}" }
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.6 } else { 5.0 },
+        tint: match d.clarity { 0u64 => 0.16, 1u64 => 0.35, _ => 0.8 } }
+}
+
+test "Restore swaps the two most recent placements" {
+    let d = Studio {}
+    d.press("Left Half"); d.press("Bottom Right")
+    d.press(layout_name(8u64))
+    assert(d.placement == "Left Half")
+    d.press(layout_name(8u64))
+    assert(d.placement == "Bottom Right")
+}
+
+test "inactive window ignores green hover until activation" {
+    let d = Studio {}
+    d.press("active"); d.hover("zoom")
+    assert(!d.menu)
+    d.press("zoom")
+    assert(d.active && d.menu)
+}
