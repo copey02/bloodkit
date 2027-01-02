@@ -1,0 +1,385 @@
+namespace chordkit
+
+/// A sample window. Minimized windows keep their app but leave every Space.
+struct Pane {
+    id: u64
+    app: u64
+    title: str
+    space: u64
+    minimized: bool = false
+}
+
+/// Where a window was last drawn, so it can glide to its next place.
+@derive(Copy)
+struct Seat { id: u64, box: contextmenu.Box, away: bool = false }
+
+pub struct Studio {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    pub mode: u64 = 0u64
+    panes: Vec<Pane> = Vec.new()
+    spaces: Vec<u64> = Vec.new()
+    space: u64 = 1u64
+    chosen: u64 = NONE
+    /// The window in the middle of the card deck and the tablet stage.
+    lead: u64 = NONE
+    app: u64 = 0u64
+    quit: Vec<u64> = Vec.new()
+    hidden: Vec<u64> = Vec.new()
+    light: bool = false
+    clarity: u64 = 1u64
+    hot: str = ""
+    keyed: bool = false
+    down: str = ""
+    origin: contextmenu.Point = contextmenu.Point {}
+    drag: contextmenu.Point = contextmenu.Point {}
+    dragging: bool = false
+    deck: bool = false
+    touch: bool = false
+    shown: f32 = 0.0
+    moving: bool = false
+    time: f64 = -1.0
+    size: contextmenu.Point = contextmenu.Point {}
+    seats: Vec<Seat> = Vec.new()
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+const NONE: u64 = 999u64
+const MOST: u64 = 6u64
+const HALO: u64 = 500u64
+
+fn app_name(i: u64) -> str {
+    match i { 0u64 => "Finder", 1u64 => "Safari", 2u64 => "Notes", 3u64 => "Aperture", 4u64 => "BloodTerm", 5u64 => "Messages", _ => "Calendar" }
+}
+
+/// Spaces 1 to 3 ship with the demo. Added ones continue the Desktop count.
+fn space_name(id: u64) -> str {
+    match id { 1u64 | 2u64 => "Desktop ${id}", 3u64 => "Studio", _ => "Desktop ${id - 1u64}" }
+}
+
+pub fn Studio.new() -> Studio {
+    let d = Studio { spaces: [1u64, 2u64, 3u64] }
+    let rows: [(u64, str, u64); 16] = [
+        (0u64, "Projects", 1u64), (1u64, "Tide Tables", 1u64), (2u64, "Field Notes", 1u64),
+        (3u64, "Last Light", 1u64), (4u64, "blood test", 1u64), (1u64, "Coast Guide", 2u64),
+        (2u64, "Packing List", 2u64), (3u64, "Lighthouse", 3u64), (0u64, "Exports", 3u64),
+        (4u64, "blood build", 3u64), (0u64, "Downloads", 0u64), (1u64, "Reading List", 0u64),
+        (3u64, "Canyon Road", 0u64), (2u64, "Ideas", 0u64), (4u64, "Old Session", 0u64), (0u64, "Archive", 0u64)]
+    for i in 0u64..16u64 {
+        let (app, title, space) = rows[i].clone()
+        d.panes.push(Pane { id: i, app, title: title.clone(), space, minimized: space == 0u64 })
+    }
+    d
+}
+
+fn number(id: str, prefix: str) -> u64 {
+    if !id.starts_with(prefix) { return NONE }
+    std.num.parse_u64(id[prefix.len()..id.len()]) ?? NONE
+}
+
+fn Studio.index(d: Studio, id: u64) -> u64 {
+    for i in 0u64..d.panes.len() { if d.panes[i].id == id { return i } }
+    NONE
+}
+
+fn Studio.title(d: Studio, id: u64) -> str {
+    let i = d.index(id)
+    if i == NONE { "" } else { d.panes[i].title.clone() }
+}
+
+fn Studio.place(d: Studio) -> u64 {
+    for i in 0u64..d.spaces.len() { if d.spaces[i] == d.space { return i } }
+    0u64
+}
+
+fn Studio.running(d: Studio) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..7u64 { if !d.quit.contains(i) { out.push(i) } }
+    out
+}
+
+/// The open windows of a Space, leaving out quit and hidden apps.
+fn Studio.within(d: Studio, space: u64) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    for w in d.panes.view_of() {
+        if w.space == space && !w.minimized && !d.quit.contains(w.app) && !d.hidden.contains(w.app) { out.push(w.id) }
+    }
+    out
+}
+
+fn Studio.owned(d: Studio, app: u64, minimized: bool) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    if d.quit.contains(app) { return out }
+    for w in d.panes.view_of() { if w.app == app && w.minimized == minimized { out.push(w.id) } }
+    out
+}
+
+fn Studio.stage(d: Studio) -> Vec<u64> {
+    if d.mode == 2u64 { d.owned(d.app, false) } else { d.within(d.space) }
+}
+
+/// Bring the lead window to the front of the list and keep the rest in order.
+fn Studio.fan(d: Studio) -> Vec<u64> {
+    let all = d.stage()
+    let n = all.len()
+    let at = 0u64
+    for i in 0u64..n { if all[i] == d.lead { at = i; break } }
+    let out: Vec<u64> = Vec.new()
+    for i in 0u64..n { out.push(all[(at + i) % n]) }
+    out
+}
+
+fn Studio.step(mut d: Studio, forward: bool) {
+    let all = d.fan()
+    let n = all.len()
+    if n == 0u64 { return }
+    d.lead = if forward { all[1u64 % n] } else { all[n - 1u64] }
+    d.chosen = NONE
+}
+
+fn Studio.say(mut d: Studio, text: str) { d.notice = text.clone(); d.shown = 0.0 }
+
+fn Studio.send(mut d: Studio, id: u64, space: u64) {
+    let i = d.index(id)
+    if i == NONE { return }
+    d.chosen = NONE
+    if d.panes[i].space == space { d.say("${d.title(id)} is already on ${space_name(space)}"); return }
+    d.panes[i].space = space
+    d.say("Moved ${d.title(id)} to ${space_name(space)}")
+}
+
+fn Studio.unhide(mut d: Studio, app: u64) {
+    for i in 0u64..d.hidden.len() {
+        if d.hidden[i] == app { let _ = d.hidden.try_remove(i); return }
+    }
+}
+
+/// Show an app's windows, bringing it back if it was hidden.
+fn Studio.open(mut d: Studio, app: u64) {
+    d.notice = ""
+    d.app = app
+    d.unhide(app)
+    d.mode = 2u64
+    d.chosen = NONE
+    d.lead = NONE
+}
+
+fn Studio.cycle(mut d: Studio, forward: bool) {
+    let all = d.running()
+    let n = all.len()
+    let at = 0u64
+    for i in 0u64..n { if all[i] == d.app { at = i; break } }
+    for _ in 0u64..n {
+        at = if forward { (at + 1u64) % n } else { (at + n - 1u64) % n }
+        // Messages and Calendar have no windows to spread.
+        if d.mode == 1u64 || all[at] < 5u64 { break }
+    }
+    if d.mode == 2u64 { d.open(all[at]) } else { d.app = all[at] }
+}
+
+fn Studio.close(mut d: Studio, id: u64) {
+    let at = 0u64
+    for i in 0u64..d.spaces.len() { if d.spaces[i] == id { at = i } }
+    if at == 0u64 || id < 4u64 { return }
+    let next = d.spaces[at - 1u64]
+    for i in 0u64..d.panes.len() { if d.panes[i].space == id { d.panes[i].space = next } }
+    let _ = d.spaces.try_remove(at)
+    if d.space == id { d.space = next }
+    d.say("Closed ${space_name(id)}")
+}
+
+fn Studio.add(mut d: Studio) {
+    if d.spaces.len() >= MOST { return }
+    let id = 4u64
+    while d.spaces.contains(id) { id += 1u64 }
+    d.spaces.push(id)
+    d.say("Added ${space_name(id)}")
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.notice = ""
+    let pane = number(id, "win")
+    if pane != NONE {
+        // A screen reader can press a window that has just left this Space.
+        if !d.stage().contains(pane) { return }
+        if d.chosen == pane { d.chosen = NONE; d.lead = pane; d.say("${d.title(pane)} is in front"); return }
+        if d.deck && d.fan()[0u64] != pane { d.lead = pane; d.chosen = NONE; return }
+        d.chosen = pane
+        return
+    }
+    let space = number(id, "space")
+    if space != NONE {
+        if d.chosen != NONE { let w = d.chosen; d.send(w, space) } else { d.space = space; d.lead = NONE }
+        return
+    }
+    let app = number(id, "app")
+    if app != NONE {
+        if d.app == app { d.open(app) } else { d.app = app }
+        return
+    }
+    let mode = number(id, "mode")
+    if mode != NONE {
+        if mode == 2u64 { let next = if d.app > 4u64 || d.quit.contains(d.app) { 0u64 } else { d.app }; d.open(next) }
+        d.mode = mode; d.chosen = NONE; d.lead = NONE; d.hot = ""
+        return
+    }
+    let small = number(id, "mini")
+    if small != NONE {
+        let i = d.index(small)
+        if i == NONE || !d.panes[i].minimized { return }
+        d.panes[i].minimized = false; d.panes[i].space = d.space; d.lead = small
+        d.say("Restored ${d.title(small)}")
+        return
+    }
+    let shut = number(id, "close")
+    if shut != NONE { d.close(shut); return }
+    match id {
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "add" => d.add(),
+        "nextapp" => d.cycle(true),
+        "prevapp" => d.cycle(false),
+        "next" => d.step(true),
+        "prev" => d.step(false),
+        "hide" => {
+            if d.hidden.contains(d.app) { let app = d.app; d.unhide(app); d.say("${app_name(app)} is showing") }
+            else { d.hidden.push(d.app); d.say("${app_name(d.app)} is hidden") }
+        },
+        "quit" => {
+            if d.app == 0u64 { d.say("Finder stays open"); return }
+            let gone = d.app
+            d.cycle(true)
+            d.quit.push(gone); d.unhide(gone)
+            d.say("Quit ${app_name(gone)}")
+        },
+        "reopen" => {
+            let n = d.quit.len()
+            if n == 0u64 { return }
+            d.app = d.quit[n - 1u64]
+            let _ = d.quit.try_remove(n - 1u64)
+            d.say("Reopened ${app_name(d.app)}")
+        },
+        "escape" => { if d.chosen != NONE { d.chosen = NONE } else { d.mode = 0u64; d.lead = NONE; d.hot = "" } },
+        _ => {},
+    }
+}
+
+fn Studio.key(mut d: Studio, k: str) {
+    d.keyed = true
+    if k == "escape" { d.press(k); return }
+    if d.mode == 1u64 {
+        match k {
+            "q" => d.press("quit"), "h" => d.press("hide"), "enter" | "space" => { let app = d.app; d.open(app) },
+            "left" | "up" | "backtab" => d.cycle(false), "right" | "down" | "tab" => d.cycle(true), _ => {},
+        }
+        return
+    }
+    if k == "enter" || k == "space" { let id = d.hot.clone(); d.press(id); return }
+    if d.mode == 2u64 && (k == "up" || k == "down") { d.press(if k == "up" { "prevapp" } else { "nextapp" }); return }
+    let back = k == "left" || k == "up" || k == "backtab"
+    if !back && k != "right" && k != "down" && k != "tab" { return }
+    if d.deck && k != "tab" && k != "backtab" {
+        d.step(!back)
+        let all = d.fan()
+        if all.len() > 0u64 { d.hot = "win${all[0u64]}" }
+        return
+    }
+    let ids: Vec<str> = Vec.new()
+    for t in d.targets.view_of() {
+        if k == "tab" || k == "backtab" || t.id.starts_with("win") { ids.push(t.id.clone()) }
+    }
+    let n = ids.len()
+    if n == 0u64 { return }
+    let at = if back { 0u64 } else { n - 1u64 }
+    for i in 0u64..n { if ids[i] == d.hot { at = i; break } }
+    d.hot = ids[if back { (at + n - 1u64) % n } else { (at + 1u64) % n }].clone()
+}
+
+fn Studio.under(d: Studio, p: contextmenu.Point) -> str {
+    for t in d.targets.view_of() { if t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+fn Studio.hover(mut d: Studio, id: str) {
+    d.keyed = false
+    d.hot = id.clone()
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Activate(id) => d.press(id),
+        .Focus(id) => { d.hot = id.clone(); d.keyed = id != "" },
+        .Key(k) => d.key(k),
+        .Type(k) => d.key(k),
+        .Scroll(next) => {
+            if d.mode == 1u64 { d.cycle(next) } else if d.deck { d.step(next) }
+        },
+        .Pointer(phase, p) => {
+            let id = d.under(p)
+            match phase {
+                .Down | .Hold => { d.hover(id); d.down = id.clone(); d.origin = p; d.drag = p; d.dragging = false },
+                .Hover => {
+                    d.hover(id)
+                    // The pointer moves the selection, as it does on a Mac.
+                    let app = number(id, "app")
+                    if d.mode == 1u64 && app != NONE { d.app = app }
+                },
+                .Move => {
+                    d.drag = p
+                    let dx = std.f32.abs(p.x - d.origin.x)
+                    let dy = std.f32.abs(p.y - d.origin.y)
+                    if d.mode == 0u64 && d.down.starts_with("win") && (if d.deck { dy > 18.0 && dy > dx } else { dx + dy > 9.0 }) { d.dragging = true }
+                    if d.dragging { d.hot = id.clone() }
+                },
+                .Up => {
+                    let dx = p.x - d.origin.x
+                    let held = number(d.down, "win")
+                    let space = number(id, "space")
+                    if d.dragging {
+                        d.notice = ""
+                        if space != NONE { d.send(held, space) }
+                    } else if d.deck && std.f32.abs(dx) > 34.0 && (held != NONE || d.down == "") { d.step(dx < 0.0) }
+                    else if id != "" && id == d.down { d.press(id) }
+                    d.down = ""; d.dragging = false
+                    if d.touch { d.hot = "" }
+                },
+                .Cancel => { d.down = ""; d.dragging = false },
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.dragging = false; d.hot = ""; d.time = -1.0 },
+        _ => {},
+    }
+}
+
+fn plural(n: u64, one: str) -> str { if n == 1u64 { "1 ${one}" } else { "${n} ${one}s" } }
+
+/// One line on what the screen shows or is waiting for.
+pub fn Studio.status(d: Studio) -> str {
+    if d.notice != "" { return d.notice.clone() }
+    match d.mode {
+        0u64 => if d.chosen != NONE { "Choose a Space for ${d.title(d.chosen)}" } else { "${plural(d.within(d.space).len(), "window")} on ${space_name(d.space)}" },
+        1u64 => if d.hidden.contains(d.app) { "${app_name(d.app)} is hidden" } else { "${app_name(d.app)}, ${plural(d.owned(d.app, false).len(), "window")}" },
+        _ => "${d.owned(d.app, false).len()} open, ${d.owned(d.app, true).len()} minimized",
+    }
+}
+
+pub fn Studio.description(d: Studio) -> str {
+    let name = match d.mode { 0u64 => "Mission Control", 1u64 => "App Switcher", _ => "${app_name(d.app)} windows" }
+    "${name}. ${d.status()}"
+}
+
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.4 } else { 5.5 },
+        tint: match d.clarity { 0u64 => 0.13, 1u64 => 0.32, _ => 0.82 } }
+}
+
+pub fn Studio.scene(mut d: Studio, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    if name.contains("switcher") { d.press("mode1"); d.app = 3u64 }
+    if name.contains("windows") { d.press("mode2") }
+    if name.contains("full") { for _ in 0u64..3u64 { d.add() }; d.notice = "" }
+    if name.contains("chosen") { d.chosen = 1u64 }
+    if name.contains("empty") { d.add(); d.space = 4u64; d.notice = "" }
+}

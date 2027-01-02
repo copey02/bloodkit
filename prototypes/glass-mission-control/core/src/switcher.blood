@@ -1,0 +1,107 @@
+namespace chordkit
+
+fn Studio.badge(d: Studio, mut s: Scene, n: u64, x: f32, y: f32, color: u32) {
+    if n == 0u64 { return }
+    let r = box(x - 10.0, y - 10.0, 20.0, 20.0)
+    s.fill(inset(r, -1.2, -1.2), 11.2, if d.light { 0xFFFFFFu32 } else { 0x101B2Bu32 }, 1.0)
+    s.fill(r, 10.0, color, 1.0)
+    s.label("${n}", r, 12.0, 720u32, "center")
+}
+
+/// A short last row sits in the middle.
+fn slot(i: u64, n: u64, cols: u64, cell: f32, x: f32, y: f32) -> contextmenu.Box {
+    let line = i / cols
+    let count = std.num.min(cols, n - line * cols)
+    box(x + (i % cols).to_f32() * cell + (cols - count).to_f32() * cell * 0.5, y + line.to_f32() * cell, cell, cell)
+}
+
+fn Studio.switcher(d: Studio, mut s: Scene, mut next: Vec<Seat>, b: contextmenu.Box, amount: f32) {
+    let all = d.running()
+    let n = all.len()
+    let foot = 48.0f32
+    let cols = if (b.w - 24.0) / n.to_f32() >= 62.0 { n } else { std.num.max(1u64, std.num.min((n + 1u64) / 2u64, ((b.w - 24.0) / 48.0).to_u64())) }
+    let rows = (n + cols - 1u64) / cols
+    let name = if b.h - 18.0 - foot - rows.to_f32() * 46.0 >= 32.0 { 32.0f32 } else { 0.0f32 }
+    let cell = std.num.min(104.0f32, std.num.min((b.w - 24.0) / cols.to_f32(), (b.h - 18.0 - foot - name) / rows.to_f32()))
+    let w = std.num.min(b.w, std.num.max(cell * cols.to_f32() + 24.0, 300.0))
+    let h = cell * rows.to_f32() + name + foot + 18.0
+    let p = box(b.x + (b.w - w) * 0.5, b.y + (b.h - h) * 0.5, w, h)
+    d.plate(mut s, "switcher", p, 32.0)
+    let left = p.x + (w - cell * cols.to_f32()) * 0.5
+    let rad = cell * 0.35
+    for i in 0u64..n {
+        let app = all[i]
+        let r = slot(i, n, cols, cell, left, p.y + 10.0)
+        if app == d.app {
+            // The halo keeps the icon's corner plus its own margin.
+            let halo = d.glide(mut next, HALO, inset(r, cell * 0.045, cell * 0.045), amount)
+            s.frame.lenses.push(glasscontrols.Lens { id: "halo", kind: "cell", box: halo, radius: rad * 0.48 + cell * 0.105 })
+            s.fill(halo, rad * 0.48 + cell * 0.105, d.fg(), 0.15)
+            s.ring(halo, rad * 0.48 + cell * 0.105, 2u32, d.fg())
+        }
+    }
+    for i in 0u64..n {
+        let app = all[i]
+        let r = slot(i, n, cols, cell, left, p.y + 10.0)
+        let cx = r.x + cell * 0.5
+        let cy = r.y + cell * 0.5
+        let dim = d.hidden.contains(app)
+        let wins = d.owned(app, false).len()
+        d.emblem(mut s, app, cx, cy, rad, if dim { 0.45 } else { 1.0 })
+        let note = if app == 5u64 { 3u64 } else if app == 6u64 { 1u64 } else { 0u64 }
+        d.badge(mut s, note, cx + rad * 0.94, cy - rad * 0.94, 0xCF1426u32)
+        if cell >= 60.0 { d.badge(mut s, wins, cx + rad * 0.94, cy + rad * 0.94, 0x3F4D60u32) }
+        let extra = if note > 0u64 { ", ${plural(note, "notification")}" } else if dim { ", hidden" } else { "" }
+        s.hit("app${app}", "${app_name(app)}, ${plural(wins, "window")}${extra}", r, "button", Status { selected: app == d.app })
+    }
+    let y = p.y + 10.0 + cell * rows.to_f32()
+    if name > 0.0 { s.label(app_name(d.app), box(p.x + 12.0, y, w - 24.0, name), 17.0, 680u32, "center", d.fg()) }
+    let back = d.quit.len() > 0u64
+    let k = if back { 3.0f32 } else { 2.0f32 }
+    let bw = std.num.min(124.0f32, (w - 16.0) / k)
+    let x = p.x + (w - bw * k) * 0.5
+    let hidden = d.hidden.contains(d.app)
+    for i in 0u64..k.to_u64() {
+        let r = box(x + i.to_f32() * bw, p.bottom() - foot - 2.0, bw, 44.0)
+        let (id, text, keys) = match i { 0u64 => ("hide", if hidden { "Show" } else { "Hide" }, " ⌘H"), 1u64 => ("quit", "Quit", " ⌘Q"), _ => ("reopen", "Reopen", "") }
+        s.fill(inset(r, 3.0, 5.0), 17.0, d.fg(), if d.light { 0.08 } else { 0.11 })
+        s.label(if bw >= 84.0 { "${text}${keys}" } else { text.clone() }, r, if bw < 64.0 { 11.5 } else { 13.5 }, 620u32, "center", d.fg())
+        d.target(mut s, id, if i == 2u64 { "Reopen the last app you quit" } else { "${text} ${app_name(d.app)}" }, r, 17.0)
+    }
+}
+
+/// App name with arrows to walk the other running apps.
+fn Studio.banner(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    let w = std.num.min(b.w, 296.0f32)
+    let p = box(b.x + (b.w - w) * 0.5, b.y, w, b.h)
+    d.plate(mut s, "banner", p, 25.0)
+    let l = box(p.x + 3.0, p.y + 3.0, 44.0, 44.0)
+    let r = box(p.right() - 47.0, p.y + 3.0, 44.0, 44.0)
+    s.icon("chevron.backward", l.x + 22.0, l.y + 22.0, 15.0, d.fg())
+    s.icon("chevron.forward", r.x + 22.0, r.y + 22.0, 15.0, d.fg())
+    d.target(mut s, "prevapp", "Previous app", l, 22.0)
+    d.target(mut s, "nextapp", "Next app", r, 22.0)
+    let text = app_name(d.app)
+    let tw = std.num.min(w - 128.0, text.len().to_f32() * 10.0 + 4.0)
+    let x = p.x + (w - tw - 36.0) * 0.5
+    d.emblem(mut s, d.app, x + 14.0, p.y + 25.0, 14.0)
+    s.label(text, box(x + 36.0, p.y, tw, b.h), 17.0, 680u32, "left", d.fg())
+}
+
+/// Minimized windows of this app. The shelf is only as wide as they need.
+fn Studio.shelf(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    let ids = d.owned(d.app, true)
+    let n = std.num.min(ids.len(), ((b.w - 20.0) / 76.0).to_u64())
+    if n == 0u64 { return }
+    let cell = std.num.min((b.w - 20.0) / n.to_f32(), (b.h - 38.0) * 1.5 + 22.0)
+    let w = cell * n.to_f32() + 20.0
+    let p = box(b.x + (b.w - w) * 0.5, b.y, w, b.h)
+    d.plate(mut s, "shelf", p, 24.0)
+    for i in 0u64..n {
+        let id = ids[i]
+        let r = box(p.x + 10.0 + i.to_f32() * cell, p.y + 6.0, cell, b.h - 12.0)
+        d.target(mut s, "mini${id}", "Restore ${d.title(id)}", r, 16.0)
+        d.window(mut s, id, box(r.x + 9.0, r.y + 7.0, cell - 18.0, r.h - 32.0))
+        s.label(d.title(id), box(r.x + 2.0, r.bottom() - 23.0, cell - 4.0, 20.0), 12.0, 600u32, "center", d.fg())
+    }
+}

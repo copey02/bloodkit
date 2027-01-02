@@ -1,0 +1,170 @@
+namespace chordkit
+
+fn mac_view() -> contextmenu.View { contextmenu.View { width: 1280.0, height: 924.0 } }
+
+fn Studio.center(d: Studio, id: str) -> contextmenu.Point {
+    for t in d.targets.view_of() {
+        if t.id == id { return contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + t.box.h * 0.5 } }
+    }
+    contextmenu.Point { x: -1.0, y: -1.0 }
+}
+
+fn Studio.shows(d: Studio, id: str) -> bool { d.center(id).x >= 0.0 }
+
+test "choosing a window then a Space moves it" {
+    let d = Studio.new()
+    let _ = d.frame(mac_view(), 1.0, true)
+    assert(d.status() == "5 windows on Desktop 1" && d.shows("win2"))
+    d.press("win2")
+    assert(d.status() == "Choose a Space for Field Notes")
+    d.press("space3")
+    let _ = d.frame(mac_view(), 1.1, true)
+    assert(d.status() == "Moved Field Notes to Studio" && !d.shows("win2"))
+    assert(d.space == 1u64 && d.within(3u64).len() == 4u64)
+    d.press("space3")
+    let _ = d.frame(mac_view(), 9.0, true)
+    assert(d.shows("win2"))
+}
+
+test "dragging a window onto a Space moves it" {
+    let d = Studio.new()
+    let _ = d.frame(mac_view(), 1.0, true)
+    let from = d.center("win0")
+    let to = d.center("space2")
+    d.handle(.Pointer(.Down, from)); d.handle(.Pointer(.Move, to))
+    assert(d.dragging && d.hot == "space2")
+    d.handle(.Pointer(.Up, to))
+    assert(!d.dragging && d.space == 1u64 && d.within(2u64).len() == 3u64)
+    // Letting go over the wallpaper leaves the window alone.
+    let _ = d.frame(mac_view(), 1.1, true)
+    d.handle(.Pointer(.Down, d.center("win1"))); d.handle(.Pointer(.Move, contextmenu.Point { x: 2.0, y: 500.0 }))
+    d.handle(.Pointer(.Up, contextmenu.Point { x: 2.0, y: 500.0 }))
+    assert(d.within(1u64).len() == 4u64 && d.chosen == NONE)
+}
+
+test "closing a Space keeps its windows" {
+    let d = Studio.new()
+    for _ in 0u64..5u64 { d.press("add") }
+    assert(d.spaces.len() == MOST)
+    d.press("win0"); d.press("space6")
+    d.press("space6")
+    assert(d.within(6u64).len() == 1u64)
+    d.press("close6")
+    assert(d.space == 5u64 && d.within(5u64).len() == 1u64 && d.spaces.len() == 5u64)
+    d.press("close1")
+    assert(d.spaces.len() == 5u64)
+    d.press("add")
+    assert(d.spaces.contains(6u64))
+}
+
+test "quit, hide and reopen act on the selected app" {
+    let d = Studio.new()
+    d.press("mode1")
+    d.key("q")
+    assert(d.running().len() == 7u64 && d.notice == "Finder stays open")
+    d.key("right"); d.key("h")
+    assert(d.app == 1u64 && d.hidden.contains(1u64) && d.within(1u64).len() == 4u64)
+    d.key("q")
+    assert(d.app == 2u64 && d.running().len() == 6u64 && !d.hidden.contains(1u64))
+    d.press("reopen")
+    assert(d.app == 1u64 && d.within(1u64).len() == 5u64)
+    d.key("enter")
+    assert(d.mode == 2u64 && d.app == 1u64)
+}
+
+test "the switcher wraps in both directions" {
+    let d = Studio.new()
+    d.press("mode1")
+    d.key("backtab"); assert(d.app == 6u64)
+    d.key("tab"); assert(d.app == 0u64)
+    for _ in 0u64..6u64 { d.press("app1"); d.key("q") }
+    d.press("app6"); d.key("q")
+    for _ in 0u64..9u64 { d.key("tab"); d.key("q") }
+    assert(d.running().len() == 1u64 && d.app == 0u64)
+    let f = d.frame(mac_view(), 1.0, true)
+    assert(f.lenses.len() > 0u64)
+}
+
+test "restoring a minimized window puts it on the current Space" {
+    let d = Studio.new()
+    d.press("space2"); d.press("mode2")
+    assert(d.status() == "2 open, 2 minimized")
+    d.press("mini10")
+    assert(d.owned(0u64, true).len() == 1u64 && d.within(2u64).contains(10u64))
+}
+
+test "app windows skip apps that have none" {
+    let d = Studio.new()
+    d.press("mode2")
+    d.press("prevapp"); assert(d.app == 4u64)
+    d.press("nextapp"); assert(d.app == 0u64)
+}
+
+test "a swipe turns the deck and a vertical drag lifts the card" {
+    let d = Studio.new()
+    let v = contextmenu.View { width: 390.0, height: 844.0, touch: true }
+    let _ = d.frame(v, 1.0, true)
+    assert(d.deck)
+    let p = d.center("win0")
+    d.handle(.Pointer(.Hold, p)); d.handle(.Pointer(.Move, contextmenu.Point { x: p.x - 90.0, y: p.y }))
+    d.handle(.Pointer(.Up, contextmenu.Point { x: p.x - 90.0, y: p.y }))
+    assert(d.lead == 1u64 && d.chosen == NONE)
+    let _ = d.frame(v, 2.0, true)
+    let to = d.center("space2")
+    d.handle(.Pointer(.Hold, d.center("win1"))); d.handle(.Pointer(.Move, contextmenu.Point { x: p.x, y: p.y - 200.0 }))
+    assert(d.dragging)
+    d.handle(.Pointer(.Move, to)); d.handle(.Pointer(.Up, to))
+    assert(d.within(2u64).contains(1u64))
+}
+
+test "a glide settles and reduced motion skips it" {
+    let d = Studio.new()
+    let _ = d.frame(mac_view(), 1.0, false)
+    d.press("win1"); d.press("space2"); d.notice = ""
+    let now = 1.0
+    let steps = 0u64
+    while d.frame(mac_view(), now, false).moving && steps < 200u64 { now += 0.0167; steps += 1u64 }
+    assert(steps > 5u64 && steps < 90u64)
+    d.press("win0"); d.press("space2"); d.notice = ""
+    assert(!d.frame(mac_view(), now + 1.0, true).moving)
+}
+
+test "escape clears the choice before it leaves the mode" {
+    let d = Studio.new()
+    d.press("mode2"); d.press("win0")
+    d.key("escape"); assert(d.mode == 2u64 && d.chosen == NONE)
+    d.key("escape"); assert(d.mode == 0u64)
+}
+
+test "arrows visit every window on a desktop" {
+    let d = Studio.new()
+    let _ = d.frame(mac_view(), 1.0, true)
+    for i in 0u64..5u64 { d.key("right"); assert(d.hot == "win${i}") }
+    d.key("right"); assert(d.hot == "win0")
+    d.key("enter"); assert(d.chosen == 0u64)
+}
+
+test "every mode draws mid glide at every size" {
+    let sizes: [(f32, f32); 6] = [(1280.0f32, 924.0f32), (1024.0f32, 768.0f32), (768.0f32, 1024.0f32), (390.0f32, 844.0f32), (844.0f32, 390.0f32), (199.0f32, 320.0f32)]
+    for i in 0u64..6u64 {
+        for touch in 0u64..2u64 {
+            let d = Studio.new()
+            let v = contextmenu.View { width: sizes[i].0, height: sizes[i].1, touch: touch == 1u64 }
+            let now = 1.0f64
+            for k in 0u64..8u64 {
+                d.press(match k { 0u64 => "win1", 1u64 => "win1", 2u64 => "space2", 3u64 => "win5", 4u64 => "mode2", 5u64 => "nextapp", 6u64 => "mode1", _ => "app2" })
+                for _ in 0u64..6u64 { now += 0.016f64; let f = d.frame(v, now, false); assert(f.targets.len() > 4u64) }
+            }
+        }
+    }
+}
+
+test "pressing a window that left the screen does nothing" {
+    for touch in 0u64..2u64 {
+        let d = Studio.new()
+        d.press("add"); d.press("space4")
+        let _ = d.frame(contextmenu.View { width: 1280.0, height: 924.0, touch: touch == 1u64 }, 1.0, true)
+        d.press("win1"); d.press("win99"); d.press("mini1")
+        assert(d.chosen == NONE && d.within(4u64).len() == 0u64)
+    }
+}

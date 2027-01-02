@@ -1,0 +1,114 @@
+namespace chordkit
+
+/// A live miniature. The wallpaper is a photograph, so its windows sit above it.
+fn Studio.thumbnail(d: Studio, mut s: Scene, id: u64, r: contextmenu.Box) {
+    let on = d.space == id
+    let over = d.hot == "space${id}"
+    if on || over { s.ring(inset(r, -4.5, -4.5), 14.5, 3u32, if on { 0x2E9BFFu32 } else { d.fg() }) }
+    s.photo("Stillwater", r, 10.0)
+    let from = s.frame.ink.len()
+    for seat in d.arrange(d.within(id), inset(r, 8.0, 7.0), 4.0, 0.0).view_of() {
+        let b = seat.box
+        let app = d.panes[d.index(seat.id)].app
+        s.fill(inset(b, -0.6, -0.6), 3.4, 0x000813u32, 0.5)
+        s.fill(b, 3.0, d.body(app), 1.0)
+        let bar = std.num.max(2.0f32, b.h * 0.14)
+        s.fill(box(b.x, b.y, b.w, bar), 1.5, match app { 0u64 => 0x1470E8u32, 1u64 => 0x58B4FFu32, 2u64 => 0xFFCC24u32, 3u64 => 0xFFA24Cu32, _ => 0xFF5A64u32 }, 1.0)
+    }
+    s.above(from)
+}
+
+fn Studio.shut(d: Studio, mut s: Scene, id: u64, r: contextmenu.Box, thumb: bool) {
+    let name = "close${id}"
+    let x = if thumb { r.x + 24.0 } else { r.x + r.w * 0.5 }
+    let y = if thumb { r.y + 14.0 } else { r.y + r.h * 0.5 }
+    if d.touch || !thumb || d.hot == name || d.hot == "space${id}" {
+        let from = s.frame.ink.len()
+        s.fill(box(x - 10.0, y - 10.0, 20.0, 20.0), 10.0, if d.hot == name { 0xD70F22u32 } else { 0x142333u32 }, 1.0)
+        s.icon("xmark", x, y, 9.5)
+        if thumb { s.above(from) }
+    }
+    s.hit(name, "Close ${space_name(id)}", r)
+}
+
+/// Draw Space thumbnails in the grid that makes them largest. Returns the height used.
+fn Studio.strip(d: Studio, mut s: Scene, b: contextmenu.Box) -> f32 {
+    let n = d.spaces.len()
+    let more = n < MOST
+    let row = b.w > b.h * 3.0
+    let count = if row || !more { n } else { n + 1u64 }
+    let gap = 12.0f32
+    let wide = b.w - 28.0 - (if row && more { 58.0 } else { 0.0 })
+    let tall = b.h - 24.0
+    let cols = count
+    let tw = 0.0f32
+    for c in 1u64..=count {
+        let lines = (count + c - 1u64) / c
+        let w = std.num.min((wide - gap * (c - 1u64).to_f32()) / c.to_f32(), ((tall - gap * (lines - 1u64).to_f32()) / lines.to_f32() - 26.0) * 1.55)
+        if w > tw { tw = w; cols = c }
+    }
+    tw = std.num.min(tw, 240.0f32)
+    let th = tw / 1.55
+    let lines = (count + cols - 1u64) / cols
+    let used = std.num.min(b.h, 24.0 + lines.to_f32() * (th + 26.0) + gap * (lines - 1u64).to_f32())
+    d.plate(mut s, "spaces", box(b.x, b.y, b.w, used), 26.0)
+    let full = cols.to_f32() * (tw + gap) - gap
+    for i in 0u64..count {
+        let x = b.x + 14.0 + (wide - full) * 0.5 + (i % cols).to_f32() * (tw + gap) + (if row && more { std.num.min(29.0f32, (wide - full) * 0.5) } else { 0.0 })
+        let r = box(x, b.y + 14.0 + (i / cols).to_f32() * (th + 26.0 + gap), tw, th)
+        if i == n {
+            s.ring(r, 10.0, 2u32, d.fg())
+            s.icon("plus", r.x + tw * 0.5, r.y + th * 0.5, 22.0, d.fg())
+            s.label("Add Space", box(r.x, r.bottom() + 4.0, tw, 20.0), 12.5, 600u32, "center", d.fg())
+            d.target(mut s, "add", "Add Space", box(r.x, r.y, tw, th + 24.0), 10.0)
+            break
+        }
+        let id = d.spaces[i]
+        d.thumbnail(mut s, id, r)
+        s.label(space_name(id), box(r.x - 4.0, r.bottom() + 5.0, tw + 8.0, 20.0), 12.5, if d.space == id { 700u32 } else { 560u32 }, "center", d.fg())
+        let hit = box(r.x, r.y, tw, th + 24.0)
+        if id > 3u64 && tw >= 88.0 {
+            // The button's target reaches into the gap, so the Space keeps its whole label.
+            d.shut(mut s, id, box(r.x - gap, r.y, 44.0, 44.0), true)
+            hit = box(r.x + 44.0 - gap, r.y, tw - 44.0 + gap, th + 24.0)
+        }
+        s.hit("space${id}", "${space_name(id)}, ${plural(d.within(id).len(), "window")}", hit, "button", Status { selected: d.space == id })
+    }
+    if row && more {
+        let p = box(b.right() - 60.0, b.y + used * 0.5 - 22.0, 44.0, 44.0)
+        s.fill(inset(p, 4.0, 4.0), 18.0, d.fg(), 0.14)
+        s.icon("plus", p.x + 22.0, p.y + 22.0, 17.0, d.fg())
+        d.target(mut s, "add", "Add Space", p, 20.0)
+    }
+    used
+}
+
+/// Compact Spaces. Names shorten before the row starts to scroll.
+fn Studio.pills(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    d.plate(mut s, "spaces", b, 26.0)
+    let n = d.spaces.len()
+    let plus = if n < MOST { 44.0f32 } else { 0.0f32 }
+    let room = b.w - 8.0 - plus
+    let shut = if d.space > 3u64 && room >= 176.0 { 44.0f32 } else { 0.0f32 }
+    let count = std.num.min(n, ((room - shut) / 44.0).to_u64())
+    let w = (room - shut) / count.to_f32()
+    let x = b.x + 4.0
+    let at = d.place()
+    for i in 0u64..count {
+        let id = d.spaces[if count < n { (at + i) % n } else { i }]
+        let on = id == d.space
+        let r = box(x, b.y + 4.0, w, b.h - 8.0)
+        if on { s.fill(box(r.x, r.y, w + shut, r.h), 22.0, 0x0868D2u32, 1.0) }
+        let name = space_name(id)
+        let text = if w >= 74.0 { name.clone() } else if id == 3u64 { if w >= 52.0 { "Studio" } else { "S" } } else if w >= 54.0 { "Desk ${name[8u64..name.len()]}" } else { name[8u64..name.len()].clone() }
+        s.label(text, inset(r, 2.0, 0.0), if w < 64.0 { 12.5 } else { 13.5 }, if on { 700u32 } else { 600u32 }, "center", if on { 0xFFFFFFu32 } else { d.fg() })
+        d.target(mut s, "space${id}", "${name}, ${plural(d.within(id).len(), "window")}", r, 22.0, on)
+        x += w
+        if on && shut > 0.0 { d.shut(mut s, id, box(x, r.y, 44.0, 44.0), false); x += shut }
+    }
+    if plus > 0.0 {
+        let p = box(b.right() - 48.0, b.y + 4.0, 44.0, b.h - 8.0)
+        s.icon("plus", p.x + 22.0, p.y + p.h * 0.5, 17.0, d.fg())
+        d.target(mut s, "add", "Add Space", p, 22.0)
+    }
+}

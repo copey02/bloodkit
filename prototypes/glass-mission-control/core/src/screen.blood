@@ -1,0 +1,119 @@
+namespace chordkit
+
+fn Studio.controls(d: Studio, mut s: Scene, a: contextmenu.Box) -> contextmenu.Box {
+    let wide = a.w >= 660.0
+    let two = a.w < 232.0
+    let w = if two { std.num.min(a.w, 180.0f32) } else if wide { 532.0f32 } else { std.num.min(a.w, 300.0f32) }
+    let h = if two { 94.0f32 } else { 50.0f32 }
+    let b = box(a.x + (a.w - w) * 0.5, a.bottom() - h, w, h)
+    d.plate(mut s, "controls", b, 25.0)
+    let x = b.x + 3.0
+    for i in 0u64..3u64 {
+        let (name, icon) = match i { 0u64 => ("Mission Control", "rectangle.3.group"), 1u64 => ("App Switcher", "command"), _ => ("App Windows", "macwindow.on.rectangle") }
+        let cw = if wide { match i { 0u64 => 138.0f32, 1u64 => 118.0f32, _ => 116.0f32 } } else if two { (w - 6.0) / 3.0 } else { 44.0f32 }
+        let r = box(x, b.y + 3.0, cw, 44.0)
+        let on = d.mode == i
+        if on { s.fill(r, 22.0, 0x0868D2u32, 1.0) }
+        let fg = if on { 0xFFFFFFu32 } else { d.fg() }
+        if wide { s.label(name, r, 13.5, 640u32, "center", fg) } else { s.icon(icon, r.x + cw * 0.5, r.y + 22.0, 19.0, fg) }
+        d.target(mut s, "mode${i}", name, r, 22.0, on)
+        x += cw
+    }
+    let y = b.y + 3.0
+    if two { x = b.x + 3.0; y += 44.0 } else if d.mode != 2u64 { s.fill(box(x + 1.0, y + 11.0, 1.0, 22.0), 0.0, d.fg(), 0.24) }
+    let rest = b.right() - 3.0 - x
+    let theme = box(x, y, rest * (if two { 0.46 } else { 0.38 }), 44.0)
+    let clarity = box(theme.right(), y, rest - theme.w, 44.0)
+    let long = clarity.w >= 84.0
+    s.label(if d.light { "Light" } else { "Dark" }, theme, 13.5, 620u32, "center", d.fg())
+    s.label(match d.clarity { 0u64 => if long { "Ultra Clear" } else { "Clear" }, 1u64 => "Regular", _ => if long { "Fully Tinted" } else { "Tinted" } }, clarity, 13.5, 620u32, "center", d.fg())
+    d.target(mut s, "theme", "Change appearance", theme, 22.0)
+    d.target(mut s, "clarity", "Change glass clarity", clarity, 22.0)
+    b
+}
+
+fn Studio.animate(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool) -> f32 {
+    let dt = if d.time < 0.0 { 0.0f32 } else { std.num.clamp((now - d.time).to_f32(), 0.0f32, 0.1f32) }
+    // The time spent idle must not count toward the first step of a glide.
+    if !d.moving { dt = std.num.min(dt, 0.0167f32) }
+    d.time = now
+    if d.notice != "" { d.shown += dt; if d.shown >= 2.4 { d.notice = "" } }
+    let size = contextmenu.Point { x: v.width, y: v.height }
+    if size != d.size || reduced { d.seats.clear() }
+    d.size = size
+    1.0 - (-dt * 15.0).exp()
+}
+
+pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    let s = Scene { style: Style {} }
+    let amount = d.animate(v, now, reduced)
+    let next: Vec<Seat> = Vec.new()
+    let a = v.lane(contextmenu.Point {})
+    let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let split = a != z
+    let book = split && v.hinge.h >= v.hinge.w
+    let tabletop = split && !book
+    // A tabletop keeps controls on the flat half. A book keeps them on the left.
+    let desk = if tabletop { z } else { a }
+    let roomy = !split && a.w >= 690.0 && a.h >= 620.0
+    d.touch = v.touch
+    d.deck = d.mode != 1u64 && (!roomy || v.touch)
+    let bar = d.controls(mut s, desk)
+    let bottom = bar.y - 8.0
+    if roomy && bar.x - desk.x >= 224.0 {
+        d.card = box(desk.x, bar.y - 5.0, 216.0, 55.0)
+        s.fill(d.card, 17.0, 0x142333u32, 1.0)
+        s.label("Stillwater", box(d.card.x + 16.0, d.card.y + 7.0, 184.0, 22.0), 15.0, 680u32)
+        s.label(d.status(), box(d.card.x + 16.0, d.card.y + 28.0, 190.0, 20.0), 12.0, 540u32, "left", 0xBCDFFFu32)
+    } else if desk.h >= 400.0 || tabletop {
+        let w = std.num.min(desk.w, 300.0f32)
+        d.card = box(desk.x + (desk.w - w) * 0.5, bottom - 30.0, w, 30.0)
+        d.pill(mut s, 99u64, d.status(), d.card)
+        bottom = d.card.y - 8.0
+    } else { d.card = contextmenu.Box {} }
+    let top = desk.y
+    let free = bottom - top
+    let shelf = contextmenu.Box {}
+    if d.mode == 0u64 {
+        let h = if split { free } else if roomy { std.num.min(136.0f32, a.h * 0.17) } else { 52.0f32 }
+        let b = box(desk.x, top, desk.w, h)
+        if h >= 116.0 { top += d.strip(mut s, b) } else { d.pills(mut s, box(b.x, b.y, b.w, 52.0)); top += 52.0 }
+    } else if d.mode == 2u64 {
+        d.banner(mut s, box(desk.x, top, desk.w, 50.0))
+        top += 50.0
+        let h = if split { std.num.min(130.0f32, free - 62.0) } else if roomy { 118.0f32 } else { 84.0f32 }
+        if d.owned(d.app, true).len() > 0u64 && (split || free - 50.0 - h - 20.0 >= 92.0) && h >= 70.0 {
+            shelf = box(desk.x, bottom - h, desk.w, h)
+            bottom = shelf.y
+        }
+    }
+    let stage = if tabletop { a } else if book { z } else {
+        let y = top + (if top > desk.y { 10.0 } else { 0.0 })
+        box(desk.x, y, desk.w, bottom - y - (if d.mode == 2u64 { 10.0 } else { 0.0 }))
+    }
+    if d.mode == 1u64 { d.switcher(mut s, mut next, stage, amount) }
+    else if d.stage().len() == 0u64 { d.blank(mut s, stage) }
+    else if !d.deck { d.spread(mut s, mut next, stage, amount) }
+    else if roomy { d.tablet(mut s, mut next, stage, amount) }
+    else { d.cards(mut s, mut next, stage, amount) }
+    if shelf.w > 0.0 { d.shelf(mut s, shelf) }
+    if d.dragging {
+        let id = number(d.down, "win")
+        let text = d.title(id)
+        let w = text.len().to_f32() * 6.9 + 48.0
+        let from = s.frame.ink.len()
+        let x = std.num.clamp(d.drag.x - w * 0.5, 0.0f32, std.num.max(0.0f32, v.width - w))
+        d.pill(mut s, d.panes[d.index(id)].app, text, box(x, std.num.clamp(d.drag.y - 38.0, 0.0f32, v.height - 32.0), w, 32.0))
+        s.above(from)
+    }
+    let moving = false
+    for seat in next.view_of() { if seat.away { moving = true } }
+    s.frame.moving = d.notice != "" || moving
+    s.frame.dragging = d.dragging
+    d.moving = s.frame.moving
+    if d.keyed { s.frame.focus = d.hot.clone() }
+    d.seats = move next
+    s.frame.layout.body = stage
+    d.targets = s.frame.targets.clone()
+    s.frame
+}
