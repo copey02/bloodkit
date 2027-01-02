@@ -28,10 +28,10 @@ function chordEngine(bytes) {
     }
     handle=api.chord_open();
     return {
-      step({width,height,hinge={},opaque=false,now=Date.now()/1000},kind=0,text=""){
+      step({width,height,hinge={},opaque=false,touch=false,reduced=false,now=Date.now()/1000,beat=performance.now()/1000},kind=0,text=""){
         const n=write(text);
         return read(api.chord_step(handle,kind,ptr,n,width,height,hinge.x||0,hinge.y||0,
-          hinge.w||0,hinge.h||0,opaque,now,now-new Date(now*1000).getTimezoneOffset()*60));
+          hinge.w||0,hinge.h||0,(opaque?1:0)|(touch?2:0)|(reduced?4:0),beat,now,now-new Date(now*1000).getTimezoneOffset()*60));
       },
       close(){
         if(closed)return;

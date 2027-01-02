@@ -10,8 +10,9 @@ Reloading the page or reopening the app restores the demo.
 ## Try it
 
 - Open **3 more** under Messages. **Show less** folds the group back to
-  the newest visible message. Use the chevrons, arrow keys, a vertical swipe
-  or the wheel to move between pages.
+  the newest visible message. Use the chevrons, Page Up and Page Down, a
+  vertical swipe or the wheel to move between pages. One swipe on a
+  trackpad turns one page.
 - Choose **Reply**, then **Thanks!** or **Cancel**. The canned reply stays
   local. **Mark Read** and **×** remove individual items. **Snooze** returns
   an item to the feed after ten minutes.
@@ -20,6 +21,15 @@ Reloading the page or reopening the app restores the demo.
   filtered and snoozed items. **Restore** resets the sample inbox.
 - Check the reminders, then cycle the appearance and clarity pills.
   The North Coast card stays opaque.
+- Controls light up as the pointer goes down and act on release. Slide off
+  to cancel and back on to take the press again. Blue only means on.
+- Tab, Shift-Tab and arrows move between controls, Return and Space press
+  them, and Escape closes the reply, then the groups, then the page. When a
+  notification goes away, focus moves to the one that takes its place.
+  Keyboard changes land at once.
+- Rows glide on critically damped springs that turn around from wherever
+  they are. Messages spread out from the newest one, and dismissing one
+  closes the gap. Reduce Motion removes the travel.
 - On short screens, switch between **Widgets** and **Inbox**. Narrow panes
   offer one widget at a time. Book mode places notifications to the right of
   the hinge. Tabletop puts them below it.
@@ -65,17 +75,22 @@ The Chrome harness uses Playwright, pngjs and an installed Chrome.
 It opens both pages offline, exercises the controls and rewrites the
 [captures](captures). For each appearance and renderer it compares all
 pixels of the host card across three clarity levels and separately checks
-that the notification glass changes.
+that the notification glass changes. It also measures the header, where a
+wash keeps its text at 4.5:1 or better over the sunset.
 
 ```sh
 tools=$(mktemp -d)
 npm install --prefix "$tools" playwright pngjs
 NODE_PATH="$tools/node_modules" node prototypes/glass-notification-center/tests/browser.cjs
+# Add WebGPU or Canvas to run one renderer.
 
 python3 -B prototypes/glass-notification-center/build.py apple
 cd build/glass-notification-center/native
-./bin/bk audit --engine native --no-cache --notes
-./bin/bk audit --engine native --no-cache --stress --notes
+for scene in default clear tinted light light-clear light-tinted expanded \
+    expanded-light reply reply-light focus empty empty-light widgets done; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --stress --notes
+done
 ./bin/bk check
 ./bin/bk lint
 ./bin/bk test
