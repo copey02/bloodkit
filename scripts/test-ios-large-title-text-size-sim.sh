@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The large title of a page that has nothing to scroll, at the largest text size (on Mac Catalyst it cannot change): the
-# navigation bar must be as high as UIKit asks for, so the title is not cut, after a launch at that size and after a change.
+# A page with a large title and nothing that scrolls, while the text size changes (on Mac Catalyst it cannot): the navigation
+# bar must be as high as UIKit asks for, or the title is cut, and the app must draw its page for the new size.
 # Takes a booted iPhone that stands upright: on its side a page has no large title.
 # It changes the simulator's text size and sets it back. Takes about half a minute.
 #   ./scripts/test-ios-large-title-text-size-sim.sh --udid UDID [--ref REV]     --ref tests BloodKit as it was at that commit
@@ -78,13 +78,13 @@ measured() {
 size() { xcrun simctl ui "$UDID" content_size "$1"; }
 FAILED=0
 fits() { # WHAT MEASURED
-    local bar wanted cut
-    read -r _ bar _ wanted _ cut <<< "$2"
-    if [[ "$bar" == "$wanted" && "$cut" == 0 ]]; then echo "ok   $1: $2"; else echo "FAIL $1: $2"; FAILED=1; fi
+    local bar wanted cut drawn size
+    read -r _ bar _ wanted _ cut _ drawn _ size <<< "$2"
+    if [[ "$bar" == "$wanted" && "$cut" == 0 && "$drawn" == "$size" ]]; then echo "ok   $1: $2"; else echo "FAIL $1: $2"; FAILED=1; fi
 }
 
 size large;    start "$T/log"; LARGE="$(measured "$T/log" 1)"
-[[ "$LARGE" == *"cut -1" ]] && { echo "error: no large title. Turn the iPhone upright, or close the iPhone Duo" >&2; exit 2; }
+[[ "$LARGE" == *"cut -1 "* ]] && { echo "error: no large title. Turn the iPhone upright, or close the iPhone Duo" >&2; exit 2; }
 fits "launched at large" "$LARGE"
 size $LARGEST; fits "large to largest" "$(measured "$T/log" 2)"
 size large;    fits "largest to large" "$(measured "$T/log" 3)"

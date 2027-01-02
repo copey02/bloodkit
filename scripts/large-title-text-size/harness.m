@@ -1,12 +1,24 @@
 // Loaded into the app by scripts/test-ios-large-title-text-size-sim.sh. Says how the navigation bar with the large title
 // stands after the launch and after every change of the text size, once that has settled:
-//   SIZE bar HEIGHT wanted HEIGHT cut POINTS
+//   SIZE bar HEIGHT wanted HEIGHT cut POINTS drawn PERCENT of PERCENT
 // `wanted` is what UIKit asks for at that size, and `cut` how much of the title lies above the part of the bar that shows it.
+// `drawn` is the text size the app drew its canvas for, and after `of` is the one it should have.
 #import <UIKit/UIKit.h>
 
 static void each(UIView *v, void (^f)(UIView *)) {
     f(v);
     for (UIView *sub in v.subviews) each(sub, f);
+}
+/// The number in the label "Drawn at N" of the app's canvas.
+static int drawn(UIView *window) {
+    __block int percent = 0;
+    each(window, ^(UIView *v) {
+        for (id e in v.accessibilityElements) {
+            NSString *label = [e accessibilityLabel];
+            if ([label hasPrefix:@"Drawn at "]) percent = [label substringFromIndex:9].intValue;
+        }
+    });
+    return percent;
 }
 static void measure(void) {
     NSString *size = UIApplication.sharedApplication.preferredContentSizeCategory;
@@ -27,8 +39,9 @@ static void measure(void) {
                     if (at.superview.clipsToBounds) cut = MAX(cut, -top);
                 }
             });
-            fprintf(stderr, "MEASURED %s bar %.0f wanted %.0f cut %.0f\n", size.UTF8String, bar.bounds.size.height,
-                    [bar sizeThatFits:CGSizeMake(bar.bounds.size.width, 0.0)].height, cut);
+            fprintf(stderr, "MEASURED %s bar %.0f wanted %.0f cut %.0f drawn %d of %d\n", size.UTF8String, bar.bounds.size.height,
+                    [bar sizeThatFits:CGSizeMake(bar.bounds.size.width, 0.0)].height, cut,
+                    drawn(window), (int)([UIFont preferredFontForTextStyle:UIFontTextStyleBody].pointSize / 17.0 * 100.0));
         });
     }
 }
