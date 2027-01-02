@@ -6,6 +6,7 @@
 #      - Removes the inspector pane in-place on the live NSSplitViewController (2 arranged panes)
 #      - Removes the inspector tracking separator & toggle button cleanly (no stray separator)
 #      - Keeps the sidebar toggle button on the left over the sidebar (NOT in the middle of the title bar)
+#      - Names no target for toggleInspector: that doesn't answer it (AppKit throws for one, as when a sheet closes)
 #      - Restores the 3-pane inspector cleanly when switching back
 set -euo pipefail
 . "$(dirname "$0")/lib-test-harness.sh"
@@ -184,6 +185,15 @@ int main(int argc, const char *argv[]) {
             CHECK(svAfter == svBefore, "removing inspector unnecessarily destroyed NSSplitView!");
             CHECK(svAfter.arrangedSubviews.count == 2u, "expected 2 split panes without inspector, got %lu",
                   (unsigned long)svAfter.arrangedSubviews.count);
+
+            // AppKit throws NSInternalInconsistencyException for a target that says it doesn't respond to the action
+            for (NSString *name in @[@"toggleSidebar:", @"toggleInspector:"]) {
+                SEL act = NSSelectorFromString(name);
+                id target = [win supplementalTargetForAction:act sender:nil];
+                CHECK(!target || [target respondsToSelector:act], "without an inspector the window names %@ for %@, which it doesn't answer",
+                      [target className], name);
+            }
+            CHECK([win supplementalTargetForAction:@selector(toggleSidebar:) sender:nil], "nothing shows and hides the sidebar");
 
             BkMacSplitLayout sl2;
             bk_mac_split_layout(h, &sl2);
