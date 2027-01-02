@@ -1,0 +1,191 @@
+namespace dialkit
+
+@derive(Copy, Eq)
+pub struct Values {
+    pub low: f32
+    pub high: f32 = 0.0
+}
+
+@derive(Copy, Eq)
+pub enum Part { Low, High, Band }
+
+/// Local points measured from the leading edge. Only the host mirrors for RTL.
+@derive(Copy, Eq)
+pub struct Point {
+    pub x: f32
+    pub y: f32 = 24.0
+    pub touch: bool = false
+    pub fine: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum Event {
+    Down(Point), Move(Point), Up(Point), Cancel,
+    Set(Part, f32), Nudge(Part, i32), Reset(Values),
+}
+
+@derive(Eq)
+pub struct State {
+    pub spec: Spec
+    pub value: Values
+    pub preview: Values
+    pub active: Part = .Low
+    pub held: bool = false
+    pub dragging: bool = false
+    pub fine: bool = false
+    pub immediate: bool = false
+    pub excess: f32 = 0.0
+    origin: f32 = 0.0
+    previous: f32 = 0.0
+    offset: f32 = 0.0
+    threshold: f32 = 0.0
+    start_rail: Rail = Rail {}
+}
+
+// Work in whole ticks when deriving endpoints. Adding rounded float values
+// directly can put a bound one ULP outside the domain at either end.
+priv fn Spec.shift(spec: Spec, value: f32, delta: f32) -> f32 {
+    if spec.steps == 0u32 { return std.num.clamp(value + delta, spec.min, spec.max) }
+    let n = spec.steps.to_f32()
+    let index = (spec.ratio(value) * n).round()
+    let distance = (delta / (spec.max - spec.min) * n).round()
+    spec.at((index + distance) / n)
+}
+
+priv fn bounded(spec: Spec, values: Values) -> Values {
+    let low = spec.at(spec.ratio(values.low))
+    if !spec.range { return Values { low } }
+    let high = spec.at(spec.ratio(values.high))
+    let a = std.num.min(std.num.min(low, high), spec.shift(spec.max, -spec.min_gap))
+    let b = std.num.max(std.num.max(low, high), spec.shift(a, spec.min_gap))
+    Values { low: a, high: b }
+}
+
+pub fn State.new(input: Spec, initial: Values) -> State {
+    let spec = input.resolved()
+    let v = bounded(spec, initial)
+    State { spec, value: v, preview: v }
+}
+
+pub fn State.bounds(s: State, part: Part) -> (f32, f32) {
+    if !s.spec.range { return (s.spec.min, s.spec.max) }
+    if part is .High { return (s.spec.shift(s.preview.low, s.spec.min_gap), s.spec.max) }
+    (s.spec.min, s.spec.shift(s.preview.high, -s.spec.min_gap))
+}
+
+priv fn State.finish(mut s: State, v: Values, immediate: bool) -> bool {
+    let changed = v != s.value
+    s.held = false
+    s.dragging = false
+    s.fine = false
+    s.excess = 0.0
+    s.immediate = immediate
+    s.preview = v
+    s.value = v
+    changed
+}
+
+priv fn State.adjust(mut s: State, part: Part, number: f32) {
+    let (lo, hi) = s.bounds(part)
+    let next = std.num.clamp(s.spec.at(s.spec.ratio(number)), lo, hi)
+    if part is .High { s.preview.high = next } else { s.preview.low = next }
+}
+
+// A grab inside the lens keeps the contact offset. Clicking the bare rail jumps
+// immediately. In a range, the span between the two handles moves as a unit.
+priv fn State.begin(mut s: State, r: Rail, p: Point) {
+    let a = r.x(s.spec, s.value.low)
+    let b = r.x(s.spec, s.value.high)
+    let da = (p.x - a).abs()
+    let db = (p.x - b).abs()
+    let reach = std.num.max(22.0f32, r.inset)
+    s.active = .Low
+    if s.spec.range {
+        if p.x > a + reach && p.x < b - reach { s.active = .Band }
+        else if db < da || (a == b && p.x >= b) { s.active = .High }
+    }
+    let center = if s.active is .High { b } else { a }
+    let grab = s.spec.toggle || (center - p.x).abs() <= reach || s.active is .Band
+    s.origin = p.x
+    s.previous = p.x
+    s.offset = if grab { center - p.x } else { 0.0 }
+    s.threshold = if p.touch { 8.0 } else { 2.0 }
+    s.start_rail = r
+    s.held = true
+    s.immediate = false
+    s.fine = p.fine
+    if !grab { let hit = s.spec.at((p.x - r.inset) / r.travel); s.adjust(s.active.clone(), hit) }
+}
+
+priv fn State.track(mut s: State, r: Rail, p: Point) {
+    let dx = p.x - s.previous
+    let distance = (p.y - r.height * 0.5).abs()
+    s.fine = !s.spec.toggle && (p.fine || distance >= 64.0)
+    if s.fine { s.offset -= dx * if distance >= 128.0 { 0.95 } else { 0.8 } }
+    s.previous = p.x
+    if (p.x - s.origin).abs() >= s.threshold { s.dragging = true }
+    if !s.dragging { return }
+
+    let raw = p.x + s.offset
+    let span = if s.active is .Band { s.value.high - s.value.low } else { 0.0f32 }
+    let (low, high) = s.bounds(s.active)
+    let left = r.x(s.spec, if s.active is .Band { s.spec.min } else { low })
+    let right = r.x(s.spec, if s.active is .Band { s.spec.shift(s.spec.max, -span) } else { high })
+    let pos = std.num.clamp(raw, left, right)
+    // Only the physical ends can stretch. The two thumbs never cross.
+    s.excess = if (raw < left && left == r.inset) || (raw > right && high == s.spec.max)
+        || (s.active is .Band && raw > right) { raw - pos } else { 0.0 }
+    let ratio = (pos - r.inset) / r.travel
+    let last = if s.active is .High { s.preview.high } else { s.preview.low }
+    // A narrow dead band prevents chatter when a finger straddles two ticks.
+    if s.spec.steps > 0u32 && (ratio - s.spec.ratio(last)).abs() * s.spec.steps.to_f32() < 0.535 { return }
+    let next = s.spec.at(ratio)
+    if s.spec.center && !s.spec.range && !s.fine && (ratio - 0.5).abs() * r.travel <= 5.0 { next = s.spec.at(0.5) }
+    if s.active is .Band {
+        s.preview.low = next
+        s.preview.high = s.spec.shift(next, span)
+    } else {
+        s.adjust(s.active.clone(), next)
+    }
+}
+
+/// During a gesture, render preview. A true result is a single committed change.
+/// Cancel, a lost pointer or a different layout restores the prior value.
+pub fn State.handle(mut s: State, r: Rail, event: Event) -> bool {
+    if event is .Reset(v) { let next = bounded(s.spec, v); return s.finish(next, true) }
+    if s.spec.disabled { return false }
+    match event {
+        .Down(p) => {
+            if s.held || r.travel <= 0.0 || !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y)
+                || p.x < 0.0 || p.x > r.width || p.y < 0.0 || p.y > r.height { return false }
+            s.begin(r, p)
+        },
+        .Move(p) | .Up(p) => {
+            if !s.held { return false }
+            if r != s.start_rail || !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) {
+                return s.finish(s.value.clone(), true)
+            }
+            s.track(r, p)
+            if event is .Up(_) && s.spec.toggle {
+                s.preview.low = if s.dragging { s.preview.low.round() } else { 1.0 - s.value.low }
+            }
+            if event is .Up(_) { return s.finish(s.preview.clone(), false) }
+        },
+        .Cancel => { if s.held { return s.finish(s.value.clone(), true) } },
+        .Set(part, n) => {
+            if part is .Band || (part is .High && !s.spec.range) || !std.f32.is_finite(n) { return false }
+            s.preview = s.value
+            s.active = part
+            s.adjust(part, if s.spec.toggle { n.round() } else { n })
+            return s.finish(s.preview.clone(), true)
+        },
+        .Nudge(part, delta) => {
+            let n = if s.spec.toggle { 1.0f32 } else if s.spec.steps > 0u32 { s.spec.steps.to_f32() } else { 100.0f32 }
+            let start = if part is .High { s.value.high } else { s.value.low }
+            let target = s.spec.at(s.spec.ratio(start) + delta.to_f32() / n)
+            return s.handle(r, .Set(part, target))
+        },
+        .Reset(_) => {},
+    }
+    false
+}

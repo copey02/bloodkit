@@ -1,0 +1,108 @@
+namespace dialkit
+
+/// A zero step count is continuous. N intervals include both end stops.
+/// The minimum distance between two values is in the same units as min and max.
+@derive(Copy, Eq)
+pub struct Spec {
+    pub min: f32 = 0.0
+    pub max: f32 = 1.0
+    pub steps: u32 = 0u32
+    pub range: bool = false
+    pub min_gap: f32 = 0.0
+    pub toggle: bool = false
+    pub center: bool = false
+    pub disabled: bool = false
+}
+
+priv fn finite(x: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(x) { x } else { fallback }
+}
+
+pub fn Spec.resolved(spec: Spec) -> Spec {
+    if spec.toggle { return Spec { toggle: true, disabled: spec.disabled } }
+    let lo = finite(spec.min, 0.0)
+    let span = finite(spec.max - spec.min, 0.0)
+    if span <= 0.0 { return Spec { min: lo, max: lo, disabled: true } }
+    let steps = std.num.min(spec.steps, 1000000u32)
+    let gap = if spec.range { std.num.clamp(finite(spec.min_gap, 0.0), 0.0, span) } else { 0.0f32 }
+    if steps > 0u32 {
+        // A gap that already represents a whole number of ticks (e.g. 0.6
+        // over 100 steps in -2...2) must not round up to the following tick.
+        let n = steps.to_f64()
+        let ticks = gap.to_f64() * n / span.to_f64()
+        let nearest = (ticks.round() * span.to_f64() / n).to_f32()
+        gap = if gap == nearest { nearest } else { (ticks.ceil() * span.to_f64() / n).to_f32() }
+    }
+    Spec { min: lo, max: spec.max, steps, center: spec.center, range: spec.range, min_gap: gap, disabled: spec.disabled }
+}
+
+pub fn Spec.ratio(spec: Spec, value: f32) -> f32 {
+    if spec.max <= spec.min { return 0.0 }
+    std.num.clamp((finite(value, spec.min) - spec.min) / (spec.max - spec.min), 0.0, 1.0)
+}
+
+pub fn Spec.at(spec: Spec, ratio: f32) -> f32 {
+    let r = std.num.clamp(finite(ratio, 0.0), 0.0, 1.0)
+    if spec.steps > 0u32 { r = (r * spec.steps.to_f32()).round() / spec.steps.to_f32() }
+    if r <= 0.0 { return spec.min }
+    if r >= 1.0 { return spec.max }
+    spec.min + (spec.max - spec.min) * r
+}
+
+/// Distances are points, response is milliseconds and accent is 0xRRGGBB.
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub thumb: f32 = 26.0
+    pub track: f32 = 6.0
+    pub refraction: f32 = 0.86
+    pub tint: f32 = 0.50
+    pub blur: f32 = 7.0
+    pub elasticity: f32 = 0.72
+    pub response: f32 = 245.0
+    pub accent: u32 = 0x007AFFu32
+}
+
+pub fn Style.standard() -> Style { Style {} }
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style {
+        thumb: std.num.clamp(finite(s.thumb, 26.0), 16.0, 34.0),
+        track: std.num.clamp(finite(s.track, 6.0), 2.0, 14.0),
+        refraction: std.num.clamp(finite(s.refraction, 0.86), 0.0, 1.0),
+        tint: std.num.clamp(finite(s.tint, 0.5), 0.0, 1.0),
+        blur: std.num.clamp(finite(s.blur, 7.0), 0.5, 20.0),
+        elasticity: std.num.clamp(finite(s.elasticity, 0.72), 0.0, 1.0),
+        response: std.num.clamp(finite(s.response, 245.0), 0.0, 650.0),
+        accent: s.accent & 0xFFFFFFu32,
+    }
+}
+
+@derive(Copy, Eq)
+pub struct Rail {
+    pub width: f32 = 0.0
+    pub height: f32 = 48.0
+    pub inset: f32 = 0.0
+    pub travel: f32 = 0.0
+}
+
+pub fn measure(width: f32, style: Style) -> Rail {
+    if !std.f32.is_finite(width) || width < 44.0 { return Rail {} }
+    let inset = std.num.min(width * 0.32, std.num.max(22.0f32, style.resolved().thumb * 0.78))
+    Rail { width, inset, travel: width - 2.0 * inset }
+}
+
+pub fn Rail.x(r: Rail, spec: Spec, value: f32) -> f32 {
+    r.inset + r.travel * spec.ratio(value)
+}
+
+pub fn switch_rail(touch: bool) -> Rail {
+    if touch { Rail { width: 64.0, inset: 14.0, travel: 36.0 } }
+    else { Rail { width: 54.0, inset: 12.0, travel: 30.0 } }
+}
+
+/// Choose one usable pane, in logical coordinates before the host mirrors RTL.
+pub fn pane(width: f32, height: f32, fold_x: f32, fold_y: f32) -> (f32, f32, f32, f32) {
+    if fold_x > 6.0 && fold_x < width - 6.0 { return (0.0, 0.0, fold_x - 6.0, height) }
+    if fold_y > 6.0 && fold_y < height - 6.0 { return (0.0, fold_y + 6.0, width, height - fold_y - 6.0) }
+    (0.0, 0.0, width, height)
+}

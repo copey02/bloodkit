@@ -1,0 +1,208 @@
+namespace dialkit
+
+fn rail() -> Rail { measure(344.0, Style {}) }
+fn p(x: f32) -> Point { Point { x } }
+fn single() -> State { State.new(Spec { min: -2.0, max: 2.0 }, Values { low: 0.0 }) }
+fn levels() -> State {
+    State.new(Spec { max: 255.0, min_gap: 48.0, range: true, steps: 255u32 }, Values { low: 51.0, high: 204.0 })
+}
+
+test "one rail maps points, touch targets and signed values" {
+    let r = rail()
+    let s = single()
+    assert(r.height >= 44.0 && r.travel == 300.0)
+    assert(r.x(s.spec, -2.0) == 22.0 && r.x(s.spec, 0.0) == 172.0 && r.x(s.spec, 2.0) == 322.0)
+    for width in [std.f32.NAN, 0.0f32, 43.0, std.f32.INFINITY] {
+        assert(measure(width, Style {}).travel == 0.0)
+    }
+}
+
+test "tap previews on press, commits once and ignores stale release" {
+    let s = single()
+    let r = rail()
+    assert(!s.handle(r, .Down(p(247.0))) && s.preview.low == 1.0 && s.value.low == 0.0)
+    assert(s.handle(r, .Up(p(247.0))) && s.value.low == 1.0 && !s.held)
+    assert(!s.handle(r, .Up(p(22.0))) && s.value.low == 1.0)
+    let _ = s.handle(r, .Down(p(247.0)))
+    assert(!s.handle(r, .Up(p(247.0))))
+}
+
+test "grab keeps the original offset and fine scrubbing engages without jumping" {
+    let s = single()
+    let r = rail()
+    let _ = s.handle(r, .Down(p(186.0)))
+    assert(s.preview.low == 0.0)
+    let _ = s.handle(r, .Move(p(261.0)))
+    assert(s.preview.low == 1.0)
+    let _ = s.handle(r, .Move(Point { x: 261.0, y: -80.0 }))
+    assert(s.fine && s.preview.low == 1.0)
+    let _ = s.handle(r, .Move(Point { x: 276.0, y: -80.0 }))
+    assert((s.preview.low - 1.04).abs() < 0.0001)
+    let _ = s.handle(r, .Move(p(276.0)))
+    assert(!s.fine && (s.preview.low - 1.04).abs() < 0.0001)
+    assert(s.handle(r, .Up(p(276.0))))
+}
+
+test "a wobble does not move a thumb and a second finger cannot steal it" {
+    let s = single()
+    let r = rail()
+    let _ = s.handle(r, .Down(Point { x: 170.0, touch: true }))
+    let _ = s.handle(r, .Down(p(88.0)))
+    let _ = s.handle(r, .Move(p(175.0)))
+    assert(!s.dragging && s.preview == s.value)
+    let _ = s.handle(r, .Move(p(185.0)))
+    assert(s.dragging && (s.preview.low - 0.2).abs() < 0.001)
+}
+
+test "a stepped drag snaps to the tick and resists chatter near a boundary" {
+    let s = State.new(Spec { min: 3000.0, max: 8000.0, steps: 20u32 }, Values { low: 5500.0 })
+    let r = rail()
+    let _ = s.handle(r, .Down(p(172.0)))
+    let _ = s.handle(r, .Move(p(179.6)))
+    assert(s.preview.low == 5500.0)
+    let _ = s.handle(r, .Move(p(181.0)))
+    assert(s.preview.low == 5750.0)
+    let _ = s.handle(r, .Move(p(179.3)))
+    assert(s.preview.low == 5750.0)
+    assert(s.handle(r, .Up(p(322.0))) && s.value.low == 8000.0)
+    assert(s.handle(r, .Nudge(.Low, -1i32)) && s.value.low == 7750.0)
+}
+
+test "range thumbs keep identity and a minimum separation under pressure" {
+    let s = levels()
+    let r = rail()
+    let _ = s.handle(r, .Down(p(82.0)))
+    let _ = s.handle(r, .Move(p(330.0)))
+    assert(s.active is .Low && s.preview.low == 156.0 && s.preview.high == 204.0 && s.excess == 0.0)
+    assert(s.handle(r, .Up(p(330.0))))
+    let _ = s.handle(r, .Down(p(262.0)))
+    assert(s.active is .High && !s.handle(r, .Up(p(-30.0))))
+    assert(s.value.low == 156.0 && s.value.high == 204.0)
+    assert(s.handle(r, .Nudge(.High, 1i32)) && s.value.high == 205.0)
+    assert(s.handle(r, .Set(.Low, 255.0)) && s.value.low == 157.0)
+}
+
+test "a fractional range gap rounds up only when it falls between ticks" {
+    let initial = Values { low: -2.0, high: 2.0 }
+    let exact = Spec { min: -2.0, max: 2.0, steps: 100u32, range: true, min_gap: 0.6 }
+    let s = State.new(exact, initial)
+    assert(s.spec.min_gap == 0.6 && s.spec.resolved() == s.spec)
+    assert(s.handle(rail(), .Set(.Low, 2.0)))
+    assert((s.value.low - 1.4).abs() < 0.00001)
+    exact.min_gap = 0.6001
+    assert((exact.resolved().min_gap - 0.64).abs() < 0.00001)
+}
+
+test "both endpoint bounds stay in the domain after moving the opposite thumb to its limit" {
+    let spec = Spec { max: 255.0, range: true, steps: 7u32, min_gap: 182.14286 }
+    let s = State.new(spec, Values { low: 0.0, high: 255.0 })
+    assert(s.handle(rail(), .Set(.Low, 200.0)))
+    assert(s.bounds(.High) == (255.0, 255.0))
+    assert(!s.handle(rail(), .Set(.High, 20.0)))
+    let _ = s.handle(rail(), .Reset(Values { low: 0.0, high: 0.0 }))
+    assert(s.bounds(.Low) == (0.0, 0.0))
+    assert(!s.handle(rail(), .Set(.Low, 1.0)))
+}
+
+test "a grabbed interval preserves its width at both edges and cancels atomically" {
+    let s = levels()
+    let r = rail()
+    let _ = s.handle(r, .Down(p(172.0)))
+    assert(s.active is .Band)
+    let _ = s.handle(r, .Move(p(40.0)))
+    assert(s.preview.low == 0.0 && s.preview.high == 153.0 && s.excess < 0.0)
+    let _ = s.handle(r, .Move(p(392.0)))
+    assert(s.preview.low == 102.0 && s.preview.high == 255.0 && s.excess > 0.0)
+    assert(!s.handle(r, .Cancel) && !s.held && s.preview == s.value && s.value.low == 51.0)
+    assert(!s.handle(r, .Up(p(65.0))))
+}
+
+test "cancel, invalid coordinates and resize cannot accidentally commit" {
+    let s = single()
+    let r = rail()
+    for e in [Event.Cancel, Event.Up(p(std.f32.NAN)), Event.Move(p(std.f32.INFINITY))] {
+        let _ = s.handle(r, .Down(p(96.0)))
+        assert(!s.handle(r, e) && !s.held && s.preview.low == 0.0)
+    }
+    let _ = s.handle(r, .Down(p(96.0)))
+    assert(!s.handle(measure(300.0, Style {}), .Up(p(125.0))) && !s.held && s.value.low == 0.0)
+}
+
+test "disabled, degenerate and reversed domains have no input routes" {
+    for spec in [Spec { disabled: true }, Spec { min: 4.0 }, Spec { max: std.f32.NAN }] {
+        let s = State.new(spec, Values { low: 0.5 })
+        assert(!s.handle(rail(), .Down(p(198.0))) && !s.held)
+        assert(!s.handle(rail(), .Nudge(.Low, -1i32)))
+        assert(std.f32.is_finite(s.value.low))
+    }
+}
+
+test "spring lift is interruptible and edge tension changes only the geometry" {
+    let s = single()
+    let r = rail()
+    let m = Motion {}
+    let style = Style {}
+    let _ = s.handle(r, .Down(p(172.0)))
+    let _ = s.handle(r, .Move(p(352.0)))
+    let pressed = frame(mut m, s, r, style, 130.0, false)
+    assert(pressed.low.lift > 0.8 && pressed.low.h > style.thumb && pressed.low.x == pressed.end)
+    assert(pressed.end > 322.0 && pressed.end < 352.0 && pressed.thickness < style.track && s.preview.low == 2.0)
+    assert(s.handle(r, .Up(p(352.0))) && s.value.low == 2.0)
+    let released = frame(mut m, s, r, style, 20.0, false)
+    assert(released.moving && released.low.lift < pressed.low.lift && released.end < pressed.end)
+    let _ = s.handle(r, .Down(p(322.0)))
+    let again = frame(mut m, s, r, style, 0.0, false)
+    assert(again.low.lift == released.low.lift)
+    let _ = s.handle(r, .Up(p(322.0)))
+    for _ in 0..100u64 { let _ = frame(mut m, s, r, style, 16.67, false) }
+    let idle = frame(mut m, s, r, style, 16.67, false)
+    assert(!idle.moving && idle.low.x == 322.0 && idle.thickness == style.track)
+}
+
+test "keyboard and reduced motion respond immediately without stretching" {
+    let s = single()
+    let m = Motion {}
+    let r = rail()
+    let _ = s.handle(r, .Down(p(172.0)))
+    let _ = s.handle(r, .Move(p(-56.0)))
+    let f = frame(mut m, s, r, Style {}, 16.0, true)
+    assert(!f.moving && f.low.x == 22.0 && f.low.lift == 0.0)
+    assert(s.handle(r, .Nudge(.Low, 10i32)))
+    let key = frame(mut m, s, r, Style {}, 16.0, false)
+    assert(!key.moving && !s.held && (s.value.low - 0.4).abs() < 0.0001)
+}
+
+test "style export is finite, bounded and ready to paste" {
+    let s = Style { track: -2.0, refraction: 0.275, elasticity: std.f32.NAN, response: 5000.0, accent: 0xFFFFFFFFu32 }.resolved()
+    assert(s.track == 2.0 && s.response == 650.0 && s.accent == 0xFFFFFFu32 && s.elasticity == 0.72)
+    assert(s.literal().contains("refraction: 0.275,") && s.literal().contains("accent: 16777215u32,"))
+}
+
+test "switch tap commits once, drag previews and release snaps" {
+    for touch in [false, true] {
+        let r = switch_rail(touch)
+        let s = State.new(Spec { toggle: true }, Values { low: 0.0 })
+        let _ = s.handle(r, .Down(p(r.inset)))
+        assert(s.handle(r, .Up(p(r.inset))) && s.value.low == 1.0)
+        let _ = s.handle(r, .Down(p(r.width - r.inset)))
+        let _ = s.handle(r, .Move(p(r.inset + r.travel * 0.3)))
+        assert(s.preview.low > 0.2 && s.preview.low < 0.4 && s.value.low == 1.0)
+        assert(s.handle(r, .Up(p(r.inset))) && s.value.low == 0.0)
+    }
+}
+
+test "folded canvas selects a single pane" {
+    assert(pane(820.0, 600.0, 410.0, 0.0) == (0.0, 0.0, 404.0, 600.0))
+    assert(pane(600.0, 820.0, 0.0, 410.0) == (0.0, 416.0, 600.0, 404.0))
+}
+
+test "embed a bipolar trim control" {
+    let spec = dialkit.Spec { min: -30.0, max: 30.0, range: true, min_gap: 12.0 }
+    let state = dialkit.State.new(spec, dialkit.Values { low: -18.0, high: 15.0 })
+    let style = dialkit.Style { refraction: 0.9 }
+    let rail = dialkit.measure(344.0, style)
+    let motion = dialkit.Motion {}
+    let _ = state.handle(rail, .Down(dialkit.Point { x: 82.0 }))
+    let f = dialkit.frame(mut motion, state, rail, style, 100.0, false)
+    assert(f.low.lift > 0.5)
+}

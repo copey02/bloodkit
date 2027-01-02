@@ -1,0 +1,248 @@
+namespace bloodkit
+
+@derive(Copy, Eq)
+pub struct PhotoGrade {
+    pub enabled: bool = false
+    pub gain: f32 = 1.0
+    pub saturation: f32 = 1.0
+    pub warmth: f32 = 0.0
+    pub offset: f32 = 0.0
+}
+
+pub fn CanvasScope.graded_photo<Msg>(mut cv: CanvasScope<Msg>, path: str, grade: PhotoGrade) {
+    cv.image(path, 0.0, 0.0, cv.width, cv.height, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].grade = grade
+}
+
+pub fn App.slider_font<Msg>(app: App<Msg>) -> f32 {
+    let scale = if app.is_ios() { ios_clamped_dt_scale(app.inputs.dynamic_type_scale) } else { 1.0 }
+    fmin_f32(25.0, scale * 15.0)
+}
+
+/// Optional host content surrounding a 48-point rail. The readout follows
+/// preview while the accessible value reports the last committed adjustment.
+@derive(Eq)
+pub struct SliderRow {
+    pub label: str = ""
+    pub symbol: str = ""
+    pub readout: str = ""
+    pub value: str = ""
+    pub upper: str = ""
+    pub low_label: str = ""
+    pub high_label: str = ""
+    pub captions: Vec<str> = Vec.new()
+    pub histogram: bool = false
+    pub appearance: u64 = 0u64
+    pub x: f32
+    pub y: f32
+    pub font: f32 = 15.0
+    pub line: f32 = 22.0
+    pub panel_h: f32 = 0.0
+    pub padding: f32 = 18.0
+}
+
+fn SliderRow.track_y(row: SliderRow) -> f32 {
+    row.y + row.line + if row.histogram { 45.0 } else { 0.0 }
+}
+
+@derive(Eq)
+pub struct GlassSlider {
+    pub id: str
+    pub row: SliderRow
+    pub state: dialkit.State
+    pub rail: dialkit.Rail
+    pub style: dialkit.Style
+}
+
+priv struct SliderTrack {
+    id: str
+    motion: dialkit.Motion = dialkit.Motion {}
+    time: f64 = 0.0
+}
+
+priv fn ui_slider_event(d: UiCanvasDragEv, part: dialkit.Part, start: f32, width: f32, height: f32, touch: bool) -> dialkit.Event {
+    if d.nudge != 0i32 { return .Nudge(part, d.nudge) }
+    let p = dialkit.Point { x: start + d.raw_x * width, y: d.raw_y * height, touch, fine: d.fine }
+    match d.phase {
+        .Began => .Down(p), .Changed => .Move(p), .Ended => .Up(p), .Cancelled => .Cancel,
+    }
+}
+
+/// The two range regions meet halfway between the committed values. Keeping
+/// that boundary fixed for the whole drag preserves capture across the seam.
+pub fn CanvasScope.glass_slider<Msg>(
+    mut cv: CanvasScope<Msg>, id: str, row: SliderRow, state: dialkit.State, rail: dialkit.Rail,
+    style: dialkit.Style, touch: bool, emit: (dialkit.Event) -> Msg from { emit }
+) {
+    if rail.travel <= 0.0 || (state.spec.range && rail.width < 88.0) { return }
+    let split = rail.width
+    if state.spec.range {
+        let mid = (rail.x(state.spec, state.value.low) + rail.x(state.spec, state.value.high)) * 0.5
+        split = fclamp_f32(mid, 44.0, rail.width - 44.0)
+    }
+    let key = ui_pane_key(cv.pane, UI_CTRL_CANVAS, id)
+    if !state.spec.disabled {
+        let low = CanvasDragOptions.new().with_value(state.spec.ratio(state.value.low), row.value)
+        let label = if row.low_label == "" { row.label } else { row.low_label }
+        let _ = ui_canvas_drag_region(mut cv, id, row.x, row.track_y(), split, rail.height, label, move low)
+        cv.regions[cv.regions.len() - 1u64].is_slider = true
+        let high_key = ""
+        if state.spec.range {
+            let high = CanvasDragOptions.new().with_value(state.spec.ratio(state.value.high), row.upper)
+            high_key = ui_canvas_drag_region(mut cv, "${id}-high", row.x + split, row.track_y(),
+                rail.width - split, rail.height, row.high_label, move high)
+            cv.regions[cv.regions.len() - 1u64].is_slider = true
+        }
+        for i in 0..cv.drags.len() {
+            if ui_canvas_drag_is(cv, i, key) {
+                cv.emitted.push(emit(ui_slider_event(cv.drags[i], .Low, 0.0, split, rail.height, touch)))
+            } else if state.spec.range && ui_canvas_drag_is(cv, i, high_key) {
+                cv.emitted.push(emit(ui_slider_event(cv.drags[i], .High, split, rail.width - split, rail.height, touch)))
+            }
+        }
+    }
+    cv.lenses.push(GlassSlider { id: move key, row: row.clone(), state: state.clone(), rail, style: style.resolved() })
+}
+
+priv fn ui_slider_frame(mut rt: UiWindowRuntime, part: GlassSlider, reduced: bool) -> dialkit.Frame {
+    let index = rt.slider_tracks.len()
+    for i in 0..rt.slider_tracks.len() {
+        if rt.slider_tracks[i].id == part.id { index = i; break }
+    }
+    if index == rt.slider_tracks.len() { rt.slider_tracks.push(SliderTrack { id: part.id.clone() }) }
+    let elapsed = fmin_f32(32.0, ((rt.last_now_s - rt.slider_tracks[index].time) * 1000.0).to_f32())
+    rt.slider_tracks[index].time = rt.last_now_s
+    let f = dialkit.frame(mut rt.slider_tracks[index].motion, part.state, part.rail, part.style, elapsed, reduced)
+    if f.moving { rt.motion.moves = true }
+    f
+}
+
+priv fn ui_slider_panel(mut ctx: RenderContext, r: Rect, light: bool, flat: bool) {
+    let layer = LAYER_GLASS_CHROME
+    let radius = fmin_f32(30.0, r.h * 0.5)
+    ctx_add_shadow(mut ctx, layer, r, radius, 13.0, 9.0, Color.black(0.16), true)
+    ctx_add_shadow(mut ctx, layer, r, radius, 3.0, 2.0, Color.black(0.12), true)
+    if flat {
+        let bg = if light { Color.hex(0xF2F4F7u32, 1.0) } else { Color.hex(0x111519u32, 1.0) }
+        ctx_add_rect(mut ctx, layer, r, bg, radius, 1.0, ctx.palette.border_strong)
+    } else {
+        let tint = if light { Color.hex(0xF7FCFFu32, 0.70) } else { Color.hex(0x0C151Fu32, 0.75) }
+        ctx_add_frosted_glass(mut ctx, layer, r, radius, tint, 16.0, 1.55)
+        let edge = fmax_f32(0.55, 1.0 / fmax_f32(1.0, ctx.scale))
+        ctx_add_rect(mut ctx, layer, r, Color.clear(), radius, edge, Color.white(if light { 0.62 } else { 0.27 }))
+    }
+}
+
+priv fn ui_slider_lens(p: dialkit.Lens) -> Vec4 { Vec4 { x: p.x, y: p.w, z: p.h, w: p.lift } }
+
+priv fn ui_slider_rail(mut ctx: RenderContext, r: Rect, part: GlassSlider, f: dialkit.Frame, light: bool, flat: bool) {
+    let s = part.style
+    let steps = if part.state.spec.center { -1.0f32 } else if part.row.captions.len() > 0u64 { part.state.spec.steps.to_f32() } else { 0.0 }
+    // Leave room for end stretch and shadow without painting over the labels.
+    let rect = Rect.new(r.x - 24.0, r.y - 7.0, r.w + 48.0, r.h + 14.0)
+    if !flat {
+        ctx.needs_blur_pyramid = true
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, 5u32)
+    }
+    let opacity = if part.state.spec.disabled { 0.54f32 } else { 1.0f32 }
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(Color.hex(s.accent, s.tint)),
+        fill_color_bottom: ui_slider_lens(f.high), border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: opacity },
+        params1: Vec4 { x: 0.0, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if flat { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: f.start, y: s.blur, z: f.end, w: steps },
+        params3: ui_slider_lens(f.low),
+        params4: Vec4 { x: 1.0, y: s.refraction, z: f.thickness, w: if light { 0.0 } else { 1.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn ui_slider_histogram(mut ctx: RenderContext, r: Rect, part: GlassSlider, photo: u32, ink: Color) needs { BkHost } {
+    let bins: [f32; 80] = [0.0; 80]
+    if photo != 0u32 { BkHost.slider_histogram(ctx.handle, photo, mut bins) }
+    let step = part.rail.travel / 80.0
+    let a = part.state.spec.ratio(part.state.preview.low)
+    let b = part.state.spec.ratio(part.state.preview.high)
+    for k in 0..80u64 {
+        let ratio = (k.to_f32() + 0.5) / 80.0
+        let selected = ratio >= a && ratio <= b
+        let color = if selected { Color.hex(part.style.accent, 0.94) } else { color_with_alpha(ink, 0.28) }
+        let h = fmax_f32(1.0, bins[k] * 48.0)
+        let x = r.x + part.rail.inset + step * k.to_f32()
+        let bar = Rect.new(x, r.y + 15.0 - h, fmax_f32(1.0, step - 0.85), h)
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, bar, color, 0.35, 0.0, Color.clear())
+    }
+}
+
+priv fn ui_slider_labels(mut ctx: RenderContext, cr: Rect, r: Rect, part: GlassSlider, ink: Color) needs { BkHost } {
+    let row = part.row
+    let y = cr.y + row.y + row.line * 0.5
+    let layer = LAYER_GLASS_CHROME
+    let size = row.font
+    let label = ctx_measure_text(mut ctx, row.label, size, 590u32, false)
+    let val = ctx_measure_text(mut ctx, row.readout, size * 0.94, 530u32, false)
+    let need = label.w + val.w + size + 32.0
+    if need > r.w {
+        size = fmax_f32(12.0, size * (r.w - 32.0) / (need - 32.0))
+        label = ctx_measure_text(mut ctx, row.label, size, 590u32, false)
+        val = ctx_measure_text(mut ctx, row.readout, size * 0.94, 530u32, false)
+    }
+    let left = r.x + 5.0
+    if row.symbol != "" {
+        ctx_add_symbol(mut ctx, layer, row.symbol, left + size * 0.57, y, size, 480u32, ink, VIBRANCY_NONE)
+        left += size + 9.0
+    }
+    let right = rect_right(r) - val.w - 5.0
+    let _ = ctx_add_text_truncated(mut ctx, layer, row.label, left, y - label.h * 0.5, fmax_f32(1.0, right - left - 6.0),
+        size, 590u32, false, ink, VIBRANCY_NONE)
+    let _ = ctx_add_text_truncated(mut ctx, layer, row.readout, right, y - val.h * 0.5, val.w + 1.0,
+        size * 0.94, 530u32, false, ink, VIBRANCY_NONE)
+    if part.state.fine && right - left - label.w > 54.0 {
+        let fine = ctx_measure_text(mut ctx, "Fine", 12.0, 570u32, false)
+        let _ = ctx_add_text_truncated(mut ctx, layer, "Fine", left + label.w + 10.0, y - fine.h * 0.5, 40.0,
+            12.0, 570u32, false, color_with_alpha(ink, 0.78), VIBRANCY_NONE)
+    }
+    let n = row.captions.len()
+    if n < 2u64 { return }
+    let gap = part.rail.travel / (n - 1u64).to_f32()
+    let mark = fmin_f32(size * 0.8, gap * 0.30)
+    for i in 0..n {
+        if gap < 54.0 && i % 2u64 == 1u64 { continue }
+        let text = row.captions[i]
+        let m = ctx_measure_text(mut ctx, text, mark, 540u32, false)
+        let x = r.x + part.rail.inset + gap * i.to_f32() - m.w * 0.5
+        let _ = ctx_add_text_truncated(mut ctx, layer, text, x, rect_bottom(r) + 1.0, m.w + 1.0, mark, 540u32, false, ink, VIBRANCY_NONE)
+    }
+}
+
+priv fn ui_draw_slider(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: GlassSlider, photo: u32) needs { BkHost } {
+    let f = ui_slider_frame(mut rt, part, ctx_reduce_motion(ctx))
+    let row = part.row
+    let r = Rect.new(cr.x + row.x, cr.y + row.track_y(), part.rail.width, part.rail.height)
+    let light = if row.appearance == 0u64 { ctx.is_light_mode } else { row.appearance == 1u64 }
+    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let ink = if light { Color.hex(0x0B1724u32, 1.0) } else { Color.white(1.0) }
+    ctx_push_decorative(mut ctx)
+    if row.panel_h > 0.0 {
+        let panel = Rect.new(r.x - row.padding, cr.y + row.y - 15.0, r.w + row.padding * 2.0, row.panel_h)
+        ui_slider_panel(mut ctx, panel, light, flat)
+    }
+    if part.state.spec.toggle {
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, row.label, r.x - 145.0, r.y + 14.0,
+            140.0, 15.0, 590u32, false, ink, VIBRANCY_NONE)
+    } else { ui_slider_labels(mut ctx, cr, r, part, ink) }
+    if row.histogram { ui_slider_histogram(mut ctx, r, part, photo, ink) }
+    ui_slider_rail(mut ctx, r, part, f, light, flat)
+    if part.state.held && !part.state.spec.toggle {
+        let x = if part.state.active is .High { f.high.x } else { f.low.x }
+        let width = fmin_f32(r.w, ctx_measure_text(mut ctx, row.readout, 13.0, 590u32, false).w + 26.0)
+        let left = r.x + fclamp_f32(x - width * 0.5, 0.0, r.w - width)
+        let pill = Rect.new(left, fmax_f32(cr.y, r.y - row.line - 34.0), width, 28.0)
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, pill, Color.hex(0x102031u32, 0.96), 14.0, 0.0, Color.clear())
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, row.readout, pill.x + 13.0, pill.y + 6.0,
+            width - 23.0, 13.0, 590u32, false, Color.white(1.0), VIBRANCY_NONE)
+    }
+    ctx_pop_decorative(mut ctx)
+}

@@ -1,0 +1,140 @@
+namespace dial
+
+pub struct Data { pub print: str = "" }
+
+@derive(Copy, Eq)
+pub enum Mode { Continuous, Stepped, Range, Trim }
+
+@derive(Copy, Eq)
+pub enum Control { Exposure, Saturation, Kelvin, Levels, Trim, Enabled, Brightness }
+
+pub struct Win {
+    pub trim: dialkit.State = dialkit.State.new(dialkit.Spec { min: -30.0, max: 30.0, range: true, min_gap: 12.0 }, dialkit.Values { low: -18.0, high: 15.0 })
+    pub enabled: dialkit.State = dialkit.State.new(dialkit.Spec { toggle: true }, dialkit.Values { low: 1.0 })
+    pub brightness: dialkit.State = dialkit.State.new(dialkit.Spec {}, dialkit.Values { low: 0.5 })
+    pub exposure: dialkit.State = dialkit.State.new(dialkit.Spec { min: -2.0, max: 2.0, center: true }, dialkit.Values { low: 0.0 })
+    pub saturation: dialkit.State = dialkit.State.new(dialkit.Spec { max: 250.0 }, dialkit.Values { low: 100.0 })
+    pub kelvin: dialkit.State = dialkit.State.new(dialkit.Spec { min: 3000.0, max: 8000.0, steps: 20u32 }, dialkit.Values { low: 5500.0 })
+    pub levels: dialkit.State = dialkit.State.new(dialkit.Spec { max: 255.0, steps: 255u32, range: true, min_gap: 48.0 }, dialkit.Values { low: 14.0, high: 241.0 })
+    pub mode: Mode = .Continuous
+    pub style: dialkit.Style = dialkit.Style.standard()
+    pub accent: bloodkit.Color = bloodkit.Color.hex(0x007AFFu32, 1.0)
+    pub appearance: u64 = 0u64
+    pub settings: bool = false
+    pub photo: str = ""
+}
+
+pub enum Msg {
+    Input(Control, dialkit.Event, dialkit.Rail, bool), Cancel, Mode(Mode),
+    Clear, Settings, Close, Reset, Copy, Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "stepped" { win.mode = .Stepped }
+    if scene == "trim" { win.mode = .Trim }
+    if scene == "range" { win.mode = .Range }
+    if scene == "settings" { win.settings = true }
+    win
+}
+
+fn byte(c: f32) -> u32 { (std.num.clamp(c, 0.0, 1.0) * 255.0).round().to_u32() }
+
+fn Win.material(w: Win) -> dialkit.Style {
+    let style = w.style
+    style.accent = (byte(w.accent.r) << 16) | (byte(w.accent.g) << 8) | byte(w.accent.b)
+    style.resolved()
+}
+
+fn Win.grade(w: Win) -> bloodkit.PhotoGrade {
+    if w.enabled.preview.low < 0.5 { return bloodkit.PhotoGrade {} }
+    let span = w.levels.preview.high - w.levels.preview.low
+    bloodkit.PhotoGrade {
+        enabled: true, gain: (w.exposure.preview.low * 0.34657359).exp() * 255.0 / span,
+        saturation: w.saturation.preview.low / 100.0, warmth: (w.kelvin.preview.low - 5500.0) / 2500.0,
+        offset: -w.levels.preview.low / span + (w.brightness.preview.low - 0.5) * 0.45,
+    }
+}
+
+fn Win.cancel(mut w: Win) {
+    let r = dialkit.Rail {}
+    let _ = w.trim.handle(r, .Cancel)
+    let _ = w.enabled.handle(r, .Cancel)
+    let _ = w.brightness.handle(r, .Cancel)
+    let _ = w.exposure.handle(r, .Cancel)
+    let _ = w.saturation.handle(r, .Cancel)
+    let _ = w.kelvin.handle(r, .Cancel)
+    let _ = w.levels.handle(r, .Cancel)
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+fn adjust(mut s: dialkit.State, event: dialkit.Event, rail: dialkit.Rail, touch: bool, mut fx: bloodkit.Effects<Msg>) {
+    let was = s.preview
+    let _ = s.handle(rail, event)
+    if !touch || (s.spec.steps == 0u32 && !s.spec.toggle && !s.spec.center) || s.spec.range { return }
+    if event is .Down(_) { fx.haptic_prepare(bloodkit.HAPTIC_LEVEL) }
+    if s.spec.toggle {
+        if event is .Up(_) && s.value.low != was.low { fx.haptic(bloodkit.HAPTIC_LEVEL) }
+        return
+    }
+    if was != s.preview && (!s.spec.center || s.preview.low == 0.0) && !(event is .Cancel) && !s.immediate {
+        fx.haptic(bloodkit.HAPTIC_LEVEL)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Input(control, event, rail, touch) => {
+            match control {
+                .Trim => adjust(mut win.trim, event, rail, touch, mut fx),
+                .Enabled => adjust(mut win.enabled, event, rail, touch, mut fx),
+                .Brightness => adjust(mut win.brightness, event, rail, touch, mut fx),
+                .Exposure => adjust(mut win.exposure, event, rail, touch, mut fx),
+                .Saturation => adjust(mut win.saturation, event, rail, touch, mut fx),
+                .Kelvin => adjust(mut win.kelvin, event, rail, touch, mut fx),
+                .Levels => adjust(mut win.levels, event, rail, touch, mut fx),
+            }
+        },
+        .Cancel => win.cancel(),
+        .Mode(mode) => { win.cancel(); win.mode = mode },
+        .Clear => {
+            let r = dialkit.Rail {}
+            let _ = win.enabled.handle(r, .Reset(dialkit.Values { low: 1.0 }))
+            let _ = win.brightness.handle(r, .Reset(dialkit.Values { low: 0.5 }))
+            let _ = win.trim.handle(r, .Reset(dialkit.Values { low: -18.0, high: 15.0 }))
+            let _ = win.exposure.handle(r, .Reset(dialkit.Values { low: 0.0 }))
+            let _ = win.saturation.handle(r, .Reset(dialkit.Values { low: 100.0 }))
+            let _ = win.kelvin.handle(r, .Reset(dialkit.Values { low: 5500.0 }))
+            let _ = win.levels.handle(r, .Reset(dialkit.Values { low: 0.0, high: 255.0 }))
+        },
+        .Settings => { win.cancel(); win.settings = true },
+        .Close => win.settings = false,
+        .Reset => {
+            win.style = dialkit.Style.standard()
+            win.accent = bloodkit.Color.hex(win.style.accent, 1.0)
+            win.appearance = 0u64
+        },
+        .Copy => { fx.copy_text(win.material().literal()); fx.announce("Blood style copied") },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.cancel(); win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try the sliders.") }
+        },
+        .Restore => { win.cancel(); win.photo = "" },
+    }
+}
