@@ -1,0 +1,95 @@
+namespace beaconkit
+
+@derive(Copy, Eq)
+pub enum Phase { Down, Move, Up, Cancel }
+
+@derive(Copy, Eq)
+pub struct Pointer {
+    pub id: u32
+    pub phase: Phase
+    pub x: f32
+    pub y: f32
+    pub ms: f64
+}
+
+@derive(Copy, Eq)
+struct Gesture {
+    x: f32 = 0.0
+    y: f32 = 0.0
+    at: f64 = 0.0
+    last: f32 = 0.0
+    speed: f32 = 0.0
+    horizontal: bool = false
+    dragging: bool = false
+}
+
+pub fn Center.cancel(mut s: Center) {
+    s.gesture = Gesture {}
+    s.held = 0u32
+    s.moving = true
+}
+
+priv fn rubber(x: f32) -> f32 { x * 0.48 / (1.0 + x.abs() / 65.0) }
+
+/// Points stay relative to the original capture region. The moving toast
+/// cannot change the drag's coordinate space. A release returns true on dismiss.
+pub fn Center.input(mut s: Center, p: Pointer) -> bool {
+    let i = s.index(p.id)
+    if i >= s.cards.len() || s.cards[i].closing { return false }
+    if !std.f32.is_finite(p.x) || !std.f32.is_finite(p.y) || !std.f64.is_finite(p.ms) || p.phase is .Cancel {
+        if s.held == p.id { s.cancel() }
+        return false
+    }
+    if p.phase is .Down {
+        if s.held != 0u32 { return false }
+        let m = s.cards[i].motion.clone()
+        s.held = p.id
+        s.gesture = Gesture { x: p.x - m.dx.value, y: p.y - m.dy.value, at: p.ms }
+        s.moving = true
+        return false
+    }
+    if s.held != p.id { return false }
+    let g = s.gesture
+    let x = std.num.clamp(p.x - g.x, -8192.0, 8192.0)
+    let y = std.num.clamp(p.y - g.y, -8192.0, 8192.0)
+    if !g.dragging && std.num.max(x.abs(), y.abs()) >= 5.0 {
+        g.dragging = true
+        g.horizontal = x.abs() > y.abs()
+    }
+    let top = s.style.origin.index() < 3u32
+    let outward = if top { -1.0f32 } else { 1.0f32 }
+    let distance = if g.horizontal { x } else { y * outward }
+    if g.dragging {
+        let dt = std.num.clamp((p.ms - g.at).to_f32(), 0.0, 1000.0)
+        if dt > 85.0 { g.speed = 0.0 }
+        if distance != g.last && dt > 0.0 {
+            let instant = (distance - g.last) * 1000.0 / std.num.max(8.0f32, dt)
+            g.speed = std.num.clamp(g.speed * 0.24 + instant * 0.76, -3400.0, 3400.0)
+            g.at = p.ms
+        }
+        g.last = distance
+        s.cards[i].motion.dx.set(if g.horizontal { x } else { rubber(x) })
+        s.cards[i].motion.dy.set(if !g.horizontal && distance >= 0.0 { y } else { rubber(y) })
+        s.moving = true
+    }
+    s.gesture = g
+    if !(p.phase is .Up) { return false }
+    s.cancel()
+    if !g.dragging {
+        if s.count() > 1u32 && s.style.stack is .Compact { s.expanded = !s.expanded }
+        return false
+    }
+    let directed = if g.horizontal { distance.abs() } else { distance }
+    let threshold = if g.horizontal { std.num.min(96.0f32, s.cards[i].pose.w * 0.34) } else { 32.0f32 }
+    let flick = directed > 10.0 && g.speed.abs() >= 520.0 && distance * g.speed > 0.0
+    let release = directed >= threshold || flick
+    let velocity = if release { g.speed } else { std.num.clamp(g.speed, -320.0, 320.0) }
+    if g.horizontal { s.cards[i].motion.dx.speed = velocity }
+    else { s.cards[i].motion.dy.speed = velocity * outward }
+    if release {
+        s.cards[i].motion.fling = true
+        s.cards[i].motion.side = if g.horizontal { if x < 0.0 { -1.0 } else { 1.0 } } else { 0.0 }
+        s.finish(i, .Swipe)
+    }
+    release
+}

@@ -1,0 +1,132 @@
+namespace postcard
+
+/// A local photo sharing simulation. Only this example knows about sending,
+/// saving and undo. The component receives ordinary notices with stable ids.
+@derive(Eq)
+pub struct Demo {
+    pub center: beaconkit.Center = beaconkit.Center {}
+    pub sample: u32 = 0u32
+    pub saved: bool = false
+    pub serial: u32 = 0u32
+    pub pending: u32 = 0u32
+    pub delay: f32 = 0.0
+    pub announcement: str = ""
+    stage: u32 = 0u32
+    retrying: bool = false
+    pinned: bool = false
+}
+
+priv fn Demo.post(mut d: Demo, move n: beaconkit.Notice) {
+    let text = n.title.clone()
+    if d.center.show(move n) { d.announcement = move text }
+}
+
+priv fn Demo.save(mut d: Demo) {
+    d.saved = true
+    d.post(beaconkit.Notice {
+        id: d.serial, title: "Saved to Library", body: "Headlands.jpg is ready.", title_width: 119.0, kind: .Success, action: "Undo", action_width: 38.0,
+        duration_ms: if d.pinned { 0.0 } else { -1.0 },
+    })
+}
+
+priv fn Demo.send(mut d: Demo, id: u32) {
+    if d.sample == 1u32 {
+        d.post(beaconkit.Notice { id, title: "Exporting photo", action: "Cancel", total_mb: 64u32, kind: .Loading, fraction: 0.0 })
+    } else { d.post(beaconkit.Notice { id, title: "Sending photo…", title_width: 118.0, kind: .Loading }) }
+    d.pending = id
+    d.delay = if d.sample == 1u32 { 5200.0 } else { 1450.0 }
+}
+
+/// 0 Save, 1 Export, 2 Error, 3 Stack. Pin the first preview for inspection.
+pub fn Demo.play(mut d: Demo, sample: u32, pinned: bool) {
+    d.center.cancel()
+    d.center.clear()
+    d.sample = std.num.min(sample, 3u32)
+    d.pending = 0u32
+    d.delay = 0.0
+    d.stage = 0u32
+    d.retrying = false
+    d.pinned = pinned
+    d.serial += 1u32
+    if d.sample == 0u32 { d.save() }
+    else if d.sample == 3u32 {
+        d.post(beaconkit.Notice { id: d.serial, title: "Shared album", body: "Mira added three photos.", action: "View", title_width: 86.0, duration_ms: if pinned { 0.0 } else { -1.0 } })
+        d.stage = 1u32
+        d.delay = 135.0
+    } else { d.send(d.serial) }
+}
+
+pub fn Demo.action(mut d: Demo, id: u32) -> bool {
+    let i = d.center.index(id)
+    if i >= d.center.cards.len() { return false }
+    let label = d.center.cards[i].notice.action.clone()
+    if !d.center.action(id) { return false }
+    if label == "Cancel" { d.pending = 0u32; d.delay = 0.0; d.announcement = "Export cancelled" }
+    if label == "View" || label == "Reply" { d.announcement = "${label} selected" }
+    if label == "Undo" {
+        d.saved = false
+        d.post(beaconkit.Notice { id, title: "Save undone", title_width: 92.0 })
+    } else if label == "Retry" {
+        d.retrying = true
+        d.send(id)
+    }
+    true
+}
+
+pub fn Demo.clear(mut d: Demo) {
+    d.pending = 0u32
+    d.stage = 0u32
+    d.delay = 0.0
+    d.center.cancel()
+    d.center.clear()
+}
+
+priv fn Demo.complete(mut d: Demo) {
+    if d.stage > 0u32 {
+        d.serial += 1u32
+        if d.stage == 1u32 {
+            d.post(beaconkit.Notice { id: d.serial, title: "Alex", body: "Can you share the original?", action: "Reply", kind: .Info, duration_ms: if d.pinned { 0.0 } else { -1.0 } })
+            d.stage = 2u32
+            d.delay = 135.0
+        } else {
+            d.stage = 0u32
+            d.save()
+        }
+        return
+    }
+    let id = d.pending
+    d.pending = 0u32
+    let i = d.center.index(id)
+    if i >= d.center.cards.len() || d.center.cards[i].closing || !(d.center.cards[i].notice.kind is .Loading) { return }
+    let duration = if d.pinned { 0.0f32 } else { -1.0f32 }
+    if d.sample == 1u32 {
+        d.post(beaconkit.Notice { id, title: "Saved", body: "Headlands.jpg · 64 MB", kind: .Success, duration_ms: duration })
+    } else if d.sample == 2u32 && !d.retrying {
+        d.post(beaconkit.Notice { id, title: "Send failed", title_width: 82.0, action: "Retry", action_width: 39.0, kind: .Error, duration_ms: duration })
+    } else {
+        d.post(beaconkit.Notice { id, title: "Photo sent", title_width: 81.0, kind: .Success, duration_ms: duration })
+    }
+}
+
+pub fn Demo.step(mut d: Demo, v: beaconkit.View, elapsed_ms: f32) {
+    let ms = if std.f32.is_finite(elapsed_ms) { std.num.clamp(elapsed_ms, 0.0, 3600000.0) } else { 0.0f32 }
+    while d.delay > 0.0 && ms >= d.delay {
+        let interval = d.delay
+        d.center.advance(v, interval)
+        ms -= interval
+        d.delay = 0.0
+        d.complete()
+    }
+    d.delay = std.num.max(0.0f32, d.delay - ms)
+    if d.pending != 0u32 && d.sample == 1u32 {
+        if !d.center.progress(d.pending, 1.0 - d.delay / 5200.0) { d.delay = 0.0; d.pending = 0u32 }
+    }
+    d.center.advance(v, ms)
+}
+
+pub fn Demo.next_ms(d: Demo) -> f32 {
+    if d.pending != 0u32 && d.sample == 1u32 { return std.num.min(60.0f32, d.delay) }
+    if d.delay <= 0.0 { return d.center.remaining_ms }
+    if d.center.remaining_ms <= 0.0 { return d.delay }
+    std.num.min(d.delay, d.center.remaining_ms)
+}

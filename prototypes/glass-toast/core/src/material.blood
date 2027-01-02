@@ -1,0 +1,77 @@
+namespace beaconkit
+
+/// A preset supplies defaults. Explicit blur and tint always win, including zero.
+@derive(Copy, Eq)
+pub enum Material { Clear, Regular, Tinted }
+
+pub fn Material.at(i: u32) -> Material {
+    if i == 1u32 { .Regular } else if i == 2u32 { .Tinted } else { .Clear }
+}
+
+pub fn Material.index(m: Material) -> u32 {
+    match m { .Clear => 0u32, .Regular => 1u32, .Tinted => 2u32 }
+}
+
+pub fn Material.blur(m: Material) -> f32 {
+    match m { .Clear => 1.5, .Regular => 9.0, .Tinted => 4.0 }
+}
+
+pub fn Material.tint(m: Material) -> f32 {
+    match m { .Clear => 0.05, .Regular => 0.20, .Tinted => 0.28 }
+}
+
+/// Shared surface parameters and foreground polarity for the Metal, WebGPU
+/// and software renderers. Blur is in points, face components are sRGB.
+@derive(Copy, Eq)
+pub struct Glass {
+    pub dark_ink: bool
+    pub red: f32
+    pub green: f32
+    pub blue: f32
+    pub amount: f32
+    pub saturation: f32
+    pub blur: f32
+    pub refraction: f32
+}
+
+pub fn Style.with_material(s: Style, material: Material) -> Style {
+    let next = s
+    next.material = material
+    next.blur = material.blur()
+    next.tint = material.tint()
+    next
+}
+
+/// Meter one patch of the underlying photo in sRGB, with a negative sample
+/// while the image is loading. Opaque is for accessibility overrides.
+@derive(Copy, Eq)
+pub struct Backdrop {
+    pub luma: f32 = -1.0
+    pub dark: bool = false
+    pub opaque: bool = false
+}
+
+/// One ink choice for the whole label, even over patterned images.
+pub fn Style.glass(s: Style, behind: Backdrop) -> Glass {
+    let st = s.resolved()
+    let dark = behind.dark
+    let opaque = behind.opaque
+    let tinted = st.material is .Tinted
+    let red = (st.accent >> 16).to_f32() / 255.0
+    let green = ((st.accent >> 8) & 255u32).to_f32() / 255.0
+    let blue = (st.accent & 255u32).to_f32() / 255.0
+    let y = clean(behind.luma, -1.0)
+    let sample = if tinted { y + (red * 0.2126 + green * 0.7152 + blue * 0.0722 - y) * st.tint } else { y }
+    let dark_ink = if opaque || st.material is .Regular || y < 0.0 { !dark } else { sample >= if dark { 0.51 } else { 0.45 } }
+    let stain = tinted && !opaque
+    Glass {
+        dark_ink,
+        red: if stain { red } else if dark_ink { 1.0 } else { 0.025 },
+        green: if stain { green } else if dark_ink { 1.0 } else { 0.035 },
+        blue: if stain { blue } else if dark_ink { 1.0 } else { 0.055 },
+        amount: if opaque { 1.0 } else { st.tint },
+        saturation: if st.material is .Regular { 1.32 } else { 1.14 },
+        blur: if opaque { 0.0 } else { st.blur },
+        refraction: if opaque { 0.0 } else { st.refraction },
+    }
+}
