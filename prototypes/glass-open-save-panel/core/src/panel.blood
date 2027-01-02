@@ -1,0 +1,222 @@
+namespace chordkit
+
+fn Studio.fg(d: Studio) -> u32 { if d.light { 0x142130u32 } else { 0xFFFFFFu32 } }
+fn dot(i: u64) -> u32 { match i { 0u64 => 0xFF665Eu32, 1u64 => 0xFFBA32u32, _ => 0x36D6ACu32 } }
+
+fn Scene.pill(mut s: Scene, id: str, text: str, b: contextmenu.Box, fg: u32, active: bool = false) {
+    s.fill(inset(b, 3.0, 6.0), 16.0, if active { 0x0767DBu32 } else { fg }, if active { 0.96 } else if s.hot == id { 0.19 } else { 0.09 })
+    s.label(text, inset(b, 6.0, 0.0), 13.0, 590u32, "center", if active { 0xFFFFFFu32 } else { fg })
+    s.hit(id,text,b)
+}
+
+fn Scene.editor(mut s: Scene, id: str, label: str, value: str, b: contextmenu.Box) {
+    s.fill(inset(b, 2.0, 6.0), 12.0, 0x0B1626u32, 0.66)
+    s.hit(id,label,b,"textbox",Status {},"",value,16.0)
+}
+
+fn Studio.sidebar(d: Studio, mut s: Scene, b: contextmenu.Box, popup: bool) {
+    let y = b.y + 8.0
+    for i in 0u64..8u64 {
+        if popup && i >= 5u64 { break }
+        if !popup && (i == 0u64 || i == 3u64 || i == 5u64) {
+            if y + 69.0 > b.bottom() { break }
+            s.label(match i { 0u64 => "Favorites", 3u64 => "Locations", _ => "Tags" },
+                box(b.x + 18.0,y,b.w - 28.0,25.0),12.0,680u32,"left",d.fg(),0.65)
+            y += 25.0
+        }
+        if y + 44.0 > b.bottom() { break }
+        let r = box(b.x + 8.0,y,b.w - 16.0,44.0)
+        let title = location(i)
+        let id = title.clone()
+        let on = d.path == title
+        if i >= 5u64 {
+            title = tag_name(i - 5u64); id = "filter${i - 5u64}"
+            on = d.tag_filter == (1u64 << (i - 5u64))
+            s.fill(box(r.x + 14.0,y + 17.0,10.0,10.0),5.0,dot(i - 5u64),1.0)
+        } else {
+            let icon = match i { 0u64 => "folder", 1u64 => "photo", 2u64 => "arrow.down.circle", 3u64 => "desktopcomputer", _ => "cloud" }
+            s.icon(icon,r.x + 19.0,y + 22.0,17.0,if d.light { 0x005FBFu32 } else { 0x8CD5FFu32 })
+        }
+        if on || id == d.hot { s.fill(inset(r,0.0,4.0),10.0,d.fg(),if on { 0.14 } else { 0.07 }) }
+        s.label(title,box(r.x + 36.0,y,r.w - 40.0,44.0),14.0,540u32,"left",d.fg())
+        s.hit(id,title,r,"button",Status { selected: on })
+        y += 44.0
+    }
+}
+
+fn Scene.picture(mut s: Scene, image: str, b: contextmenu.Box, radius: f32) {
+    s.frame.ink.push(glasscontrols.Ink { kind: "picture", box: b, text: image.clone(), size: radius })
+}
+
+fn Studio.files(mut d: Studio, mut s: Scene, b: contextmenu.Box, touch: bool) {
+    let items = d.matches()
+    let area = b
+    let grid = d.view == 1u64
+    let column = d.view == 2u64
+    let fg = d.fg()
+    if items.len() == 0u64 { s.label("No files",b,14.0,540u32,"center",fg); return }
+    if !grid && b.w >= (if column { 355.0 } else { 590.0 }) && b.h >= 175.0 {
+        let pw = b.w * (if column { 0.45 } else { 0.32 })
+        area.w -= pw
+        let p = box(area.right(),b.y,pw,b.h)
+        s.fill(box(p.x,p.y,1.0,p.h),0.0,fg,0.14)
+        let f = d.entries[d.preview]
+        if f.selected && !f.folder {
+            let h = std.num.min(p.h - 89.0,p.w * 0.96)
+            s.picture(f.image,box(p.x + 14.0,p.y + 16.0,p.w - 28.0,h),10.0)
+            s.label(f.name,box(p.x + 8.0,p.y + h + 23.0,p.w - 16.0,24.0),14.0,660u32,"center",fg)
+            s.label("${f.size}  ·  ${f.modified}",box(p.x,p.y + h + 48.0,p.w,21.0),12.0,480u32,"center",fg,1.0)
+        } else { s.label("Preview",p,14.0,550u32,"center",fg,0.6) }
+    }
+    let details = area.w >= 415.0 && !grid && !column
+    if !grid && area.h >= 120.0 {
+        s.label("Name",box(area.x + 9.0,area.y,90.0,26.0),12.0,650u32,"left",fg,0.72)
+        if details {
+            s.label("Modified",box(area.right() - 162.0,area.y,90.0,26.0),12.0,650u32,"left",fg,0.72)
+            s.label("Size",box(area.right() - 78.0,area.y,68.0,26.0),12.0,650u32,"right",fg,0.72)
+        }
+        area.y += 26.0; area.h -= 26.0
+    }
+    let cols = if grid { std.num.max(1u64,(area.w / 122.0).to_u64()) } else { 1u64 }
+    let w = area.w / cols.to_f32()
+    let h = if grid { std.num.min(112.0,area.h) } else if touch { 44.0 } else { 24.0 }
+    if area.h < h || h < 44.0 && grid { return }
+    let capacity = (area.h / h).to_u64() * cols
+    d.offset = std.num.min(d.offset,items.len() - std.num.min(items.len(),capacity))
+    for n in 0u64..std.num.min(capacity,items.len() - d.offset) {
+        let i = items[n + d.offset]
+        let f = d.entries[i]
+        let id = "row${i}"
+        let r = box(area.x + (n % cols).to_f32() * w,area.y + (n / cols).to_f32() * h,w,h)
+        let color = if f.selected { 0xFFFFFFu32 } else { fg }
+        if f.selected { s.fill(inset(r,1.0,0.0),6.0,0x005CC8u32,1.0) }
+        else if id == d.hot || n % 2u64 == 1u64 { s.fill(inset(r,1.0,0.0),6.0,fg,if id == d.hot { 0.12 } else { 0.049 }) }
+        if grid {
+            if f.folder { s.icon("folder",r.x + w * 0.5,r.y + (h - 19.0) * 0.5,19.0,color) }
+            else { s.picture(f.image,box(r.x + 11.0,r.y + 6.0,w - 22.0,h - 30.0),6.0) }
+            s.label(f.name,box(r.x + 4.0,r.bottom() - 24.0,w - 8.0,24.0),12.0,520u32,"center",color)
+        } else {
+            if f.folder { s.icon("folder",r.x + 17.0,r.y + h * 0.5,16.0,color) }
+            else { s.picture(f.image,box(r.x + 9.0,r.y + h * 0.5 - 8.0,16.0,16.0),3.0) }
+            let end = r.right() - (if details { 167.0 } else { 5.0 })
+            s.label(f.name,box(r.x + 32.0,r.y,end - r.x - 71.0,h),13.0,510u32,"left",color)
+            for j in 0u64..3u64 {
+                if (f.tags & (1u64 << j)) != 0u64 { s.fill(box(end - 13.0,r.y + h * 0.5 - 5.0,10.0,10.0),5.0,dot(j),1.0); end -= 12.0 }
+            }
+            if details {
+                s.label(f.modified,box(r.right() - 162.0,r.y,86.0,h),12.0,470u32,"left",color,1.0)
+                s.label(f.size,box(r.right() - 78.0,r.y,68.0,h),12.0,470u32,"right",color,1.0)
+            }
+        }
+        s.hit(id,f.name,r,"button",Status { selected: f.selected })
+    }
+}
+
+pub fn Studio.frame(mut d: Studio, v: contextmenu.View) -> glasscontrols.Frame {
+    d.seed()
+    let a = v.lane(contextmenu.Point {})
+    let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let split = a != z
+    let fg = d.fg()
+    let s = Scene { style: Style {}, hot: d.hot.clone() }
+    let mode = if d.save { "Save" } else { "Open" }
+    let w = std.num.min(a.w,362.0)
+    let bar = box(a.x + (a.w - w) * 0.5,a.y,w,48.0)
+    s.plate("settings",bar,24.0)
+    let step = w * 0.29
+    s.pill("mode",if d.save { "Save ⇄" } else { "Open ⇄" },box(bar.x,bar.y + 2.0,step,44.0),fg)
+    s.pill("theme",if d.light { "Light" } else { "Dark" },box(bar.x + step,bar.y + 2.0,step,44.0),fg)
+    s.pill("clarity",match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" },
+        box(bar.x + step * 2.0,bar.y + 2.0,w - step * 2.0,44.0),fg)
+    let room = if split { z } else { box(a.x,a.y + 56.0,a.w,a.h - 56.0) }
+    let pw = std.num.min(room.w,1024.0)
+    let ph = std.num.min(room.h,600.0)
+    let panel = box(room.x + (room.w - pw) * 0.5,room.y + (room.h - ph) * 0.5,pw,ph)
+    s.plate("panel",panel,20.0)
+    let side: f32 = if !split && pw >= 710.0 { 182.0 } else { 0.0 }
+    if split {
+        let rail = box(a.x,a.y + 56.0,a.w,a.h - 56.0)
+        s.plate("sidebar",rail,20.0)
+        d.sidebar(mut s,rail,false)
+    } else if side > 0.0 { d.sidebar(mut s,box(panel.x,panel.y,side,ph),false) }
+    let b = box(panel.x + side,panel.y,pw - side,ph)
+    s.fill(b,if side > 0.0 { 16.0 } else { 20.0 },if d.light { 0xF9FBFFu32 } else { 0x101B29u32 },0.63)
+    let r = inset(b,8.0,4.0)
+    let x = r.x
+    let y = r.y
+    let width = r.w
+    let wide = width >= 440.0
+    let stacked = !wide && ph >= 340.0
+    let arrow: f32 = if width >= 205.0 { 44.0 } else { 0.0 }
+    if arrow > 0.0 {
+        for i in 0u64..2u64 {
+            let left = i == 0u64
+            let bx = x + i.to_f32() * arrow
+            let disabled = if left { d.cursor == 0u64 } else { d.cursor + 1u64 >= d.history.len() }
+            s.icon(if left { "chevron.backward" } else { "chevron.forward" },bx + 22.0,y + 22.0,16.0,fg,if disabled { 0.4 } else { 1.0 })
+            s.hit(if left { "back" } else { "forward" },if left { "Back" } else { "Forward" },box(bx,y,44.0,44.0),"button",Status { disabled })
+        }
+    }
+    let search = if wide { std.num.min(208.0,width * 0.32) } else { 0.0 }
+    let path = box(x + arrow * 2.0,y,width - arrow * 2.0 - 44.0 - search,44.0)
+    s.pill("path","${d.path}  ⌄",path,fg)
+    s.icon(match d.view { 0u64 => "list.bullet", 1u64 => "square.grid.2x2", _ => "sidebar.left" },path.right() + 22.0,y + 22.0,18.0,fg)
+    s.hit("view","Change file view",box(path.right(),y,44.0,44.0))
+    if wide { s.editor(":search","Search files",d.query,box(r.right() - search,y,search,44.0)) }
+    y += 44.0
+    if stacked { s.editor(":search","Search files",d.query,box(x,y,width,44.0)); y += 44.0 }
+    let bottom = r.bottom() - 44.0
+    let button = std.num.min(108.0,width * 0.3)
+    s.pill("new","New Folder",box(x,bottom,std.num.min(119.0,width - button * 2.0),44.0),fg)
+    s.pill("cancel","Cancel",box(r.right() - button * 2.0,bottom,button,44.0),fg)
+    s.pill("accept",mode,box(r.right() - button,bottom,button,44.0),fg,true)
+    if d.save {
+        let tagw = if stacked { width / 3.0 } else if wide { std.num.min(88.0,width * 0.18) } else { 0.0 }
+        let prefix: f32 = if width >= 300.0 { 65.0 } else { 0.0 }
+        if prefix > 0.0 { s.label("Save As",box(x + 4.0,y,61.0,44.0),13.0,580u32,"left",fg) }
+        s.editor(":name","Save As",d.filename,box(x + prefix,y,width - prefix - (if stacked { 0.0 } else { tagw * 3.0 }),44.0))
+        y += 44.0
+        if tagw > 0.0 {
+            for i in 0u64..3u64 {
+                let t = box(r.right() - (3u64 - i).to_f32() * tagw,if stacked { y } else { y - 44.0 },tagw,44.0)
+                let on = (d.tags & (1u64 << i)) != 0u64
+                s.fill(inset(t,3.0,7.0),15.0,dot(i),if on { 0.34 } else { 0.07 })
+                s.fill(box(t.x + 10.0,t.y + 17.0,10.0,10.0),5.0,dot(i),if on { 1.0 } else { 0.55 })
+                s.label(tag_name(i),box(t.x + 23.0,t.y,t.w - 26.0,44.0),12.0,570u32,"left",fg)
+                s.hit("tag${i}",tag_name(i),t,"button",Status { selected: on })
+            }
+            if stacked { y += 44.0 }
+        }
+        bottom -= 44.0
+        let fw = std.num.min(width * 0.39,178.0)
+        let format = match d.format { 0u64 => "SLIDE (.slide)", 1u64 => "PNG", _ => "JPEG" }
+        let preset = match d.preset { 0u64 => "Original", 1u64 => "Screen", _ => "Compact" }
+        s.pill("format","${format} ⌄",box(x,bottom,fw,44.0),fg)
+        s.pill("preset","${preset} ⌄",box(x + fw,bottom,fw,44.0),fg)
+        s.label(d.estimate(),box(x + fw * 2.0,bottom,width - fw * 2.0,44.0),12.0,620u32,"center",fg)
+    }
+    let body = box(x,y,width,bottom - y)
+    s.frame.layout.body = body
+    d.files(mut s,body,v.touch || width < 500.0)
+    d.card = contextmenu.Box {}
+    if !split && a.bottom() - panel.bottom() >= 74.0 && panel.w >= 250.0 {
+        d.card = box(panel.x,a.bottom() - 62.0,232.0,62.0)
+        s.fill(d.card,14.0,0x142333u32,1.0)
+        s.icon("folder",d.card.x + 26.0,d.card.y + 31.0,22.0,0x91D8FFu32)
+        s.label("Scribe  /  File Studio",box(d.card.x + 50.0,d.card.y + 8.0,175.0,24.0),14.0,660u32)
+        s.label("In-memory workspace",box(d.card.x + 50.0,d.card.y + 31.0,175.0,21.0),12.0,500u32,"left",0xB3CCE4u32)
+    }
+    let popup = Scene { style: Style {}, hot: d.hot.clone() }
+    if d.menu {
+        s.frame.targets = Vec.new()
+        let mw = std.num.min(225.0,panel.w)
+        let menu = box(std.num.min(panel.right() - mw,path.x),std.num.min(panel.bottom() - 236.0,path.bottom()),mw,236.0)
+        popup.plate("popover",menu,18.0)
+        popup.fill(menu,18.0,if d.light { 0xF2F5FAu32 } else { 0x172531u32 },0.94)
+        d.sidebar(mut popup,menu,true)
+    }
+    d.overlay = popup.frame
+    d.targets = s.frame.targets.clone()
+    for t in d.overlay.targets.view_of() { d.targets.push(t.clone()) }
+    s.frame
+}
