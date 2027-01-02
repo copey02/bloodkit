@@ -1,0 +1,97 @@
+namespace vesper
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub flight: itinerary.Flight = itinerary.Flight.demo()
+    pub settings: bool = false
+    pub saved: vesperkit.Style = vesperkit.Style {}
+    pub color: bloodkit.Color = bloodkit.Color.hex(0xFFB55Fu32, 1.0)
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(vesperkit.Event), Events(Vec<vesperkit.Event>, bool), Close, Discard, Reset, Copy, Announce }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> vesperkit.Frame {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        if w.scene == "alert" { let _ = w.flight.handle(.Confirm) }
+        if w.scene == "large" { let _ = w.flight.handle(.Expand(true)) }
+        if w.scene == "popover" {
+            let _ = w.flight.handle(.Dismiss)
+            let _ = w.flight.handle(.Inspect(contextmenu.Point { x: v.width * 0.75, y: 54.0 }))
+        }
+        if w.scene == "closed" { let _ = w.flight.handle(.Dismiss) }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // An idle display link can be asleep for minutes. Start a new spring
+    // from the event that woke it, not from the last idle frame.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.flight.control.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.announce(win: Win, mut fx: bloodkit.Effects<Msg>) {
+    let control = win.flight.control
+    if control.mode == "alert" && control.model.alert is .Some(a) {
+        fx.announce("Alert. ${a.title} ${a.message}")
+    } else if control.mode == "sheet" {
+        fx.announce("Sheet. ${control.model.sheet.title}. ${control.model.sheet.subtitle}")
+    } else { fx.announce(control.model.status.clone()) }
+}
+
+priv fn Win.receive(mut win: Win, event: vesperkit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    let action = win.flight.handle(event)
+    if action == "unsaved" { fx.announce("Unsaved changes. Cancel discards changes.") }
+    if action == "inspect" { fx.announce(win.flight.control.model.inspector.clone()) }
+    if action == "style" {
+        let _ = win.flight.handle(.Cancel)
+        win.saved = win.flight.control.style
+        win.settings = true
+    } else if action != "" {
+        if action == "alert" || action == "open" || action == "cancel" || action == "primary" ||
+            action == "destructive" || action == "submit" { win.announce(mut fx) }
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Announce => win.announce(mut fx),
+        .Close => win.settings = false,
+        .Discard => {
+            win.flight.control.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.flight.control.style = vesperkit.Style {}
+            win.color = bloodkit.Color.hex(win.flight.control.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.flight.control.style.literal()); fx.announce("Blood style copied") },
+    }
+}

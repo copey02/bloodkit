@@ -1,0 +1,75 @@
+namespace vesperkit
+
+fn clamp(x: f32, lo: f32, hi: f32, fallback: f32 = 0.0) -> f32 {
+    if !std.f32.is_finite(x) { fallback } else { std.num.clamp(x, lo, hi) }
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct Style {
+    pub width: f32 = 390.0
+    pub radius: f32 = 18.0
+    pub response: f32 = 0.32
+    pub tint: f32 = 0.45
+    pub blur: f32 = 4.0
+    pub refraction: f32 = 0.92
+    pub accent: u32 = 0xFFB55Fu32
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    Style { width: clamp(s.width, 288.0, 520.0, 390.0), radius: clamp(s.radius, 16.0, 20.0, 18.0),
+        response: clamp(s.response, 0.12, 0.8, 0.32), tint: clamp(s.tint, 0.0, 1.0, 0.45), blur: clamp(s.blur, 0.0, 24.0, 4.0),
+        refraction: clamp(s.refraction, 0.0, 1.0, 0.92), accent: s.accent & 0xFFFFFFu32 }
+}
+
+priv fn decimal(n: f32) -> str {
+    let v = (n * 1000.0).round().to_u32()
+    "${v / 1000u32}.${v / 100u32 % 10u32}${v / 10u32 % 10u32}${v % 10u32}"
+}
+
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    "vesperkit.Style {\n    width: ${decimal(v.width)}, radius: ${decimal(v.radius)},\n    response: ${decimal(v.response)}, tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    refraction: ${decimal(v.refraction)}, accent: ${v.accent}u32,\n}"
+}
+
+@derive(Eq, std.Json)
+pub struct Finish {
+    pub panel: contextmenu.Glass
+    pub lens: contextmenu.Glass
+    pub primary: contextmenu.Glass
+    pub destructive: contextmenu.Glass
+    pub style: Style
+}
+
+pub fn Finish.material(f: Finish, name: str) -> contextmenu.Glass {
+    if name == "primary" { f.primary } else if name == "destructive" { f.destructive }
+    else if name == "lens" { f.lens } else { f.panel }
+}
+
+priv fn tinted(base: contextmenu.Glass, rgb: u32) -> contextmenu.Glass {
+    let g = base
+    g.red = (rgb >> 16).to_f32() / 255.0
+    g.green = ((rgb >> 8) & 255u32).to_f32() / 255.0
+    g.blue = (rgb & 255u32).to_f32() / 255.0
+    g.amount = if g.opaque { 1.0 } else { 0.84 }
+    g.dark_ink = contextmenu.Style { accent: rgb }.glass(contextmenu.Backdrop {}).dark_accent_ink
+    g
+}
+
+pub fn Style.finish(s: Style, solid: bool, dark: bool = true) -> Finish {
+    let v = s.resolved()
+    let panel = contextmenu.Style { tint: v.tint, blur: v.blur, refraction: v.refraction }
+        .glass(contextmenu.Backdrop { dark, opaque: solid })
+    if !solid { panel.saturation = 1.17; panel.amount = v.tint }
+    let lens = panel
+    lens.red = if solid { 0.26 } else { 0.82 }
+    lens.green = if solid { 0.28 } else { 0.89 }
+    lens.blue = if solid { 0.33 } else { 1.0 }
+    if !solid {
+        lens.refraction = v.refraction * 1.25
+        lens.blur = v.blur * 0.53
+        lens.saturation = 1.24
+        lens.amount = 0.14 + v.tint * 0.48
+    }
+    if !dark { lens.red = 1.0; lens.green = 1.0; lens.blue = 1.0 }
+    Finish { panel, lens, primary: tinted(lens, v.accent), destructive: tinted(lens, 0xC32038u32), style: v }
+}

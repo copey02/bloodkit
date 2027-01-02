@@ -1,0 +1,51 @@
+namespace vesper
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u32() }
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let now = app.now()
+    app.title("Vesper")
+    app.on_background(.Input(.Suspend))
+    win.flight.control.dark = !app.is_light_mode()
+    let color = win.color
+    win.flight.control.style.accent = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b)
+    let events = app.take_panel_events()
+    let changed = false
+    if win.time < 0.0 { app.emit_once("opening", .Announce) }
+    app.page("plan", if env.touch { "" } else { "Vesper" }) { p =>
+        p.canvas("sky", 0.0, "Flight") { cv =>
+            let view = env.view(cv.width, cv.height)
+            changed = win.flight.control.view != view
+            let f = win.present(view, now, env.reduced)
+            let file = itinerary.Flight.artwork(view)
+            cv.panel_photo(std.path.join(data.media, "${file}.jpg"), vesperkit.rect(0.0, 0.0, cv.width, cv.height))
+            cv.modal("plan", bloodkit.ModalPanel { dark: win.flight.control.dark, frame: move f, style: win.flight.control.style,
+                blocked: win.settings }) { event => .Input(event.clone()) }
+        }
+    }
+    // A release in the same poll as rotation belongs to the old canvas.
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events, changed)) }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("width", "Sheet width", mut win.flight.control.style.width, 288.0, 520.0)
+                    s.slider("radius", "Corner radius", mut win.flight.control.style.radius, 16.0, 20.0)
+                    s.slider("bend", "Refraction", mut win.flight.control.style.refraction, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.flight.control.style.blur, 0.0, 24.0)
+                    s.slider("tint", "Clarity tint", mut win.flight.control.style.tint, 0.0, 1.0)
+                    s.slider("response", "Spring response", mut win.flight.control.style.response, 0.12, 0.8)
+                    s.color_picker("accent", "Accent", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood initializer", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}

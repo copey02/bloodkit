@@ -1,0 +1,354 @@
+namespace vesperkit
+
+priv fn desktop() -> contextmenu.View { contextmenu.View { width: 964.0, height: 638.0 } }
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 390.0, height: 795.0, touch: true } }
+
+priv fn fixture() -> Model {
+    let s = Sheet { title: "Export" }
+    let r = Row { id: "quality", title: "Quality", number: 12i32 }
+    r.options.push("Low")
+    r.options.push("High")
+    s.rows.push(move r)
+    s.rows.push(Row { id: "copies", title: "Copies", number: -5i32, minimum: 1i32, maximum: 3i32 })
+    s.details.push(Row { id: "size", title: "Size", value: "2 MB" })
+    s.details.push(Row { id: "type", title: "Type", value: "JPEG" })
+    s.details.push(Row { id: "where", title: "Where", value: "Desktop" })
+    Model { sheet: move s, alert: .Some(Alert { title: "Cancel export?", primary: "Pause", destructive: "Stop" }) }
+}
+
+priv fn opened() -> Control {
+    let c = Control.new(fixture())
+    let _ = c.handle(.Open)
+    move c
+}
+
+priv fn target(f: Frame, id: str) -> contextmenu.Box {
+    for t in f.targets.view_of() { if t.id == id { return t.box } }
+    contextmenu.Box {}
+}
+
+priv fn pointer(mut c: Control, phase: Phase, x: f32, y: f32, now: f64) -> str {
+    c.handle(.Pointer(phase, contextmenu.Point { x, y }, now))
+}
+
+test "only live targets can trigger commands and an exit keeps the barrier" {
+    let c = Control.new(fixture())
+    let a = c.frame(desktop())
+    assert(a.modal == "" && a.targets.len() == 2u64)
+    assert(c.handle(.Activate("open")) == "open")
+    assert(c.handle(.Activate("open")) == "")
+    let f = c.frame(desktop(), 500.0)
+    assert(f.modal == "sheet" && f.focus == "submit")
+    assert(c.handle(.Activate("destructive")) == "")
+    assert(c.handle(.Activate("submit")) == "submit")
+    let exit = c.frame(desktop(), 12.0)
+    assert(exit.moving && exit.modal == "sheet" && exit.targets.len() == 0u64)
+    assert(c.handle(.Activate("open")) == "")
+    assert(c.frame(desktop(), 600.0).focus == "open")
+}
+
+test "tab and backtab wrap inside the active dialog" {
+    let c = opened()
+    let f = c.frame(phone())
+    let _ = c.handle(.Key("tab"))
+    assert(c.focus == f.targets[0].id)
+    let _ = c.handle(.Key("backtab"))
+    assert(c.focus == "submit")
+    assert(c.handle(.Key("remove")) == "alert")
+    let a = c.frame(phone())
+    assert(a.modal == "alert" && a.focus == "primary" && a.targets.len() == 3u64)
+    let _ = c.handle(.Focus("submit"))
+    assert(c.focus == "primary")
+    let _ = c.handle(.Key("backtab"))
+    assert(c.focus == "cancel")
+    let _ = c.handle(.Key("tab"))
+    assert(c.focus == "primary")
+    assert(c.handle(.Key("enter")) == "primary")
+}
+
+test "cancel returns to the invoking sheet and escape closes one layer at a time" {
+    let c = opened()
+    let _ = c.frame(desktop())
+    let _ = c.handle(.Activate("plus-copies"))
+    let _ = c.handle(.Activate("more"))
+    let _ = c.frame(desktop())
+    assert(c.handle(.Activate("remove")) == "alert")
+    let _ = c.frame(desktop())
+    assert(c.handle(.Activate("submit")) == "")
+    assert(c.handle(.Key("escape")) == "cancel")
+    let f = c.frame(desktop())
+    assert(f.expanded && f.focus == "remove" && c.model.sheet.rows[1].number == 2i32)
+    assert(c.handle(.Key("escape")) == "unsaved")
+    assert(c.dirty && c.mode == "sheet")
+    let _ = c.frame(desktop(), 0.0, true)
+    assert(c.handle(.Activate("cancel")) == "dismiss")
+    assert(c.model.sheet.rows[1].number == 1i32)
+    assert(c.frame(desktop(), 0.0, true).focus == "open")
+}
+
+test "a standalone confirmation can omit the destructive action" {
+    let c = Control.new(Model { sheet: Sheet { title: "Transfer" }, alert: .Some(Alert { title: "Send?" }) })
+    assert(c.handle(.Confirm) == "alert")
+    let f = c.frame(desktop())
+    assert(f.targets.len() == 2u64 && target(f, "destructive").h == 0.0)
+    assert(c.handle(.Key("escape")) == "cancel")
+    assert(c.frame(desktop()).modal == "")
+}
+
+test "outside presses dismiss only the sheet and never click through" {
+    let c = opened()
+    let _ = c.frame(phone())
+    let _ = c.handle(.Confirm)
+    let _ = c.frame(phone(), 0.0, true)
+    let _ = pointer(mut c, .Down, 12.0, 18.0, 1.0)
+    assert(pointer(mut c, .Up, 12.0, 18.0, 1.1) == "")
+    assert(c.mode == "alert")
+    let _ = c.handle(.Dismiss)
+    let _ = c.frame(phone(), 0.0, true)
+    let _ = pointer(mut c, .Down, 12.0, 18.0, 2.0)
+    assert(pointer(mut c, .Up, 12.0, 18.0, 2.1) == "dismiss")
+    assert(c.handle(.Activate("submit")) == "")
+}
+
+test "a drag off a button and back does not activate it" {
+    let c = opened()
+    let b = target(c.frame(phone()), "submit")
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    let _ = pointer(mut c, .Move, cx(b) - 24.0, cy(b), 0.1)
+    assert(pointer(mut c, .Up, cx(b), cy(b), 0.2) == "")
+    assert(c.mode == "sheet")
+}
+
+test "editing normalizes choices and disables steppers at each limit" {
+    let c = opened()
+    let f = c.frame(phone())
+    assert(c.model.sheet.rows[0].number == 1i32)
+    assert(target(f, "minus-copies").w == 0.0 && c.model.sheet.rows[1].number == 1i32)
+    assert(c.handle(.Activate("choice-0-quality")) == "change-quality")
+    assert(c.handle(.Activate("choice-0-quality")) == "")
+    assert(c.handle(.Activate("plus-copies")) == "change-copies")
+    assert(c.handle(.Activate("plus-copies")) == "change-copies")
+    assert(target(c.frame(phone()), "plus-copies").w == 0.0)
+    assert(c.handle(.Activate("plus-copies")) == "" && c.model.sheet.rows[1].number == 3i32)
+}
+
+test "facts stay read-only and long option sets cycle on small screens" {
+    let m = fixture()
+    for i in 0..9u64 { m.sheet.rows[0].options.push("Quality ${i}") }
+    m.sheet.details[0].maximum = 4i32
+    let c = Control.new(move m)
+    let _ = c.handle(.Open)
+    let _ = c.handle(.Expand(true))
+    let f = c.frame(phone())
+    assert(target(f, "plus-size").w == 0.0 && target(f, "cycle-quality").w > 44.0)
+    assert(c.handle(.Activate("cycle-quality")) == "change-quality")
+    assert(c.model.sheet.rows[0].number == 0i32)
+}
+
+test "replacing the model invalidates a press even when the new button shares its id" {
+    let c = opened()
+    let b = target(c.frame(desktop()), "remove")
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    c.replace(fixture())
+    let _ = c.frame(desktop())
+    assert(pointer(mut c, .Up, cx(b), cy(b), 0.1) == "")
+    assert(c.mode == "sheet")
+    let _ = c.handle(.Confirm)
+    let _ = c.frame(desktop())
+    c.replace(Model { sheet: Sheet { title: "New" } })
+    let f = c.frame(desktop())
+    assert(f.modal == "sheet" && target(f, "remove").w == 0.0)
+}
+
+test "short sheets reveal the first additional fact and keep the page on cancel" {
+    let c = opened()
+    let v = contextmenu.View { width: 802.0, height: 324.0, touch: true }
+    let _ = c.frame(v)
+    assert(c.handle(.Activate("more")) == "detent")
+    let f = c.frame(v, 0.0, true)
+    assert(f.layout.page > 0u64 && f.layout.start <= 2u64 && f.layout.end > 2u64)
+    let _ = c.handle(.Confirm)
+    let _ = c.frame(v, 0.0, true)
+    let _ = c.handle(.Dismiss)
+    assert(c.frame(v, 0.0, true).layout.page == f.layout.page)
+    let _ = c.handle(.Activate("more"))
+    assert(c.frame(v, 0.0, true).layout.page == 0u64)
+}
+
+test "a sheet with no details has a dismiss grip" {
+    let c = Control.new(Model { sheet: Sheet { title: "Saved" } })
+    let _ = c.handle(.Open)
+    let f = c.frame(phone())
+    assert(!f.expanded && target(f, "more").w == 0.0)
+    assert(c.handle(.Activate("grip")) == "dismiss")
+}
+
+test "the drawer tracks the finger and resists pulling past large" {
+    let c = opened()
+    let f = c.frame(phone())
+    let x = cx(f.layout.grip)
+    let y = cy(f.layout.grip)
+    let _ = pointer(mut c, .Down, x, y, 0.0)
+    let _ = pointer(mut c, .Move, x, y - 61.0, 0.2)
+    let drag = c.frame(phone(), 16.0)
+    assert(drag.dragging && drag.targets.len() == 0u64)
+    assert(drag.description.ends_with("Size, 2 MB"))
+    assert((drag.layout.body.y - f.layout.body.y + 61.0).abs() < 0.1)
+    let _ = pointer(mut c, .Move, x, y - 305.0, 0.4)
+    let b = c.frame(phone(), 16.0).layout.body
+    assert(b.h > f.layout.large && b.h < f.layout.large + 52.0)
+    assert(pointer(mut c, .Up, x, y - 305.0, 0.6) == "detent")
+    assert(c.frame(phone(), 680.0).expanded)
+}
+
+test "an upward flick expands where a slow release at the same height settles back" {
+    for fast in [true, false] {
+        let c = opened()
+        let b = c.frame(phone()).layout.grip
+        let t = if fast { 0.024f64 } else { 0.28f64 }
+        let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+        let _ = pointer(mut c, .Move, cx(b), cy(b) - 38.0, t)
+        let _ = pointer(mut c, .Up, cx(b), cy(b) - 38.0, t + 0.006)
+        assert(c.frame(phone(), 600.0).expanded == fast)
+    }
+}
+
+test "a slow downward drag lands at compact before dismissal" {
+    let c = opened()
+    let f = c.frame(phone())
+    let b = f.layout.grip
+    let y = cy(b) + f.layout.medium * 0.61
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    let _ = pointer(mut c, .Move, cx(b), y, 0.36)
+    let d = c.frame(phone(), 16.0)
+    assert(d.opacity > 0.0 && d.opacity < 1.0)
+    assert(pointer(mut c, .Up, cx(b), y, 0.62) == "detent")
+    let compact = c.frame(phone(), 650.0)
+    assert(compact.modal == "sheet" && compact.layout.body.h < f.layout.medium)
+}
+
+test "escape during drag cancels the gesture and the stale release" {
+    let c = opened()
+    let b = c.frame(phone()).layout.grip
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    let _ = pointer(mut c, .Move, cx(b), cy(b) + 260.0, 0.14)
+    assert(c.frame(phone(), 16.0).dragging)
+    assert(c.handle(.Key("escape")) == "")
+    assert(pointer(mut c, .Up, cx(b), cy(b) + 300.0, 0.3) == "")
+    let f = c.frame(phone(), 600.0)
+    assert(!f.dragging && f.modal == "sheet" && !f.expanded)
+}
+
+test "rotation and suspension cancel a captured press" {
+    let c = opened()
+    let b = c.frame(phone()).layout.grip
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    let _ = pointer(mut c, .Move, cx(b), cy(b) + 220.0, 0.19)
+    let f = c.frame(desktop())
+    assert(!f.layout.drawer && !f.dragging && !f.moving)
+    assert(pointer(mut c, .Up, cx(b), cy(b) + 230.0, 0.27) == "")
+    let r = target(f, "remove")
+    let _ = pointer(mut c, .Down, cx(r), cy(r), 1.0)
+    let _ = c.handle(.Suspend)
+    assert(pointer(mut c, .Up, cx(r), cy(r), 1.1) == "")
+    assert(c.mode == "sheet")
+}
+
+test "an interrupted spring settles and reduced motion jumps to the final stop" {
+    let c = opened()
+    let f = c.frame(phone())
+    let _ = c.handle(.Expand(true))
+    let mid = c.frame(phone(), 32.0)
+    assert(mid.moving && mid.layout.body.h > f.layout.medium && mid.layout.body.h < f.layout.large)
+    let _ = c.handle(.Expand(false))
+    let a = c.frame(phone(), 16.0)
+    assert(a.moving && !a.expanded)
+    let _ = c.handle(.Expand(true))
+    let b = c.frame(phone(), 0.0, true)
+    assert(b.expanded && !b.moving && (b.layout.body.h - f.layout.large).abs() < 0.1)
+}
+
+test "an offset hinge reserves one pane for the dialog and all hit targets" {
+    let c = opened()
+    let v = contextmenu.View { width: 934.0, height: 640.0, touch: true,
+        hinge: rect(444.0, 0.0, 14.0, 640.0) }
+    let a = c.frame(v)
+    assert(a.layout.split && !a.layout.drawer && a.layout.body.x > 458.0)
+    for t in a.targets.view_of() { assert(t.box.x > 458.0) }
+    c.model.leading = true
+    let _ = c.handle(.Confirm)
+    let b = c.frame(v, 0.0, true)
+    assert(b.layout.body.right() < 444.0)
+    for t in b.targets.view_of() { assert(t.box.right() < 444.0) }
+}
+
+test "solid rendering and copied styles use the same resolved values" {
+    let s = Style { width: 999.0, radius: -1.0, tint: 2.0, refraction: 2.0, blur: 44.0, accent: 0xFF000000u32 }
+    let f = s.finish(true)
+    assert(f.panel.opaque && f.lens.opaque && f.primary.opaque && f.destructive.opaque)
+    assert(f.style.width == 520.0 && f.style.radius == 16.0 && f.style.tint == 1.0)
+    assert(f.style.accent == 0u32 && !f.primary.dark_ink)
+    assert(f.style.blur == 24.0 && f.style.refraction == 1.0 && f.style.literal() == s.literal())
+}
+
+test "a landscape phone keeps both editing rows on the first page" {
+    let c = opened()
+    let v = contextmenu.View { width: 740.0, height: 382.0, touch: true }
+    let f = c.frame(v)
+    assert(f.layout.drawer && f.layout.pages == 1u64)
+    assert(target(f, "choice-1-quality").h >= 44.0 && target(f, "plus-copies").h >= 44.0)
+    v.scale = 1.42
+    assert(c.frame(v).layout.pages == 1u64)
+}
+
+test "the first tap after a phone dismissal can reopen an idle sheet" {
+    for step in [8.0f32, 16.0f32, 33.0f32] {
+        let c = opened()
+        let _ = c.frame(phone())
+        assert(c.handle(.Activate("close")) == "dismiss")
+        let f = c.frame(phone(), step)
+        for _ in 0..65u64 {
+            if !f.moving { break }
+            f = c.frame(phone(), step)
+        }
+        let b = target(f, "open")
+        assert(!f.moving && f.modal == "" && b.w > 0.0)
+        let _ = pointer(mut c, .Down, cx(b), cy(b), 1.0)
+        let held = c.frame(phone(), step)
+        assert(!held.moving && held.pressed == "open" && target(held, "open") == b)
+        assert(pointer(mut c, .Up, cx(b), cy(b), 1.1) == "open")
+        assert(c.frame(phone(), 600.0).modal == "sheet")
+    }
+}
+
+test "a narrow desktop window stays centered and a touch viewport gets the drawer" {
+    let c = opened()
+    let v = contextmenu.View { width: 420.0, height: 770.0 }
+    let desktop_frame = c.frame(v)
+    assert(!desktop_frame.layout.drawer && cy(desktop_frame.layout.body) == 385.0)
+    v.touch = true
+    let mobile_frame = c.frame(v)
+    assert(mobile_frame.layout.drawer && mobile_frame.layout.body.bottom() == 761.0)
+}
+
+test "choice spacing counts against the 44 point minimum" {
+    let m = fixture()
+    for i in 0..4u64 { m.sheet.rows[0].options.push("Level ${i}") }
+    let c = Control.new(move m)
+    let _ = c.handle(.Open)
+    c.style.width = 339.0
+    assert(target(c.frame(desktop()), "cycle-quality").w >= 44.0)
+    c.style.width = 340.0
+    assert(target(c.frame(desktop()), "choice-5-quality").w == 44.0)
+}
+
+test "inspector flips above the anchor and returns to the launcher" {
+    let c = Control.new(fixture())
+    let v = contextmenu.View { width: 900.0, height: 660.0, hinge: contextmenu.Box { x: 444.0, w: 12.0, h: 660.0 } }
+    assert(c.handle(.Inspect(contextmenu.Point { x: 430.0, y: 600.0 })) == "inspect")
+    let f = c.frame(v)
+    assert(f.layout.body.right() <= 444.0 && f.layout.body.bottom() <= 590.0)
+    assert(c.handle(.Key("tab")) == "" && c.focus == "close")
+    assert(c.handle(.Key("escape")) == "dismiss")
+    assert(c.frame(v, 0.0, true).focus == "inspect")
+}

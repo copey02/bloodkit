@@ -1,0 +1,75 @@
+/// Use BloodKit's blur and saturation slots so a non-GPU consumer
+/// reads the same material. Keep the lens geometry separately in params3.
+priv fn ui_panel_surface(mut ctx: RenderContext, r: Rect, g: contextmenu.Glass, radius: f32, lift: f32, opacity: f32) {
+    if r.w <= 0.0 || r.h <= 0.0 { return }
+    if !g.opaque {
+        ctx.needs_blur_pyramid = true
+        let sigma = g.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
+    }
+    // This rectangle describes the tinted face. The vertex shader
+    // provides the additional raster area for the drop shadow.
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, r), clip_rect: ctx_clip_px(ctx),
+        fill_color: Vec4 { x: g.red, y: g.green, z: g.blue, w: g.amount }, fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: opacity },
+        params1: Vec4 { x: 0.0, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if g.opaque { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: 0.0, y: g.blur, z: g.saturation, w: 0.0 },
+        params3: Vec4 { x: r.w * 0.5, y: r.h * 0.5, z: radius, w: lift },
+        params4: Vec4 { x: 1.0, y: g.refraction, z: 0.0, w: if g.dark_ink { 1.0 } else { 0.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn panel_bounds(cr: Rect, b: contextmenu.Box) -> Rect {
+    Rect.new(cr.x + b.x, cr.y + b.y, b.w, b.h)
+}
+
+priv fn panel_ink(mut ctx: RenderContext, r: Rect, mark: vesperkit.Ink) needs { BkHost } {
+    let ink = Color.hex(mark.color, mark.alpha)
+    if mark.kind == "fill" {
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, ink, mark.size, 0.0, Color.clear())
+    } else if mark.kind == "focus" {
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, r, Color.clear(), mark.size, 2.5, Color.hex(0x96D5FFu32, 1.0))
+    } else if mark.kind == "icon" {
+        // Each glyph stays in its own target even for a wide SF Symbol.
+        ctx_push_clip(mut ctx, Rect.new(rect_center_x(r) - 22.0, rect_center_y(r) - 22.0, 44.0, 44.0))
+        ctx_add_symbol(mut ctx, LAYER_GLASS_CHROME, mark.text, rect_center_x(r), rect_center_y(r),
+            mark.size, mark.weight, ink, VIBRANCY_NONE)
+        ctx_pop_clip(mut ctx)
+    } else if mark.kind == "text" {
+        let m = ctx_measure_text(mut ctx, mark.text, mark.size, mark.weight, false)
+        let extra = std.num.max(0.0f32, r.w - m.w)
+        let x = r.x
+        if mark.align == "center" { x = r.x + extra * 0.5 }
+        if mark.align == "right" { x = r.x + extra }
+        let _ = ctx_add_text_truncated(mut ctx, LAYER_GLASS_CHROME, mark.text, x, rect_center_y(r) - m.h * 0.5,
+            r.w, mark.size, mark.weight, false, ink, VIBRANCY_NONE)
+    }
+}
+
+priv fn ui_draw_panel(mut rt: UiWindowRuntime, mut ctx: RenderContext, cr: Rect, part: ModalPanel) needs { BkHost } {
+    rt.panel_area = ctx_dir_rect(ctx, cr)
+    rt.panel_blocked = part.blocked
+    if part.blocked { rt.panel_capture = false }
+    let f = part.frame
+    if f.moving { rt.motion.moves = true }
+    let opaque = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let glass = part.style.finish(opaque, part.dark)
+    ctx_push_decorative(mut ctx)
+    if f.shade > 0.0 {
+        // Extend the dimming through the same inset strips as the photograph.
+        let area = if ctx.is_ios_platform { Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h) } else { cr }
+        ctx_add_rect(mut ctx, LAYER_GLASS_CHROME, area, Color.black(f.shade), 0.0, 0.0, Color.clear())
+    }
+    for lens in f.lenses.view_of() {
+        ui_panel_surface(mut ctx, panel_bounds(cr, lens.box), glass.material(lens.material),
+            lens.radius, lens.tension, f.opacity)
+    }
+    for mark in f.ink.view_of() { panel_ink(mut ctx, panel_bounds(cr, mark.box), mark) }
+    ctx_pop_decorative(mut ctx)
+}
