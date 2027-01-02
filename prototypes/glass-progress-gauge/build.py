@@ -56,6 +56,8 @@ def packages(dest):
     text = demo.read_text()
     a, b = text.index("fn Transfer.refresh("), text.index("fn Transfer.report(")
     demo.write_text(text[:a] + text[b:])
+    patch(source / "layout.blood", "centered(back, ideal_w + dial_w + gap, h)",
+          "centered(back, std.num.min(ideal_w + dial_w + gap, w - halokit.limit((w - 620.0) * 0.3, 0.0, 24.0)), h)")
     keys = source / "input.blood"
     patch(keys, "if phase is .Hover { t.hover = over.clone(); return", "if phase is .Hover { t.hover = over.clone(); t.keyed = false; return")
     patch(keys, "        t.held = over.clone()\n    }\n", """        t.held = over.clone()
