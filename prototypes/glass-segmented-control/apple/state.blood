@@ -1,0 +1,156 @@
+namespace prism_clear
+
+pub struct Data { pub print: str = "" }
+
+priv fn photo_control() -> clearsegs.Control {
+    clearsegs.Control.new(clearsegs.Demo {}.treatments(), 1u32)
+}
+
+pub struct Win {
+    pub control: clearsegs.Control = photo_control()
+    pub demo: clearsegs.Demo = clearsegs.Demo {}
+    pub shown: clearsegs.Demo = clearsegs.Demo {}
+    pub widest: bloodkit.Derived<f32, f32> = bloodkit.Derived.new(0.0f32)
+    pub appearance: u64 = 0u64
+    pub settings: bool = false
+    previous: Option<Snapshot> = .None
+    pub photo: str = ""
+    pub time: f64 = -1.0
+    pub moving: bool = false
+}
+
+struct Snapshot {
+    control: clearsegs.Control
+    demo: clearsegs.Demo
+    appearance: u64
+}
+
+fn Win.customize(mut w: Win) {
+    w.control.cancel()
+    w.previous = .Some(Snapshot { control: w.control.clone(), demo: w.demo, appearance: w.appearance })
+    w.settings = true
+}
+
+pub enum Msg {
+    Input(segments.Event, bool), Mode(segments.Format), Settings, Close, Discard, Reset, Copy,
+    Scope(u32), Choose, Photo, Pick(str), Restore,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let win = Win {}
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    // A scene can end in -clear or -tinted.
+    if scene.ends_with("-clear") { win.control.style.tint = 0.02; win.control.style.blur = 0.5; scene = scene.replace("-clear", "") }
+    if scene.ends_with("-tinted") { win.control.style.tint = 0.95; win.control.style.blur = 18.0; scene = scene.replace("-tinted", "") }
+    match scene {
+        "icons" => win.control.mode = .Icons,
+        "labels" => win.control.mode = .Labels,
+        "disabled" => win.demo.disabled = true,
+        "plain" => win.demo.badge = false,
+        "original" => { let _ = win.control.handle(.First) },
+        "mono" => { let _ = win.control.handle(.Last) },
+        "settings" => win.customize(),
+        _ => (),
+    }
+    win
+}
+
+fn Win.present(mut w: Win, env: bloodkit.PrismEnvironment, width: f32, height: f32, now: f64) -> clearsegs.Frame {
+    if w.demo != w.shown {
+        if w.demo.size != w.shown.size {
+            w.control.style.padding = match w.demo.size { 0u64 => 2.0, 2u64 => 9.0, _ => 5.0 }
+        }
+        w.control.replace(w.demo.treatments())
+        w.widest.invalidate()
+        w.shown = w.demo
+    }
+    let h = if env.touch && w.settings && !env.unfolded && height > 360.0 { height * 0.54 } else { height }
+    let scale = env.scale * (if w.demo.size == 0u64 { 0.9f32 } else if w.demo.size == 2u64 { 1.28f32 } else { 1.0f32 })
+    let size = clearsegs.label_size(scale)
+    let items = w.control.items()
+    let _ = w.widest.ensure(size) { font =>
+        let widest = 0.0f32
+        for item in items {
+            let run = bloodkit.ui_host_measure_style(item.label, font, 590u32, bloodkit.FONT_PROPORTIONAL)
+            widest = std.num.max(widest, run.w)
+        }
+        widest
+    }
+    let view = env.view(width, h)
+    view.scale = scale
+    let _ = w.control.prepare(view, w.widest.val)
+    let dt = if w.time < 0.0 { 0.0f32 } else { ((now - w.time) * 1000.0).to_f32() }
+    w.time = now
+    let frame = w.control.frame(dt, env.reduced)
+    w.moving = frame.lens.moving
+    frame
+}
+
+fn supported(path: str) -> bool {
+    let lower = path.lower()
+    for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { return true }
+    }
+    false
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    if !win.moving { win.time = fx.now() }
+    match msg {
+        .Input(event, touch) => {
+            if win.settings { return }
+            let old = win.control.preview()
+            let _ = win.control.handle(event)
+            if touch && old != win.control.preview() && (event is .Down(_) || event is .Move(_)) {
+                fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+            }
+        },
+        .Mode(mode) => { win.control.cancel(); win.control.mode = mode },
+        .Settings => win.customize(),
+        .Close => { win.previous = .None; win.settings = false },
+        .Discard => {
+            if win.previous.take() is .Some(saved) {
+                win.control = move saved.control
+                win.demo = saved.demo
+                win.shown = saved.demo
+                win.appearance = saved.appearance
+                win.widest.invalidate()
+            }
+            win.settings = false
+        },
+        .Reset => { win.control.style = clearsegs.Style {}; win.demo = clearsegs.Demo {}; win.appearance = 0u64 },
+        .Copy => { fx.copy_text(win.control.style.literal()); fx.announce("Blood style copied") },
+        .Scope(i) => {
+            win.demo.scopes = clearsegs.toggle(win.demo.scopes, i)
+            fx.announce("${clearsegs.photos(win.demo.scopes)} photos")
+        },
+        .Choose => fx.open_files("image", "Choose a photo"),
+        .Photo => fx.pick_photo("photo"),
+        .Pick(path) => {
+            if supported(path) { win.photo = move path }
+            else { fx.alert("Choose a photograph", "Open an image file to try these treatments.") }
+        },
+        .Restore => win.photo = "",
+    }
+}
+
+test "native scope counts survive a five item layout and settings rollback" {
+    let d = Data {}
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut d, mut w, .Scope(0u32), mut fx)
+    on(mut d, mut w, .Scope(2u32), mut fx)
+    w.demo.additional = 3u64
+    let entries = w.demo.treatments()
+    assert(entries.len() == 5u64 && entries[0].count == 23u32)
+    w.customize()
+    w.demo.additional = 0u64
+    on(mut d, mut w, .Discard, mut fx)
+    assert(w.demo.additional == 3u64 && w.demo.scopes == 5u32)
+}
