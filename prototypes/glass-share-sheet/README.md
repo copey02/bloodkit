@@ -12,10 +12,12 @@ A Liquid Glass share sheet with a simulated AirDrop transfer. It shares one phot
 - Swipe or scroll the people row, or use its arrow. Narrow sheets page the apps row the same way.
 - Selecting an action marks it with a check. Selecting it again clears it.
 - Arrow keys move between controls. Return or Space activates one.
+- A press shows at once and acts on release. Sliding off cancels it, and sliding back arms it again.
+- The sheet glides between its two heights and can turn around partway. Keyboard highlights and Reduce Motion skip the movement.
 
 Wide windows center the sheet. Phones, short windows and folded panes attach it to the bottom. Short panes show fewer actions at once. The shortest show people, apps and actions one section at a time. Book and tabletop layouts keep the sheet on one side of the hinge.
 
-[Options](captures/webgpu-options.png) · [Sending](captures/webgpu-sending.png) · [Sent](captures/webgpu-sent.png) · [Phone](captures/webgpu-phone.png) · [Book](captures/webgpu-book.png) · [Tabletop](captures/webgpu-tabletop.png)
+[Options](captures/webgpu-options.png) · [Pressed](captures/webgpu-pressed.png) · [Sending](captures/webgpu-sending.png) · [Sent](captures/webgpu-sent.png) · [Phone](captures/webgpu-phone.png) · [Book](captures/webgpu-book.png) · [Tabletop](captures/webgpu-tabletop.png)
 
 ## File sizes
 

@@ -20,12 +20,13 @@ function mountChord(host,{images,renderer,fold,scene}={}){
     printer:"M6 8V2H18V8M6 17H2V8H22V17H18M6 14H18V22H6ZM17 11H19",
     folder:"M2 6H9L11 8H22V20H2ZM2 11H22",
     "chevron.forward":"M9 4L17 12L9 20",
+    "chevron.up.chevron.down":"M6 9L12 3L18 9M6 15L12 21L18 15",
     photo:"M3 5H21V19H3ZM3 16L9 10L14 15L17 12L21 16M17 8A1 1 0 1 1 15 8A1 1 0 1 1 17 8"
   });
   function place(node,b){
     Object.assign(node.style,{left:b.x+"px",top:b.y+"px",width:b.w+"px",height:b.h+"px"});
   }
-  let ready=false,closed=false,raf=0,frame;
+  let ready=false,closed=false,raf=0,frame,keyed="";
   const surface=controlSurface(root,schedule,name=>root.dataset.renderer=name,renderer!=="canvas");
   const contrast=matchMedia("(prefers-contrast:more), (prefers-reduced-transparency:reduce)");
   function schedule(){if(!closed&&!raf)raf=requestAnimationFrame(()=>{raf=0;paint()})}
@@ -64,8 +65,10 @@ function mountChord(host,{images,renderer,fold,scene}={}){
         node=document.createElement("button");node.type="button";node.dataset.id=t.id;
         node.onclick=()=>{if(!swiped)paint(2,t.id)};
         node.onpointerenter=e=>{if(e.pointerType!=="touch")paint(1,t.id)};
-        node.onfocus=()=>{if(node.matches(":focus-visible"))paint(1,t.id)};
-        node.onpointerleave=node.onblur=()=>{if(node.isConnected)paint(1,"")};
+        node.onfocus=()=>{if(node.matches(":focus-visible")){keyed=t.id;paint(6,t.id)}};
+        node.onpointerleave=()=>{if(node.isConnected)paint(1,"")};
+        // A press blurs the last control; only a keyboard highlight leaves with it.
+        node.onblur=()=>{if(keyed===t.id){keyed="";if(node.isConnected)paint(1,"")}};
         controls.append(node);buttons.set(t.id,node);
       }
       node.setAttribute("aria-label",t.label);node.disabled=t.disabled;
@@ -85,14 +88,18 @@ function mountChord(host,{images,renderer,fold,scene}={}){
   root.onpointerdown=e=>{
     swiped=false;
     const id=e.target.dataset.id||"";
+    if(id&&!e.button)paint(5,id);
     if(id.startsWith("person")||id==="airdrop")start=e.clientX;
   };
   root.onpointermove=e=>{
     if(start!==undefined&&Math.abs(e.clientX-start)>32){
-      swiped=true;root.setPointerCapture(e.pointerId);paint(2,e.clientX<start?"next":"prev");start=e.clientX;
+      swiped=true;paint(5,"");root.setPointerCapture(e.pointerId);paint(2,e.clientX<start?"next":"prev");start=e.clientX;
     }
   };
-  root.onpointerup=root.onpointercancel=()=>{start=undefined};
+  root.onpointerup=root.onpointercancel=e=>{
+    start=undefined;paint(5,"");
+    if(e.pointerType==="touch")paint(1,"");
+  };
   root.onkeydown=e=>{
     swiped=false;
     if(e.key==="Escape")paint(3,"escape");

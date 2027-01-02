@@ -6,7 +6,7 @@ fn Studio.list(d: Studio, mut s: Scene, r: contextmenu.Box) {
     if n == 0u64 { return }
     let h = std.num.min(50.0f32,r.h / n.to_f32())
     let width = r.w - (if n < count { 44.0 } else { 0.0 })
-    s.fill(box(r.x,r.y,width,h * n.to_f32()),19.0,d.fg(),0.085)
+    s.fill(box(r.x,r.y,width,h * n.to_f32()),16.0,d.fg(),0.085)
     for j in 0u64..n {
         let i = (d.offset + j) % count
         let b = box(r.x,r.y + h * j.to_f32(),width,h)
@@ -18,22 +18,46 @@ fn Studio.list(d: Studio, mut s: Scene, r: contextmenu.Box) {
         let cy = b.y + h * 0.5
         let toggle = d.options && i > 0u64
         let pad = if toggle { 66.0f32 } else { 46.0f32 }
-        s.label(if width < 215.0 && i == 3u64 { "Shared Album" } else if width < 215.0 && toggle { if i == 1u64 { "Location" } else { "All Data" } } else { text },box(b.x + 13.0,b.y,width - pad,h),if width < 215.0 { 12.0 } else { 15.0 },550u32,"left",d.fg())
+        let named = id == "format" && width >= 215.0
+        if named {
+            s.label("Format",box(b.x + 13.0,b.y,90.0,h),15.0,550u32,"left",d.fg())
+            s.label(text,box(b.x + 104.0,b.y,width - 148.0,h),15.0,450u32,"right",d.fg())
+        } else { s.label(if width < 215.0 && i == 3u64 { "Shared Album" } else if width < 215.0 && toggle { if i == 1u64 { "Location" } else { "All Data" } } else { text },box(b.x + 13.0,b.y,width - pad,h),if width < 215.0 { 12.0 } else { 15.0 },550u32,"left",d.fg()) }
         if toggle {
-            s.fill(box(b.right() - 52.0,cy - 12.0,41.0,24.0),12.0,if selected { 0x099453u32 } else { 0x808895u32 },1.0)
-            s.fill(box(b.right() - (if selected { 33.0 } else { 50.0 }),cy - 10.0,20.0,20.0),10.0,0xFFFFFFu32,1.0)
+            s.fill(box(b.right() - 52.0,cy - 12.0,41.0,24.0),12.0,0x808895u32,1.0)
+            s.fill(box(b.right() - 52.0,cy - 12.0,41.0,24.0),12.0,0x099453u32,d.knobs[i - 1u64])
+            s.fill(box(b.right() - 50.0 + 17.0 * d.knobs[i - 1u64],cy - 10.0,20.0,20.0),10.0,0xFFFFFFu32,1.0)
         } else {
-            let icon = if selected { "checkmark" } else if d.options { "chevron.forward" } else {
+            let icon = if selected { "checkmark" } else if d.options { "chevron.up.chevron.down" } else {
                 match i { 0u64 => "doc.on.doc", 1u64 => "link", 2u64 => "folder", 3u64 => "photo", 4u64 => "pencil", _ => "printer" }
             }
-            s.icon(icon,b.right() - 24.0,cy,19.0,d.fg())
+            s.icon(icon,b.right() - 24.0,cy,if d.options { 15.0 } else { 19.0 },d.fg())
         }
     }
-    if n < count { d.more(mut s,"actions","Next actions",box(r.right() - 44.0,r.y,44.0,h * n.to_f32())) }
+    if n < count { d.more(mut s,"actions","Next actions",box(r.right() - 44.0,r.y,44.0,h * n.to_f32()),h * n.to_f32() * 0.5) }
+}
+
+/// Fade new contents in, and keep them inside the glass while it travels.
+fn Scene.reveal(mut s: Scene, from: u64, sheet: contextmenu.Box, top: f32, shade: f32) {
+    let end = sheet.bottom() - 8.0
+    for i in from..s.frame.ink.len() {
+        let b = s.frame.ink[i].box
+        let edge = 1.0f32
+        if s.frame.ink[i].kind == "fill" && b.h > 60.0 {
+            let y = std.num.max(b.y,top)
+            s.frame.ink[i].box = box(b.x,y,b.w,std.num.max(0.0f32,std.num.min(b.bottom(),end) - y))
+        } else {
+            // Rows dissolve near an edge that is still on its way to them.
+            let mid = b.y + b.h * 0.5
+            edge = std.num.clamp(std.num.min(mid - top - 10.0,end - mid - 10.0) / 16.0,0.0f32,1.0f32)
+        }
+        s.frame.ink[i].alpha *= shade * edge
+    }
 }
 
 pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
     let s = Scene { style: Style {} }
+    d.touch = v.touch
     s.frame.moving = d.animate(now,reduced)
     let a = v.lane(contextmenu.Point {})
     let z = v.lane(contextmenu.Point { x: v.width,y: v.height })
@@ -54,13 +78,22 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool)
     let height = std.num.min(room.h,if d.options { 286.0 } else { 562.0 })
     let y = if compact { room.bottom() - height } else { room.y + (room.h - height) * 0.5 }
     let panel = box(room.x + (room.w - width) * 0.5,y,width,height)
-    d.plate(mut s,"sheet",panel)
-    if compact { s.fill(box(panel.x + width * 0.5 - 17.0,y + 5.0,34.0,4.0),2.0,d.fg(),0.32) }
+    if d.glide(height,reduced) { s.frame.moving = true }
+    d.busy = s.frame.moving
+    // The glass travels between its two sizes. Targets are in their final place from the start.
+    let tall = std.num.min(d.tall,room.h)
+    let sheet = box(panel.x,if compact { room.bottom() - tall } else { room.y + (room.h - tall) * 0.5 },width,tall)
+    let lift = sheet.y - panel.y
+    d.plate(mut s,"sheet",sheet)
+    if compact { s.fill(box(panel.x + width * 0.5 - 17.0,sheet.y + 5.0,34.0,4.0),2.0,d.fg(),0.32) }
     let b = inset(panel,10.0,12.0)
     let short = b.h < 282.0
     let cursor = b.y
+    let top = s.frame.ink.len()
     d.header(mut s,box(b.x,cursor,b.w,64.0))
+    for i in top..s.frame.ink.len() { s.frame.ink[i].box.y += lift }
     cursor += 66.0
+    let from = s.frame.ink.len()
     if !d.options {
         if !short || d.page == 0u64 {
             d.people_row(mut s,box(b.x,cursor,b.w,86.0),reduced)
@@ -84,6 +117,7 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool)
         }
         d.list(mut s,box(b.x,cursor,b.w,b.bottom() - cursor))
     }
+    if d.morph { s.reveal(from,sheet,sheet.y + 70.0,d.shade) }
     d.card = contextmenu.Box {}
     if (split && a.w >= 226.0 && a.h >= 134.0) || (!split && panel.x - a.x >= 244.0) {
         d.card = box(a.x + 6.0,a.bottom() - 65.0,214.0,60.0)
@@ -93,8 +127,10 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool)
     }
     if d.notice != "" {
         let toast = box(bar.x,bar.y,bar.w,bar.h)
+        s.alpha = std.num.clamp(std.num.min(d.toast / 0.12,(1.8 - d.toast) / 0.18),0.0f32,1.0f32)
         s.fill(toast,25.0,0x10263Eu32,1.0)
         s.label(d.notice,inset(toast,6.0,0.0),13.0,610u32,"center")
+        s.alpha = 1.0
     }
     s.frame.layout.body = panel
     d.targets = s.frame.targets.clone()

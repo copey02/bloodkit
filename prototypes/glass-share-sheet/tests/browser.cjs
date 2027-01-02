@@ -43,14 +43,23 @@ async function verify(browser,renderer){
     await target("theme").click();await page.mouse.move(200,200);
   }
   const click=id=>target(id).click();
+  // A press shows before release, lets go when it slides off, and then does nothing.
+  const held=()=>page.evaluate(()=>app.frame.ink.filter(i=>i.kind==="fill"&&Math.abs(i.alpha-.21)<.001).length);
+  const row=await target("action2").boundingBox();
+  await page.mouse.move(row.x+90,row.y+20);await page.mouse.down();
+  assert.equal(await held(),1);
+  await shot("pressed");
+  await page.mouse.move(120,300);assert.equal(await held(),0);
+  await page.mouse.up();assert.equal(await target("action2").getAttribute("aria-pressed"),"false");
   const selected=async id=>assert.equal(await target(id).getAttribute("aria-pressed"),"true");
   await click("options");await click("location");await click("data");await selected("location");await selected("data");
+  await page.mouse.move(100,100);await page.waitForFunction(()=>!app.frame.moving);
   await shot("options");
   await click("format");await click("format");await click("format");await click("options");
   await click("next");await target("person0").waitFor({state:"detached"});
   await click("person1");assert.equal(await page.locator("output").textContent(),"Selected Eli");
   await click("app0");assert.equal(await page.locator("output").textContent(),"Selected Messages");
-  await page.mouse.move(100,100);await shot("messages");
+  await page.mouse.move(100,100);await page.waitForTimeout(600);await shot("messages");
   await target("action0").focus();await page.keyboard.press("ArrowDown");await page.keyboard.press("Enter");
   await selected("action1");
   await click("airdrop");
@@ -68,7 +77,8 @@ async function verify(browser,renderer){
     await shot(fold);
   }
   await page.setViewportSize({width:390,height:844});await load();await shot("phone");
-  await click("options");await shot("phone-options");
+  await click("options");await page.mouse.move(195,120);
+  await page.waitForFunction(()=>!app.frame.moving);await shot("phone-options");
   await page.setViewportSize({width:844,height:390});await load();await shot("landscape");
   await page.setViewportSize({width:1024,height:768});await load();await shot("tablet");
   await page.goto(pathToFileURL(path.resolve(__dirname,"../../../build/glass-share-sheet/Inline.html")).href+

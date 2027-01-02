@@ -45,3 +45,25 @@ for(const width of [199,240,283,307,320,370,390,430,568,617,618,650,768,820,1024
   }
 }
 console.log(frames,"additional frames checked including ink");
+
+// The sheet changes size over time. Nothing may leave the window on the way.
+let travel=0;
+for(const [width,height] of [[1280,924],[390,844],[844,390],[320,568],[199,690],[568,320]]){
+  const c=create();let now=1;
+  const step=(kind=0,id="")=>c.step({width,height},kind,id,now+=1/60).frame;
+  step();
+  for(const id of ["options","location","options","options","options"]){
+    step(2,id);
+    for(let i=0;i<(id==="location"?4:9);i++){
+      const f=step();
+      for(const {box:{x,y,w,h},id,text} of [...f.lenses,...f.targets,...f.ink])
+        assert(x>=-.01&&y>=-.01&&x+w<=width+.01&&y+h<=height+.01,JSON.stringify({width,height,x,y,w,h,id,text}));
+      for(const [i,t] of f.targets.entries())for(const u of f.targets.slice(i+1))assert(!overlap(t.box,u.box),t.id+" / "+u.id);
+      travel++;
+    }
+  }
+  for(let i=0;i<60;i++)step();
+  assert(!step().moving,"still moving");
+  c.close();
+}
+console.log(travel,"frames checked while the sheet travels");

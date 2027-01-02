@@ -24,6 +24,14 @@ pub struct Studio {
     spring: f32 = 0.0
     speed: f32 = 0.0
     targets: Vec<glasscontrols.Target> = Vec.new()
+    touch: bool = false
+    busy: bool = false
+    step: f32 = 0.0
+    knobs: [f32; 2] = [-1.0, -1.0]
+    tall: f32 = 0.0
+    rush: f32 = 0.0
+    morph: bool = false
+    shade: f32 = 1.0
 }
 
 fn person(i: u64) -> str {
@@ -59,7 +67,7 @@ fn Studio.press(mut d: Studio, id: str) {
     match id {
         "theme" => d.light = !d.light,
         "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
-        "options" => { d.options = !d.options; d.offset = 0u64; d.page = 0u64 },
+        "options" => { d.options = !d.options; d.offset = 0u64; d.page = 0u64; d.morph = true; d.shade = 0.0 },
         "format" => d.format = (d.format + 1u64) % 3u64,
         "location" => d.location = !d.location,
         "data" => d.all_data = !d.all_data,
@@ -69,7 +77,7 @@ fn Studio.press(mut d: Studio, id: str) {
         "apps" => d.apps = (d.apps + 1u64) % 6u64,
         "actions" => d.offset = (d.offset + 1u64) % 6u64,
         "page" => d.page = (d.page + 1u64) % 3u64,
-        "escape" => { d.options = false; d.offset = 0u64; d.page = 0u64; d.hot = "" },
+        "escape" => { if d.options { d.morph = true; d.shade = 0.0 }; d.options = false; d.offset = 0u64; d.page = 0u64; d.hot = "" },
         _ => {
             for i in 0u64..7u64 {
                 if id == "person${i}" { d.notice = "Selected ${person(i)}"; return }
@@ -89,6 +97,15 @@ fn Studio.focus(mut d: Studio, id: str) {
     if d.hot != id { d.hot = id.clone(); d.spring = 0.0; d.speed = 0.0 }
 }
 
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Studio.push(mut d: Studio, id: str) {
+    d.down = id.clone()
+    if id != "" { d.focus(id) }
+}
+
+/// Keyboard focus is instant. Only a pointer gets the spring.
+pub fn Studio.settle(mut d: Studio) { d.spring = 1.0; d.speed = 0.0 }
+
 pub fn Studio.handle(mut d: Studio, e: Event) {
     match e {
         .Activate(id) => d.press(id),
@@ -104,6 +121,7 @@ pub fn Studio.handle(mut d: Studio, e: Event) {
             let next = if back { (at + n - 1u64) % n } else { (at + 1u64) % n }
             let id = d.targets[next].id.clone()
             d.focus(id)
+            d.settle()
         },
         .Scroll(next) => d.press(if next { "next" } else { "prev" }),
         .Pointer(phase,p) => {
@@ -112,12 +130,15 @@ pub fn Studio.handle(mut d: Studio, e: Event) {
             match phase {
                 .Down | .Hold => { d.origin = p; d.down = id.clone(); d.focus(id) },
                 .Hover => d.focus(id),
+                // Sliding off lets go of the press, and sliding back takes it again.
+                .Move => if d.down != "" { d.focus(if id == d.down { id.clone() } else { "" }) },
                 .Up => {
                     let dx = p.x - d.origin.x
                     if std.f32.abs(dx) > 32.0 && (d.down.starts_with("person") || d.down == "airdrop") {
                         d.press(if dx < 0.0 { "next" } else { "prev" })
                     } else if id == d.down { d.press(id) }
                     d.down = ""
+                    if d.touch { d.focus("") }
                 },
                 .Cancel => d.down = "",
                 _ => {},
@@ -134,12 +155,39 @@ pub fn Studio.style(d: Studio) -> glasscontrols.Style {
         tint: match d.clarity { 0u64 => 0.13, 1u64 => 0.32, _ => 0.82 } }
 }
 
+/// Critically damped, so it settles without bounce and turns around from where it is.
+fn Studio.glide(mut d: Studio, goal: f32, reduced: bool) -> bool {
+    if !d.morph || reduced || d.tall <= 0.0 { d.tall = goal; d.rush = 0.0; d.morph = false; d.shade = 1.0; return false }
+    let h = d.step * 0.25
+    for _ in 0u64..4u64 {
+        d.rush += (440.0 * (goal - d.tall) - 42.0 * d.rush) * h
+        d.tall += d.rush * h
+    }
+    d.shade = std.num.min(1.0f32,d.shade + d.step / 0.16)
+    if std.f32.abs(goal - d.tall) < 0.4 && std.f32.abs(d.rush) < 6.0 && d.shade >= 1.0 { d.morph = false; d.tall = goal; d.rush = 0.0 }
+    d.morph
+}
+
+/// A switch's knob on its way to `goal`, both from 0 to 1. It starts out in place.
+priv fn slide(at: f32, goal: f32, step: f32) -> f32 {
+    if at < 0.0 || std.f32.abs(goal - at) < 0.01 { return goal }
+    at + (goal - at) * std.num.min(1.0f32,step * 20.0)
+}
+
 fn Studio.animate(mut d: Studio, now: f64, reduced: bool) -> bool {
     let dt = if d.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32,(now - d.time).to_f32()) }
     d.time = now
     if d.notice != "" { d.toast += std.num.min(dt,0.1f32); if d.toast >= 1.8 { d.notice = "" } }
     if !d.frozen && d.elapsed >= 0.0 && d.elapsed < 3.8 { d.elapsed = std.num.min(3.8f32,d.elapsed + dt) }
-    let h = std.num.min(dt,0.08f32) * 0.25
+    // The first step after standing still is one frame, however long that was.
+    d.step = std.num.min(dt,if d.busy { 0.08f32 } else { 0.0167f32 })
+    let h = d.step * 0.25
+    let sliding = false
+    for i in 0u64..2u64 {
+        let goal = if if i == 0u64 { d.location } else { d.all_data } { 1.0f32 } else { 0.0f32 }
+        d.knobs[i] = if reduced { goal } else { slide(d.knobs[i],goal,d.step) }
+        if d.knobs[i] != goal { sliding = true }
+    }
     if reduced || d.hot == "" { d.spring = 1.0; d.speed = 0.0 }
     else {
         for _ in 0u64..4u64 {
@@ -147,5 +195,5 @@ fn Studio.animate(mut d: Studio, now: f64, reduced: bool) -> bool {
             d.spring += d.speed * h
         }
     }
-    d.notice != "" || (!d.frozen && d.elapsed >= 0.0 && d.elapsed < 3.8) || std.f32.abs(d.spring - 1.0) > 0.002 || std.f32.abs(d.speed) > 0.04
+    sliding || d.notice != "" || (!d.frozen && d.elapsed >= 0.0 && d.elapsed < 3.8) || std.f32.abs(d.spring - 1.0) > 0.002 || std.f32.abs(d.speed) > 0.04
 }
