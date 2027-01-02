@@ -1,0 +1,104 @@
+namespace beaconkit
+
+@derive(Copy, Eq)
+pub enum Origin { TopLeading, TopCenter, TopTrailing, BottomLeading, BottomCenter, BottomTrailing }
+
+@derive(Copy, Eq)
+pub enum Shape { Pill, Rounded }
+
+@derive(Copy, Eq)
+pub enum Stack { Compact, Expanded, Replace }
+
+@derive(Copy, Eq)
+pub enum Kind { Info, Loading, Success, Error }
+
+pub fn Origin.index(o: Origin) -> u32 {
+    match o {
+        .TopLeading => 0u32, .TopCenter => 1u32, .TopTrailing => 2u32,
+        .BottomLeading => 3u32, .BottomCenter => 4u32, .BottomTrailing => 5u32,
+    }
+}
+
+pub fn Origin.at(n: u32) -> Origin {
+    match n {
+        0u32 => .TopLeading, 1u32 => .TopCenter, 2u32 => .TopTrailing,
+        3u32 => .BottomLeading, 5u32 => .BottomTrailing, _ => .BottomCenter,
+    }
+}
+
+pub fn Stack.at(n: u32) -> Stack {
+    if n == 1u32 { .Expanded } else if n == 2u32 { .Replace } else { .Compact }
+}
+
+pub fn Stack.index(s: Stack) -> u32 {
+    match s { .Compact => 0u32, .Expanded => 1u32, .Replace => 2u32 }
+}
+
+pub fn Kind.index(k: Kind) -> u32 {
+    match k { .Info => 0u32, .Loading => 1u32, .Success => 2u32, .Error => 3u32 }
+}
+
+pub fn Kind.at(n: u32) -> Kind {
+    match n { 1u32 => .Loading, 2u32 => .Success, 3u32 => .Error, _ => .Info }
+}
+
+fn clean(n: f32, fallback: f32) -> f32 {
+    if std.f32.is_finite(n) { n } else { fallback }
+}
+
+fn unit(n: f32) -> f32 { std.num.clamp(n, 0.0, 1.0) }
+
+/// Dimensions are in points. Zero lifetime keeps a notification until dismissal.
+@derive(Copy, Eq)
+pub struct Style {
+    pub origin: Origin = .BottomCenter
+    pub shape: Shape = .Pill
+    pub stack: Stack = .Compact
+    pub liquid: f32 = 0.86
+    pub refraction: f32 = 0.90
+    pub material: Material = .Clear
+    /// -1 uses the material's face opacity and blur radius.
+    pub tint: f32 = -1.0
+    pub blur: f32 = -1.0
+    pub inset: f32 = 24.0
+    pub gap: f32 = 9.0
+    pub duration_ms: f32 = 4800.0
+    pub accent: u32 = 0x138755u32
+}
+
+pub fn Style.resolved(s: Style) -> Style {
+    let st = Style {}
+    Style {
+        origin: s.origin, shape: s.shape, stack: s.stack,
+        liquid: unit(clean(s.liquid, st.liquid)), refraction: unit(clean(s.refraction, st.refraction)),
+        material: s.material,
+        tint: if s.tint == -1.0 { s.material.tint() } else { unit(clean(s.tint, s.material.tint())) },
+        blur: if s.blur == -1.0 { s.material.blur() } else { std.num.clamp(clean(s.blur, s.material.blur()), 0.0, 28.0) },
+        inset: std.num.clamp(clean(s.inset, st.inset), 8.0, 80.0),
+        gap: std.num.clamp(clean(s.gap, st.gap), 4.0, 24.0),
+        duration_ms: std.num.clamp(clean(s.duration_ms, st.duration_ms), 0.0, 3600000.0),
+        accent: s.accent & 0xFFFFFFu32,
+    }
+}
+
+priv fn decimal(value: f32) -> str {
+    let n = (value.to_f64() * 1000.0).round().to_u64()
+    let whole = n / 1000u64
+    let a = n / 100u64 % 10u64
+    let b = n / 10u64 % 10u64
+    let c = n % 10u64
+    if c > 0u64 { "${whole}.${a}${b}${c}" } else if b > 0u64 { "${whole}.${a}${b}" } else { "${whole}.${a}" }
+}
+
+/// A compilable Blood expression, independent of the system locale.
+pub fn Style.literal(s: Style) -> str {
+    let v = s.resolved()
+    let origin = match v.origin {
+        .TopLeading => "TopLeading", .TopCenter => "TopCenter", .TopTrailing => "TopTrailing",
+        .BottomLeading => "BottomLeading", .BottomCenter => "BottomCenter", .BottomTrailing => "BottomTrailing",
+    }
+    let shape = if v.shape is .Pill { "Pill" } else { "Rounded" }
+    let stack = match v.stack { .Compact => "Compact", .Expanded => "Expanded", .Replace => "Replace" }
+    let material = match v.material { .Clear => "Clear", .Regular => "Regular", .Tinted => "Tinted" }
+    "beaconkit.Style {\n    origin: .${origin}, shape: .${shape}, stack: .${stack},\n    material: .${material}, tint: ${decimal(v.tint)}, blur: ${decimal(v.blur)},\n    liquid: ${decimal(v.liquid)}, refraction: ${decimal(v.refraction)},\n    inset: ${decimal(v.inset)}, gap: ${decimal(v.gap)},\n    duration_ms: ${decimal(v.duration_ms)}, accent: ${v.accent}u32,\n}"
+}

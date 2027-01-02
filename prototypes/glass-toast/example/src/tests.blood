@@ -1,0 +1,75 @@
+namespace postcard
+
+fn screen() -> beaconkit.View { beaconkit.View { width: 520.0, height: 415.0 } }
+
+test "a failed send retries in place without leaking a second notice" {
+    let d = Demo {}
+    d.play(2u32, false)
+    d.step(screen(), 1250.0)
+    let id = d.center.front()
+    assert(id != 0u32 && d.center.cards[0].notice.kind is .Loading)
+    d.step(screen(), 210.0)
+    assert(d.center.cards[0].notice.kind is .Error && d.announcement == "Send failed")
+    assert(d.action(id) && !d.action(id))
+    assert(d.center.front() == id && d.center.cards.len() == 1u64)
+    d.step(screen(), 2000.0)
+    assert(d.center.front() == id && d.announcement == "Photo sent")
+    assert(d.center.cards[0].notice.kind is .Success && d.next_ms() > 0.0)
+}
+
+test "completion of a dismissed operation never recreates a toast" {
+    let d = Demo {}
+    d.play(1u32, false)
+    d.step(screen(), 700.0)
+    assert(d.center.dismiss(d.center.front()))
+    d.step(screen(), 800.0)
+    assert(d.center.count() == 0u32 && d.next_ms() == 0.0)
+    d.play(3u32, false)
+    d.step(screen(), 90.0)
+    d.clear()
+    d.step(screen(), 900.0)
+    assert(d.center.cards.len() == 0u64)
+}
+
+test "stack arrives in order and undo applies exactly once" {
+    let d = Demo {}
+    d.play(3u32, true)
+    d.step(screen(), 140.0)
+    assert(d.center.count() == 2u32)
+    d.step(screen(), 10000.0)
+    assert(d.center.count() == 3u32 && d.saved && !d.center.moving && d.next_ms() == 0.0)
+    let id = d.center.front()
+    assert(d.action(id) && !d.saved && d.announcement == "Save undone")
+    assert(!d.action(id))
+    d.step(screen(), 1000.0)
+    assert(d.center.cards[2].notice.action == "")
+}
+
+fn export_center() -> beaconkit.Center {
+    let c = beaconkit.Center {}
+    c.configure(beaconkit.Style { origin: .TopTrailing, material: .Regular })
+    let _ = c.show(beaconkit.Notice {
+        id: 7u32, title: "Exporting", kind: .Loading,
+        fraction: 0.0, total_mb: 64u32, action: "Cancel"
+    })
+    move c
+}
+
+test "host progress updates preserve identity and stop after dismissal" {
+    let c = export_center()
+    assert(c.progress(7u32, 0.5))
+    assert(c.cards[0].detail() == "50% · 32 of 64 MB")
+    assert(c.dismiss(7u32) && !c.progress(7u32, 0.8))
+}
+
+test "export completes in place and cancellation suppresses success" {
+    let d = Demo {}
+    d.play(1u32, true)
+    let id = d.center.front()
+    d.step(screen(), 5400.0)
+    assert(d.center.front() == id && d.announcement == "Saved")
+    d.play(1u32, true)
+    assert(d.action(d.center.front()))
+    d.step(screen(), 6000.0)
+    assert(d.center.count() == 0u32 && d.announcement == "Export cancelled")
+}

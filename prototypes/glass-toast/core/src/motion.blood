@@ -1,0 +1,295 @@
+namespace beaconkit
+
+/// The body and its trailing bead share a signed distance field. x and y
+/// are the centre, measured in points from the usable viewport's top left.
+@derive(Eq)
+pub struct Pose {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    pub radius: f32 = 0.0
+    pub bead_x: f32 = 0.0
+    pub bead_y: f32 = 0.0
+    pub bead_r: f32 = 0.0
+    pub tension: f32 = 0.0
+    pub opacity: f32 = 0.0
+    pub ink: f32 = 0.0
+    pub mix: f32 = 1.0
+    pub spin: f32 = 0.0
+    pub action: f32 = 0.0
+    pub progress: f32 = 0.0
+    pub depth: f32 = 0.0
+    pub slot: u32 = 0u32
+    pub interactive: bool = false
+}
+
+@derive(Copy, Eq)
+struct Spring { value: f32 = 0.0, speed: f32 = 0.0 }
+
+fn Spring.set(mut a: Spring, value: f32) {
+    a.value = value
+    a.speed = 0.0
+}
+
+/// Analytic critical damping. Interrupting a transition retains both position
+/// and velocity and the result is independent of display refresh rate.
+priv fn Spring.go(mut a: Spring, target: f32, rate: f32, dt: f32) -> bool {
+    let d = a.value - target
+    let v = a.speed + d * rate
+    let decay = (-rate * dt).exp()
+    a.value = target + (d + v * dt) * decay
+    a.speed = (a.speed - v * rate * dt) * decay
+    if (a.value - target).abs() < 0.001 && a.speed.abs() < 0.025 {
+        a.set(target)
+        return false
+    }
+    true
+}
+
+@derive(Eq)
+struct Motion {
+    x: Spring = Spring {}
+    y: Spring = Spring {}
+    width: Spring = Spring {}
+    depth: Spring = Spring {}
+    reveal: Spring = Spring {}
+    dx: Spring = Spring {}
+    dy: Spring = Spring {}
+    spin: f32 = 0.0
+    mix: f32 = 1.0
+    side: f32 = 0.0
+    fling: bool = false
+    placed: bool = false
+}
+
+priv fn ease(x: f32) -> f32 {
+    let t = unit(x)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn label_width(label: str, width: f32) -> f32 {
+    if clean(width, 0.0) > 0.0 { return std.num.min(4096.0f32, width) }
+    std.num.min(120u64, label.len()).to_f32() * 7.5
+}
+@derive(Eq)
+struct Layout {
+    offset: f32
+    view: View
+    row: f32
+    front: f32
+    spread: f32
+    side: f32
+    sign: f32
+    edge: f32
+    inset: f32
+    fan: bool
+    dt: f32
+    held: u32
+}
+
+priv fn sizes(n: Notice, v: View, inset: f32) -> (f32, f32) {
+    let width = std.num.max(1.0f32, v.width - inset * 2.0)
+    let action = if n.action == "" { 0.0f32 } else {
+        std.num.min(std.num.max(44.0f32, width * 0.38), std.num.max(58.0f32, label_width(n.action, n.action_width) * v.scale + 28.0))
+    }
+    if n.body != "" || n.fraction >= 0.0 {
+        return (std.num.min(width, (if n.fraction >= 0.0 { 346.0f32 } else { 382.0f32 }) + (v.scale - 1.0) * 125.0), action)
+    }
+    let title = label_width(n.title, n.title_width) * v.scale
+    let w = title + 58.0 + (v.scale - 1.0) * 10.0 + if action > 0.0 { action + 17.0 } else { 10.0 }
+    (std.num.min(width, std.num.clamp(w, 134.0, 460.0)), action)
+}
+
+priv fn geometry(s: Center, viewport: View, st: Style, dt: f32) -> Layout {
+    let v = viewport
+    let offset = 0.0f32
+    let n = st.origin.index()
+    if v.fold_x > 6.0 && v.fold_x < v.width - 6.0 {
+        if (n % 3u32 == 0u32) != v.rtl { v.width = v.fold_x - 6.0 }
+        else { offset = v.fold_x + 6.0; v.width = v.width - offset }
+    }
+    if v.fold_y > 6.0 && v.fold_y < v.height - 6.0 { v.height = v.fold_y - 6.0 }
+    let top = n < 3u32
+    let side = (n % 3u32).to_f32() - 1.0
+    let inset = std.num.min(st.inset, std.num.max(6.0f32, (v.width - 274.0) * 0.5))
+    let rich = for c in s.cards.view_of() {
+        if c.notice.body != "" || c.notice.fraction >= 0.0 { break true }
+    } else { false }
+    let row = std.num.min(v.height, (if rich { 82.0f32 } else { 52.0f32 }) + (v.scale - 1.0) * 21.0)
+    let edge = std.num.min(st.inset, std.num.max(0.0f32, (v.height - row) * 0.5))
+    let count = s.count()
+    // In short landscape panes trade the subtitle for separate 44 pt targets.
+    if (st.stack is .Expanded || s.expanded) && count > 1u32 {
+        let available = (v.height - edge - 6.0) / count.to_f32()
+        if available >= 44.0 { row = std.num.min(row, available) }
+    }
+    let slots = std.num.max(1.0f32, count.to_f32() - 1.0)
+    let room = std.num.max(0.0f32, v.height - row - edge - 6.0) / slots
+    let fan = (st.stack is .Expanded || s.expanded) && room >= 44.0
+    let i = s.index(s.front())
+    let front = if i < s.cards.len() { sizes(s.cards[i].notice, v, inset).0 } else { 0.0f32 }
+    Layout {
+        offset, view: v, row, front, spread: std.num.min(room, if fan { row + st.gap } else { 11.0 }),
+        side: if v.rtl { -side } else { side }, sign: if top { 1.0 } else { -1.0 },
+        edge: if top { edge } else { v.height - edge }, inset, fan, dt, held: s.held,
+    }
+}
+
+priv fn Card.place(mut c: Card, st: Style, l: Layout, slot: u32) -> bool {
+    let m = c.motion.clone()
+    let (natural, action) = sizes(c.notice, l.view, l.inset)
+    let rank = slot.to_f32()
+    let depth = if l.fan { 0.0f32 } else { rank }
+    let width = if depth > 0.0 { l.front * (1.0 - 0.075 * depth) } else { natural }
+    let x = l.offset + l.view.width * 0.5 + l.side * (l.view.width * 0.5 - l.inset - width * 0.5)
+    let y = l.edge + l.sign * (l.row * 0.5 + rank * l.spread)
+    let held = l.held == c.notice.id
+    let dt = l.dt
+    let reduced = l.view.reduced
+    let moving = false
+    if !m.placed || reduced {
+        m.x.set(x)
+        m.y.set(y)
+        m.width.set(width)
+        m.depth.set(depth)
+        m.placed = true
+    } else if !c.closing && !held {
+        if m.x.go(x, 29.0, dt) { moving = true }
+        if m.y.go(y, 28.0, dt) { moving = true }
+        if m.width.go(width, 32.0, dt) { moving = true }
+        if m.depth.go(depth, 31.0, dt) { moving = true }
+    }
+    let goal = if c.closing { 0.0f32 } else { 1.0f32 }
+    if reduced { m.reveal.set(goal); m.mix = 1.0 }
+    else {
+        if m.reveal.go(goal, if c.closing { 34.0 } else { 23.0 }, dt) { moving = true }
+        if m.mix < 1.0 { m.mix = unit(m.mix + dt * 4.8); if m.mix < 1.0 { moving = true } }
+    }
+    if !held {
+        if reduced { m.dx.set(0.0); m.dy.set(0.0) }
+        else {
+            let far = if m.fling && m.side != 0.0 { m.side * (l.view.width + m.width.value) } else { 0.0f32 }
+            let up = if m.fling && m.side == 0.0 { -l.sign * (l.row + st.inset + 105.0) } else { 0.0f32 }
+            if m.dx.go(far, if m.fling { 17.0 } else { 31.0 }, dt) { moving = true }
+            if m.dy.go(up, if m.fling { 25.0 } else { 31.0 }, dt) { moving = true }
+        }
+    }
+    if c.notice.kind is .Loading && !reduced {
+        m.spin += dt * 1.14
+        m.spin -= m.spin.floor()
+        moving = true
+    }
+    // Model the first bead, the stretching meniscus and the small return wave
+    // separately from the content. A finger always drives the centre directly.
+    let t = unit(m.reveal.value)
+    let u = if m.fling { 1.0f32 } else { t }
+    let liquid = if reduced { 0.0f32 } else { st.liquid }
+    let pull = unit((m.dx.value.abs() + m.dy.value.abs()) / 88.0)
+    let swell = (u * 3.14159265).sin()
+    let wave = (u * 9.424778).sin() * (1.0 - u) * u
+    let a = 1.0 - u
+    let height = l.row * (1.0 - 0.048 * m.depth.value) * (1.0 + liquid * (-0.45 * a + 0.40 * wave - 0.055 * pull))
+    let w = std.num.max(1.0f32, m.width.value * (1.0 - 0.085 * a) +
+        liquid * ((std.num.min(m.width.value, l.row * 0.54) - m.width.value * 0.915) * a * a + m.width.value * (0.075 * pull - 0.22 * wave)))
+    let h = std.num.min(w, height)
+    let side_travel = std.num.max(0.0f32, m.width.value - w) * 0.5 + l.inset
+    let cx = m.x.value + m.dx.value + l.side * a * side_travel
+    let cy = m.y.value + m.dy.value - l.sign * (a * (l.row * 0.72 + st.inset) - liquid * 10.0 * wave)
+    // A drag or a spring from the old orientation can reach beyond its pane.
+    if l.view.fold_x > 0.0 {
+        w = std.num.min(w, l.view.width)
+        cx = std.num.clamp(cx, l.offset + w * 0.5, l.offset + l.view.width - w * 0.5)
+    }
+    if l.view.fold_y > 0.0 { cy = std.num.min(cy, l.view.height - h * 0.5) }
+    let rim = if st.shape is .Pill { h * 0.5 } else { h * (0.30 + 0.20 * a) }
+    let fan_ink = 1.0 - ease(m.depth.value * 2.4)
+    let reveal = if m.fling { t } else { ease((u - 0.49) / 0.38) }
+    // On fan-out the rear lens briefly clings to its neighbour. The same
+    // surface also follows the moving edge during in-place status changes.
+    let separation = unit(m.depth.speed.abs() * 0.067)
+    let joined = liquid * std.num.max(swell, separation)
+    // Grow the action into the new label. Giving a just-arrived Retry button
+    // its full width immediately would truncate the outgoing loading text.
+    let action_size = action * ease(m.mix * 1.25)
+    let trail_x = std.num.clamp(m.dx.value, -42.0, 42.0)
+    let trail_y = std.num.clamp(m.dy.value, -32.0, 32.0)
+    let drag_x = unit(m.dx.value.abs() / 36.0)
+    let drag_y = unit(m.dy.value.abs() / 30.0)
+    let bead_x = cx + l.side * (w - h) * 0.39 * swell - trail_x * (1.0 + (w - h) * 0.011)
+    let bead_y = cy - l.sign * (h * 0.48 + 14.0 * swell) - trail_y
+    let pulling = std.num.max(drag_x, drag_y)
+    let bx = if pulling > 0.0 { cx - trail_x * (1.0 + (w - h) * 0.011) } else { bead_x }
+    let by = if pulling > 0.0 { cy - trail_y } else { bead_y }
+    c.pose = Pose {
+        x: cx, y: cy, w, h, radius: rim, bead_x: bx, bead_y: by,
+        bead_r: std.num.max(14.0 * joined, 12.0 * liquid * pulling),
+        tension: unit(joined + liquid * pull + (m.mix * 3.14159265).sin() * liquid * 0.60),
+        opacity: ease(t * 4.0) * (1.0 - m.depth.value * 0.145) * if m.fling { t } else { 1.0 },
+        ink: reveal * fan_ink, mix: ease(m.mix), spin: m.spin, action: action_size,
+        progress: if c.duration > 0.0 { unit(c.elapsed / c.duration) } else { 0.0 },
+        depth: m.depth.value, slot, interactive: !c.closing && reveal > 0.65 && (slot == 0u32 || (l.fan && fan_ink > 0.75)),
+    }
+    c.motion = move m
+    moving
+}
+/// Advance once per presentation. A settled center needs no new frame. Wake
+/// after remaining_ms if it is positive or on the next input or message.
+pub fn Center.advance(mut s: Center, viewport: View, elapsed_ms: f32) {
+    let v = View {
+        width: std.num.clamp(clean(viewport.width, 0.0), 0.0, 65536.0),
+        height: std.num.clamp(clean(viewport.height, 0.0), 0.0, 65536.0),
+        scale: std.num.clamp(clean(viewport.scale, 1.0), 0.85, 1.65),
+        fold_x: viewport.fold_x, fold_y: viewport.fold_y, rtl: viewport.rtl, reduced: viewport.reduced,
+    }
+    if s.view != v && s.held != 0u32 { s.cancel() }
+    s.view = v
+    let ms = std.num.clamp(clean(elapsed_ms, 0.0), 0.0, 3600000.0)
+    s.moving = false
+    s.remaining_ms = 0.0
+    if v.width < 1.0 || v.height < 1.0 { return }
+    s.style = s.style.resolved()
+    // Split an idle wake at the lifetime boundary. Time the center slept
+    // while the toast was visible must never be applied to its exit spring.
+    let rest = ms
+    while true {
+        let span = rest
+        if !s.paused && s.held == 0u32 && !s.expanded {
+            for c in s.cards.view_of() {
+                if !c.closing && c.duration > 0.0 {
+                    span = std.num.min(span, std.num.max(0.0f32, c.duration - c.elapsed))
+                }
+            }
+        }
+        s.advance_span(v, span)
+        if span >= rest { break }
+        rest -= span
+    }
+}
+
+priv fn Center.advance_span(mut s: Center, v: View, ms: f32) {
+    s.moving = false
+    s.remaining_ms = 0.0
+    let running = !s.paused && s.held == 0u32 && !s.expanded
+    let l = geometry(s, v, s.style, std.num.min(ms, 1000.0f32) * 0.001)
+    let slot = 0u32
+    let i = s.cards.len()
+    while i > 0u64 {
+        i -= 1u64
+        let closing = s.cards[i].closing
+        if !closing { s.cards[i].age += ms }
+        let rank = if closing { s.cards[i].pose.slot } else { slot }
+        let moving = s.cards[i].place(s.style, l, rank)
+        if !closing { slot += 1u32 }
+        if closing && s.cards[i].motion.reveal.value < 0.003 { s.forget(i) }
+        else if moving { s.moving = true }
+    }
+    for i in 0..s.cards.len() {
+        if s.cards[i].closing || s.cards[i].duration <= 0.0 || !running { continue }
+        let before = s.cards[i].duration - s.cards[i].elapsed
+        s.cards[i].elapsed += ms
+        let left = s.cards[i].duration - s.cards[i].elapsed
+        if before <= ms || left <= 0.0 { s.finish(i, .Timeout) }
+        else if s.remaining_ms <= 0.0 || left < s.remaining_ms { s.remaining_ms = left }
+    }
+}

@@ -1,0 +1,268 @@
+namespace beaconkit
+
+fn phone() -> View { View { width: 390.0, height: 680.0 } }
+fn note(id: u32) -> Notice { Notice { id, title: "Saved to Library", action: "Undo", kind: .Success } }
+fn near(a: f32, b: f32) -> bool { (a - b).abs() < 0.025 }
+fn press(id: u32, phase: Phase, x: f32, y: f32, ms: f64) -> Pointer { Pointer { id, x, y, ms, phase } }
+
+test "material presets supply defaults and respect explicit zero and bounded overrides" {
+    let base = Style {}
+    assert(base.resolved().blur == 1.5 && base.resolved().tint == 0.05)
+    for i in 0..3u32 {
+        let m = Material.at(i)
+        let s = Style { material: m, accent: 0x9050F0u32 }
+        assert(m.index() == i && s.resolved() == s.with_material(m))
+        s.blur = 0.0
+        s.tint = 0.0
+        assert(s.resolved() == s)
+        s.blur = 120.0
+        s.tint = -0.25
+        assert(s.resolved().blur == 28.0 && s.resolved().tint == 0.0)
+        let next = s.with_material(.Regular)
+        assert(next.blur == 9.0 && next.tint == 0.2 && next.accent == s.accent)
+    }
+    assert(Material.at(99u32) is .Clear)
+}
+
+test "photo brightness selects one foreground and overrides the appearance at both extremes" {
+    let s = Style {}
+    for dark in [false, true] {
+        let light = s.glass(Backdrop { dark, luma: 0.86 })
+        let deep = s.glass(Backdrop { dark, luma: 0.16 })
+        assert(light.dark_ink && !deep.dark_ink && light.red == 1.0 && deep.red < 0.1)
+        assert(light.amount == 0.05 && deep.amount == 0.05)
+        assert(s.glass(Backdrop { dark }).dark_ink == !dark)
+        // Full tint hides what is behind it, so its own color picks the ink even before the photo arrives.
+        assert(!Style { material: .Tinted, tint: 1.0 }.glass(Backdrop { dark }).dark_ink)
+        let flat = s.glass(Backdrop { dark, luma: if dark { 1.0 } else { 0.0 }, opaque: true })
+        assert(flat.dark_ink == !dark && flat.amount == 1.0 && flat.blur == 0.0 && flat.refraction == 0.0)
+    }
+    assert(s.glass(Backdrop { luma: 0.48 }).dark_ink)
+    assert(!s.glass(Backdrop { luma: 0.48, dark: true }).dark_ink)
+}
+
+test "tinted polarity follows the accent and the opaque fallback removes it" {
+    let s = Style { material: .Tinted, accent: 0x0000FFu32, tint: 1.0 }
+    let g = s.glass(Backdrop { luma: 0.95 })
+    assert(g.blue == 1.0 && g.red == 0.0 && !g.dark_ink && g.blur == 4.0)
+    let flat = s.glass(Backdrop { opaque: true })
+    assert(flat.red == 1.0 && flat.green == 1.0 && flat.blue == 1.0 && flat.dark_ink)
+}
+
+test "each origin emerges from its edge and mirrors leading in RTL" {
+    for k in 0..6u32 {
+        let s = Center {}
+        let origin = Origin.at(k)
+        assert(origin.index() == k)
+        s.configure(Style { origin })
+        assert(s.show(note(1u32)))
+        let v = phone()
+        s.advance(v, 18.0)
+        let first = s.cards[0].pose.clone()
+        assert(first.bead_r > 0.0 && first.w < 155.0 && !first.interactive)
+        s.advance(v, 1000.0)
+        let last = s.cards[0].pose.clone()
+        assert(last.interactive && last.w > 210.0 && near(last.radius, last.h * 0.5))
+        assert(if k < 3u32 { first.y < last.y && near(last.y, 50.0) } else { first.y > last.y && near(last.y, 630.0) })
+        if k % 3u32 == 0u32 { assert(near(last.x - last.w * 0.5, 24.0)) }
+        if k % 3u32 == 1u32 { assert(near(last.x, 195.0)) }
+        if k % 3u32 == 2u32 { assert(near(last.x + last.w * 0.5, 366.0)) }
+        v.rtl = true
+        s.advance(v, 1000.0)
+        assert(near(s.cards[0].pose.x, v.width - last.x))
+    }
+}
+
+test "a stable id updates in place and the loading state does not expire" {
+    let s = Center {}
+    assert(!s.show(note(0u32)))
+    assert(!s.show(Notice { id: 4u32, title: "" }))
+    assert(s.show(Notice { id: 9u32, title: "Sending", kind: .Loading }))
+    s.advance(phone(), 60000.0)
+    assert(s.count() == 1u32 && s.moving && s.remaining_ms == 0.0)
+    let w = s.cards[0].pose.w
+    assert(s.show(note(9u32)))
+    s.advance(phone(), 0.0)
+    assert(s.cards[0].pose.w == w && s.cards[0].previous == "Sending")
+    assert(s.cards[0].pose.mix == 0.0 && s.count() == 1u32)
+    s.advance(phone(), 120.0)
+    assert(s.cards[0].pose.w > w && s.cards[0].pose.mix > 0.0 && s.cards[0].pose.mix < 1.0)
+    s.advance(phone(), 880.0)
+    assert(!s.moving && s.remaining_ms == 3800.0)
+    s.paused = true
+    s.advance(phone(), 30000.0)
+    assert(s.front() == 9u32 && s.remaining_ms == 0.0)
+    s.paused = false
+    s.advance(phone(), 3799.0)
+    assert(s.front() == 9u32)
+    s.advance(phone(), 1.0)
+    assert(s.front() == 0u32 && s.cards.len() == 1u64)
+    s.advance(phone(), 1000.0)
+    assert(!s.moving && s.cards.len() == 0u64)
+    let events = s.take_closed()
+    assert(events.len() == 1u64 && events[0].reason is .Timeout)
+}
+
+test "drag tracks the finger, cancels on resize and snaps back after a short slow release" {
+    let s = Center {}
+    assert(s.show(note(7u32)))
+    s.advance(phone(), 600.0)
+    let start = s.cards[0].pose.x
+    assert(!s.input(press(7u32, .Down, 66.0, 15.0, 0.0)))
+    let _ = s.input(press(7u32, .Move, 97.0, 12.0, 50.0))
+    s.advance(phone(), 4000.0)
+    assert(near(s.cards[0].pose.x, start + 31.0) && s.cards[0].elapsed == 600.0)
+    assert(!s.input(press(7u32, .Up, 97.0, 12.0, 270.0)))
+    s.advance(phone(), 550.0)
+    assert(near(s.cards[0].pose.x, start))
+    let _ = s.input(press(7u32, .Down, 10.0, 5.0, 300.0))
+    let _ = s.input(press(7u32, .Move, 91.0, 5.0, 350.0))
+    s.advance(View { width: 705.0, height: 421.0 }, 700.0)
+    assert(s.held == 0u32 && near(s.cards[0].pose.x, 352.5))
+    assert(!s.input(press(7u32, .Up, 100.0, 5.0, 355.0)))
+}
+test "a short outward flick or slow long swipe dismisses, an inward drag stretches" {
+    for k in 0..6u32 {
+        let s = Center {}
+        s.configure(Style { origin: Origin.at(k) })
+        let sign = if k < 3u32 { -1.0f32 } else { 1.0f32 }
+        assert(s.show(note(3u32)))
+        s.advance(phone(), 700.0)
+        let _ = s.input(press(3u32, .Down, 0.0, 0.0, 0.0))
+        let _ = s.input(press(3u32, .Move, 0.0, -sign * 130.0, 25.0))
+        s.advance(phone(), 20.0)
+        assert(!s.input(press(3u32, .Up, 0.0, -sign * 140.0, 29.0)))
+        s.advance(phone(), 600.0)
+        let _ = s.input(press(3u32, .Down, 0.0, 0.0, 1000.0))
+        if k % 2u32 == 0u32 {
+            assert(s.input(press(3u32, .Up, 0.0, sign * 19.0, 1014.0)))
+        } else { assert(s.input(press(3u32, .Up, -145.0, 0.0, 1400.0))) }
+        assert(!s.action(3u32) && !s.dismiss(3u32))
+        let events = s.take_closed()
+        assert(events.len() == 1u64 && events[0].reason is .Swipe)
+        s.advance(phone(), 500.0)
+        assert(s.cards.len() == 0u64 && s.held == 0u32)
+    }
+}
+
+test "expansion exposes the stack without stealing time and orders newer notices nearest the edge" {
+    let s = Center {}
+    for i in 1..4u32 { assert(s.show(note(i))) }
+    s.advance(phone(), 1000.0)
+    assert(s.front() == 3u32 && s.count() == 3u32)
+    assert(s.cards[0].pose.depth == 2.0 && !s.cards[0].pose.interactive)
+    let _ = s.input(press(3u32, .Down, 15.0, 20.0, 0.0))
+    let _ = s.input(press(3u32, .Up, 15.0, 20.0, 10.0))
+    s.advance(phone(), 9000.0)
+    assert(s.expanded && s.cards[0].pose.interactive && s.cards[0].elapsed == 1000.0)
+    assert(near(s.cards[2].pose.y - s.cards[1].pose.y, 61.0))
+    assert(s.action(2u32) && !s.action(2u32))
+    assert(s.dismiss(3u32) && !s.expanded)
+    s.advance(phone(), 500.0)
+    assert(s.cards.len() == 1u64 && s.front() == 1u32 && near(s.cards[0].pose.y, 630.0))
+    let events = s.take_closed()
+    assert(events.len() == 2u64 && events[0].reason is .Action && events[1].reason is .Dismiss)
+}
+
+test "bursts bound memory, replacement removes stale actions, reversal keeps a moving pose" {
+    let s = Center {}
+    for i in 1..70u32 {
+        assert(s.show(note(i)))
+        s.advance(phone(), 16.0)
+        assert(s.cards.len() <= 6u64 && s.count() <= 3u32)
+    }
+    assert(s.take_closed().len() == 32u64)
+    s.configure(Style { stack: .Replace })
+    s.advance(phone(), 800.0)
+    assert(s.cards.len() == 1u64 && s.front() == 69u32)
+    assert(!s.action(68u32))
+    assert(s.dismiss(69u32))
+    s.advance(phone(), 40.0)
+    let old = s.cards[0].pose.clone()
+    assert(s.show(note(69u32)))
+    s.advance(phone(), 0.0)
+    assert(near(old.y, s.cards[0].pose.y) && near(old.w, s.cards[0].pose.w))
+    s.advance(phone(), 800.0)
+    assert(!s.moving && s.cards[0].pose.interactive)
+}
+
+test "bad numeric inputs are clamped, nonpositive layouts suspend and reduced motion retains direct gestures" {
+    let s = Center {}
+    s.configure(Style { liquid: std.f32.NAN, inset: 999.0, refraction: -2.0, blur: std.f32.INFINITY, shape: .Rounded, duration_ms: 0.0 })
+    assert(s.show(note(4u32)))
+    assert(s.style.liquid == 0.86 && s.style.inset == 80.0 && s.style.refraction == 0.0 && s.style.blur == Material.Clear.blur())
+    s.advance(View { width: 0.0, height: std.f32.NAN }, 100.0)
+    assert(s.cards[0].pose.opacity == 0.0)
+    let v = View { width: 280.0, height: 310.0, reduced: true, scale: 1.55 }
+    s.advance(v, std.f32.NAN)
+    let a = s.cards[0].pose.clone()
+    assert(!s.moving && a.bead_r == 0.0 && a.w <= 268.0 && a.h > 60.0)
+    assert(near(a.radius, a.h * 0.30) && a.action >= 44.0)
+    let _ = s.input(press(4u32, .Down, 0.0, 0.0, 100.0))
+    let _ = s.input(press(4u32, .Move, 16.0, 1.0, 180.0))
+    s.advance(v, 10.0)
+    assert(near(a.x + 16.0, s.cards[0].pose.x))
+    let _ = s.input(press(4u32, .Cancel, 16.0, 1.0, 185.0))
+    s.advance(v, 90000.0)
+    assert(s.front() == 4u32 && near(a.x, s.cards[0].pose.x))
+    assert(s.style.literal().contains("shape: .Rounded"))
+}
+test "idle wake at the deadline starts the dismissal instead of skipping it" {
+    let s = Center {}
+    assert(s.show(note(1u32)))
+    s.advance(phone(), 700.0)
+    assert(!s.moving && s.remaining_ms == 4100.0)
+    s.advance(phone(), 4116.0)
+    assert(s.count() == 0u32 && s.cards.len() == 1u64)
+    assert(s.moving && !s.cards[0].pose.interactive && s.cards[0].pose.opacity > 0.8)
+    s.advance(phone(), 900.0)
+    assert(!s.moving && s.cards.len() == 0u64 && s.take_closed().len() == 1u64)
+}
+
+test "liquid connects separating cards and mode changes release manual expansion" {
+    let s = Center {}
+    assert(s.show(note(1u32)) && s.show(note(2u32)))
+    s.advance(phone(), 1000.0)
+    s.expanded = true
+    s.advance(phone(), 48.0)
+    assert(s.cards[0].pose.bead_r > 1.0)
+    s.configure(Style { stack: .Expanded })
+    s.advance(phone(), 600.0)
+    assert(!s.expanded && s.remaining_ms > 0.0 && s.cards[0].pose.bead_r == 0.0)
+    let _ = s.input(press(2u32, .Down, 12.0, 8.0, 0.0))
+    let _ = s.input(press(2u32, .Up, 12.0, 8.0, 100.0))
+    assert(!s.expanded)
+}
+
+test "a revoked notice can come back at the front in replacement mode" {
+    let s = Center {}
+    s.configure(Style { stack: .Replace })
+    assert(s.show(note(1u32)))
+    s.advance(phone(), 500.0)
+    assert(s.show(note(2u32)))
+    s.advance(phone(), 50.0)
+    assert(s.show(note(1u32)))
+    assert(s.front() == 1u32 && s.count() == 1u32)
+    s.advance(phone(), 1000.0)
+    assert(s.cards.len() == 1u64 && s.cards[0].pose.interactive)
+}
+
+test "45 points dismiss, pulling back keeps the card and resistance is capped" {
+    for (far, back, gone) in [(44.0f32, 44.0f32, false), (46.0, 46.0, true), (90.0, 79.0, false), (90.0, 84.0, true)] {
+        let s = Center {}
+        assert(s.show(note(5u32)))
+        s.advance(phone(), 700.0)
+        let _ = s.input(press(5u32, .Down, 0.0, 0.0, 0.0))
+        let _ = s.input(press(5u32, .Move, far, 0.0, 400.0))
+        let _ = s.input(press(5u32, .Move, back, 0.0, 700.0))
+        assert(s.input(press(5u32, .Up, back, 0.0, 900.0)) == gone)
+    }
+    let s = Center {}
+    assert(s.show(note(5u32)))
+    s.advance(phone(), 700.0)
+    let y = s.cards[0].pose.y
+    let _ = s.input(press(5u32, .Down, 0.0, 0.0, 0.0))
+    let _ = s.input(press(5u32, .Move, 0.0, -4000.0, 400.0))
+    s.advance(phone(), 16.0)
+    assert(y - s.cards[0].pose.y < 20.0 && y - s.cards[0].pose.y > 18.0)
+}
