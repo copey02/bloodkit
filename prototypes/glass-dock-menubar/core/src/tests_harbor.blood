@@ -1,0 +1,96 @@
+namespace chordkit
+
+test "switching and quitting transfers active state and clears badges" {
+    let d = Desktop {}
+    d.press("dock1")
+    assert(d.active == 1u64 && d.read == 2u64)
+    d.press("Quit")
+    assert(d.active == 0u64 && (d.running & 2u64) == 0u64)
+}
+
+test "nested menu escape and activation" {
+    let d = Desktop {}
+    d.press("File"); d.press("Recent"); d.press("escape")
+    assert(!d.sub && d.menu == "File")
+    d.press("Recent"); d.press("Voyage log")
+    assert(d.active == 5u64 && d.menu == "")
+}
+
+fn Desktop.pass(mut d: Desktop, from: u64, n: u64) {
+    for i in from..from + n {
+        let _ = d.frame(contextmenu.View { width: 1200.0, height: 800.0 }, 1.0 + i.to_f64() * 0.0166, false)
+    }
+}
+
+fn Desktop.middle(d: Desktop, id: str) -> contextmenu.Point {
+    for t in d.targets.view_of() { if t.id == id { return contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + 20.0 } } }
+    contextmenu.Point {}
+}
+
+test "the first Dock label waits and its neighbors do not" {
+    let d = Desktop {}
+    d.pass(0u64, 2u64)
+    d.point("dock1"); d.pass(2u64, 20u64)
+    assert(d.label.at == 0.0 && d.wave[1u64].at > 0.9 && d.hand.busy)
+    d.pass(22u64, 40u64); assert(d.label.at == 1.0 && d.tip == 1u64)
+    d.point("dock2"); d.pass(62u64, 1u64); assert(d.label.at == 1.0 && d.tip == 2u64)
+    d.point(""); d.pass(63u64, 60u64); assert(d.label.at == 0.0 && d.wave[2u64].at == 0.0 && !d.hand.busy)
+}
+
+test "magnification turns around from where it is" {
+    let d = Desktop {}
+    d.pass(0u64, 2u64)
+    d.point("dock3"); d.pass(2u64, 5u64)
+    let part = d.wave[3u64].at
+    assert(part > 0.1 && part < 0.9)
+    d.point(""); d.pass(7u64, 1u64)
+    assert(d.wave[3u64].at > part * 0.6)
+}
+
+test "press, drag and release picks a command" {
+    let d = Desktop {}
+    d.pass(0u64, 2u64)
+    let file = d.middle("File")
+    d.handle(.Pointer(.Down, file)); assert(d.menu == "File")
+    d.pass(2u64, 2u64)
+    let note = d.middle("New Note")
+    d.handle(.Pointer(.Move, note)); assert(d.hand.hot == "New Note")
+    d.handle(.Pointer(.Up, note)); assert(d.active == 5u64 && d.menu == "")
+    d.handle(.Pointer(.Down, file)); d.handle(.Pointer(.Up, file)); assert(d.menu == "File")
+    d.handle(.Pointer(.Hover, d.middle("View"))); assert(d.menu == "View")
+    d.handle(.Pointer(.Down, d.middle("View"))); d.handle(.Pointer(.Up, d.middle("View"))); assert(d.menu == "")
+}
+
+test "sliding off a Dock icon cancels" {
+    let d = Desktop {}
+    d.pass(0u64, 1u64)
+    let mail = d.middle("dock1")
+    d.handle(.Pointer(.Down, mail)); d.handle(.Pointer(.Move, contextmenu.Point { x: 4.0, y: 300.0 }))
+    d.handle(.Pointer(.Up, contextmenu.Point { x: 4.0, y: 300.0 })); assert(d.active == 0u64)
+    d.handle(.Pointer(.Down, mail)); d.handle(.Pointer(.Up, mail)); assert(d.active == 1u64)
+}
+
+test "the keyboard runs the menus without motion" {
+    let d = Desktop {}
+    d.pass(0u64, 1u64)
+    d.handle(.Key("tab")); d.handle(.Key("right")); assert(d.hand.hot == "File")
+    d.handle(.Key("enter")); assert(d.menu == "File" && d.hand.hot == "New Note")
+    d.pass(1u64, 1u64); assert(d.drop.at == 1.0 && !d.hand.busy)
+    d.handle(.Key("down")); d.handle(.Key("right")); assert(d.sub && d.hand.hot == "North Pier")
+    d.handle(.Key("left")); assert(!d.sub && d.hand.hot == "Recent")
+    d.handle(.Key("home")); assert(d.hand.hot == "Recent")
+    d.pass(2u64, 1u64)
+    d.handle(.Key("left")); assert(d.menu == "App" && d.hand.hot == "About")
+    d.handle(.Key("up")); assert(d.hand.hot == "Magnification")
+    d.handle(.Key("escape")); assert(d.menu == "" && d.hand.hot == "App")
+}
+
+test "resting opens the submenu and crossing a row keeps it" {
+    let d = Desktop {}
+    d.pass(0u64, 1u64); d.press("File"); d.pass(1u64, 30u64)
+    d.point("Recent"); d.pass(31u64, 3u64); assert(!d.sub)
+    d.pass(34u64, 6u64); assert(d.sub)
+    d.point("Downloads"); d.pass(40u64, 8u64); assert(d.sub)
+    d.point("North Pier"); d.pass(48u64, 30u64); assert(d.sub)
+    d.point("New Note"); d.pass(78u64, 20u64); assert(!d.sub)
+}

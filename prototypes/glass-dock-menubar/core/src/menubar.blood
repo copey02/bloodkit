@@ -1,70 +1,100 @@
 namespace chordkit
 
-fn Scene.command_list(mut s: Scene, d: Desktop, b: contextmenu.Box, nested: bool, ink: u32) {
-    s.plate(if nested { "submenu" } else { "menu" }, b, 20.0)
-    for j in 0u64..3u64 {
-        let name = if nested {
-            match j { 0u64 => "North Pier", 1u64 => "Voyage log", _ => "Back" }
-        } else if d.menu == "File" {
-            match j { 0u64 => "New Note", 1u64 => "Recent", _ => "Downloads" }
-        } else if d.menu == "View" {
-            match j { 0u64 => "Magnification", 1u64 => "theme", _ => "clarity" }
-        } else if d.menu == "Window" {
-            match j { 0u64 => "Photos", 1u64 => "Mail", _ => "Downloads" }
-        } else {
-            match j { 0u64 => "About", 1u64 => "Magnification", _ => "Quit" }
-        }
-        let (symbol, keys) = match name {
-            "New Note" => ("note.text", "⌘N"), "Recent" => ("clock", "›"), "Downloads" => ("folder", "⇧⌘L"),
-            "North Pier" | "Photos" => ("photo", ""), "Mail" => ("envelope", ""),
-            "Voyage log" => ("note.text", ""), "Back" => ("arrow.left", "←"),
-            "Magnification" => ("magnifyingglass", if d.large { "✓" } else { "" }),
-            "Quit" => ("xmark", "⌘Q"), "theme" => ("moon", ""), "clarity" => ("circle", ""),
-            _ => ("sailboat", ""),
-        }
-        let row = box(b.x + 6.0, b.y + 6.0 + j.to_f32() * 46.0, b.w - 12.0, 44.0)
-        let hot = d.hot == name || (name == "Recent" && d.sub)
-        let fg = if hot { 0xFFFFFFu32 } else { ink }
-        if hot { s.fill(row, 14.0, 0x0960DBu32, 1.0) }
-        if j == 2u64 { s.fill(box(row.x + 8.0, row.y - 1.5, row.w - 16.0, 1.0), 0.5, ink, 0.23) }
-        s.icon(symbol, row.x + 21.0, row.y + 22.0, 17.0, fg)
-        let title = match name { "theme" => "Appearance", "clarity" => "Glass clarity", "Recent" => "Open Recent", _ => name.clone() }
-        let pad = if row.w < 200.0 { 14.0f32 } else { 56.0f32 }
-        s.label(title, box(row.x + 39.0, row.y, row.w - 39.0 - pad, 44.0), 14.0, 550u32, "left", fg)
-        if pad > 20.0 || name == "Recent" {
-            s.label(keys, box(row.right() - pad, row.y, pad - 4.0, 44.0), 15.0, 560u32, "center", fg)
-        }
-        s.hit(name, title, row)
+fn is_title(id: str) -> bool { id == "App" || id == "File" || id == "View" || id == "Window" }
+
+fn command(menu: str, j: u64) -> str {
+    match menu {
+        "Recent" => match j { 0u64 => "North Pier", 1u64 => "Voyage log", _ => "Back" },
+        "File" => match j { 0u64 => "New Note", 1u64 => "Recent", _ => "Downloads" },
+        "View" => match j { 0u64 => "Magnification", 1u64 => "theme", _ => "clarity" },
+        "Window" => match j { 0u64 => "Photos", 1u64 => "Mail", _ => "Downloads" },
+        _ => match j { 0u64 => "About", 1u64 => "Magnification", _ => "Quit" },
     }
 }
 
-pub fn Desktop.frame(mut d: Desktop, v: contextmenu.View) -> glasscontrols.Frame {
-    let s = Scene { style: Style {} }
+/// Light glass takes on the photo behind it, so it gets a wash that keeps dark text legible.
+fn Desktop.wash(d: Desktop, mut s: Scene, b: contextmenu.Box, radius: f32) {
+    if d.light { s.fill(b, radius, 0xF9FBFFu32, if d.clarity == 0u64 { 0.56 } else { 0.42 }) }
+}
+
+/// Draw the commands of `menu` in `b`. They can be pressed in `home`, where the menu comes to rest.
+fn Scene.command_list(mut s: Scene, d: Desktop, menu: str, b: contextmenu.Box, home: contextmenu.Box, ink: u32) {
+    let nested = menu == "Recent"
+    let live = d.menu != "" && (d.cascade || nested == d.sub) && (!nested || d.sub)
+    let fade = s.alpha
+    for j in 0u64..3u64 {
+        let name = command(menu, j)
+        let disabled = name == "Quit" && d.active == 0u64
+        let (symbol, keys) = match name {
+            "New Note" => ("note.text", "⌘N"), "Recent" => ("clock", ""), "Downloads" => ("folder", "⇧⌘L"),
+            "North Pier" | "Photos" => ("photo", ""), "Mail" => ("envelope", ""),
+            "Voyage log" => ("note.text", ""), "Back" => ("chevron.backward", ""),
+            "Magnification" => ("magnifyingglass", ""), "Quit" => ("xmark", "⌘Q"),
+            "theme" => ("moon", if d.light { "Light" } else { "Dark" }),
+            "clarity" => ("circle", match d.clarity { 0u64 => "Clear", 1u64 => "Regular", _ => "Tinted" }),
+            _ => ("sailboat", ""),
+        }
+        let top = 6.0 + j.to_f32() * 46.0
+        let row = box(b.x + 6.0, b.y + top, b.w - 12.0, 44.0)
+        let hot = !disabled && (s.hot == name || (name == "Recent" && d.sub))
+        let fg = if hot { 0xFFFFFFu32 } else { ink }
+        if hot { s.fill(row, 14.0, if s.down == name { 0x0748A8u32 } else { 0x0960DBu32 }, 1.0) }
+        if j == 2u64 { s.fill(box(row.x + 8.0, row.y - 1.5, row.w - 16.0, 1.0), 0.5, ink, 0.23) }
+        if disabled { s.alpha = fade * 0.45 }
+        s.icon(symbol, row.x + 21.0, row.y + 22.0, 17.0, fg)
+        let title = match name { "theme" => "Appearance", "clarity" => "Glass clarity", "Recent" => "Open Recent", _ => name.clone() }
+        let pad = if row.w < 200.0 { 14.0f32 } else { 70.0f32 }
+        s.label(title, box(row.x + 39.0, row.y, row.w - 39.0 - pad, 44.0), 14.0, 550u32, "left", fg)
+        if keys != "" && pad > 20.0 {
+            s.label("${keys}\u{200A}", box(row.right() - pad, row.y, pad - 10.0, 44.0), 13.0, 560u32, "right", fg, 0.9)
+        }
+        if name == "Recent" { s.icon("chevron.forward", row.right() - 16.0, row.y + 22.0, 12.0, fg) }
+        if name == "Magnification" && d.large { s.icon("checkmark", row.right() - 18.0, row.y + 22.0, 13.0, fg) }
+        s.alpha = fade
+        let label = if name == "theme" || name == "clarity" { "${title}, ${keys}" } else { title }
+        if live {
+            s.hit(name, label, box(home.x + 6.0, home.y + top, home.w - 12.0, 44.0), "button",
+                Status { disabled, selected: name == "Magnification" && d.large })
+        }
+    }
+}
+
+pub fn Desktop.frame(mut d: Desktop, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    d.hand.touch = v.touch
+    let step = d.hand.beat(now, reduced)
     let a = v.lane(contextmenu.Point {})
     let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    d.settle(z, step)
+    let s = Scene { style: Style {}, hot: d.hand.hot.clone(), down: d.hand.down.clone() }
+    s.frame.moving = d.hand.busy
     let ink = if d.light { 0x09182Du32 } else { 0xFFFFFFu32 }
     let x = a.x
     let y = a.y
     let anchor = x
     let n = if a.w >= 540.0 { 4u64 } else if a.w >= 290.0 { 3u64 } else { 2u64 }
     let left = x
+    // The sunset is bright enough to swallow white text, so the menu bar sits on a shade.
+    s.fill(box(x, y, a.w, 44.0), 22.0, 0x0B1526u32, 0.46)
     for j in 0u64..n {
         let id = match j { 0u64 => "App", 1u64 => "File", 2u64 => "View", _ => "Window" }
         let title = if j == 0u64 { app_name(d.active) } else { id.clone() }
         let w = match j { 0u64 => 112.0f32, 1u64 => 56.0f32, 2u64 => 64.0f32, _ => 86.0f32 }
         let b = box(left, y, w, 44.0)
+        let pill = inset(b, 1.0, 4.0)
         let active = d.menu == id
-        if active { s.plate("active", inset(b, 1.0, 4.0), 18.0); anchor = left }
+        if d.shown == id { anchor = left }
+        if active { s.plate("active", pill, 18.0); d.wash(mut s, pill, 18.0) }
+        s.fill(pill, 18.0, if active { ink } else { 0xFFFFFFu32 }, s.glow(id, 0.0))
         s.label(title, b, 15.0, if j == 0u64 { 740u32 } else { 570u32 }, "center", if active { ink } else { 0xFFFFFFu32 })
         s.hit(id, title, b, "button", Status { selected: active })
         left += w
     }
-    if a.right() - left >= 58.0 {
-        s.label(d.time(), box(a.right() - 58.0, y, 58.0, 44.0), 14.0, 660u32, "center")
+    if a.right() - left >= 66.0 {
+        s.label(d.time(), box(a.right() - 66.0, y, 58.0, 44.0), 14.0, 660u32, "center")
     }
-    if a.right() - left >= 140.0 {
-        s.icon("wifi", a.right() - 82.0, y + 22.0, 19.0)
-        s.icon("battery.100", a.right() - 118.0, y + 22.0, 24.0)
+    if a.right() - left >= 148.0 {
+        s.icon("wifi", a.right() - 88.0, y + 22.0, 19.0)
+        s.icon("battery.100", a.right() - 122.0, y + 22.0, 24.0)
     }
     d.card = contextmenu.Box {}
     if a.h >= 430.0 || (a.y != z.y && a.h >= 290.0) {
@@ -75,31 +105,66 @@ pub fn Desktop.frame(mut d: Desktop, v: contextmenu.View) -> glasscontrols.Frame
         s.label("Blue Hour", box(card.x + 56.0, card.y + 9.0, card.w - 62.0, 24.0), 17.0, 690u32)
         s.label("Coastal Studio", box(card.x + 56.0, card.y + 33.0, card.w - 62.0, 21.0), 13.0)
     }
-    if d.menu == "" {
+    // What a menu covers comes back once the menu is out of the way.
+    let clear = unit(1.0 - d.drop.at * 2.5)
+    if d.menu == "" || clear > 0.0 {
         let panel = box(a.right() - std.num.min(221.0f32, a.w), y + 52.0, std.num.min(221.0f32, a.w), 52.0)
-        s.plate("settings", panel, 26.0)
+        s.plate("settings", panel, 26.0, clear)
+        d.wash(mut s, panel, 26.0)
         let theme = box(panel.x + 4.0, panel.y + 4.0, 68.0, 44.0)
         let tint = box(theme.right(), theme.y, panel.w - 76.0, 44.0)
         let label = if d.light { "Light" } else { "Dark" }
         let clarity = match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" }
-        s.fill(inset(tint, 1.0, 3.0), 19.0, ink, 0.12)
+        s.fill(inset(theme, 1.0, 3.0), 19.0, ink, s.glow("theme", 0.12))
+        s.fill(inset(tint, 1.0, 3.0), 19.0, ink, s.glow("clarity", 0.12))
         s.label(label, theme, 14.0, 630u32, "center", ink)
         s.label(clarity, tint, 14.0, 630u32, "center", ink)
-        s.hit("theme", label, theme); s.hit("clarity", clarity, tint)
+        if d.menu == "" { s.hit("theme", label, theme); s.hit("clarity", clarity, tint) }
+        s.alpha = 1.0
     }
-    if d.menu == "" || a != z || a.h >= 360.0 { s.dock(d, z, ink) }
-    if d.menu != "" {
+    if d.note.at > 0.0 {
+        let b = box(a.x + std.num.max(0.0f32, (a.w - 250.0) * 0.5), y + 112.0, std.num.min(a.w, 250.0f32), 38.0)
+        s.plate("message", b, 19.0, d.note.at * clear)
+        d.wash(mut s, b, 19.0)
+        s.label(d.said, inset(b, 12.0, 0.0), 14.0, 600u32, "center", ink)
+        s.alpha = 1.0
+    }
+    let roomy = a != z || a.h >= 360.0
+    if d.menu == "" || roomy || clear > 0.0 { s.dock(d, z, if roomy { 1.0 } else { clear }, ink) }
+    if d.drop.at > 0.0 || d.menu != "" {
+        let p = d.drop.at
         let w = std.num.min(250.0f32, a.w)
-        let b = box(std.num.min(anchor, a.right() - w), y + 48.0, w, 148.0)
-        let beside = b.right() + w + 6.0 <= a.right() && a.h >= 242.0
-        d.cascade = beside
-        if !d.sub || beside { s.command_list(d, b, false, ink) }
-        if d.sub {
-            let sub = if beside { box(b.right() + 6.0, b.y + 46.0, w, b.h) } else { b }
-            s.command_list(d, sub, true, ink)
+        let home = box(std.num.min(anchor, a.right() - w), y + 48.0, w, 148.0)
+        let b = box(home.x, home.y - 6.0 * (1.0 - p), w, home.h)
+        d.cascade = home.right() + w + 6.0 <= a.right() && a.h >= 242.0
+        let show = unit(p * 1.7)
+        s.plate("menu", b, 20.0, show)
+        d.wash(mut s, b, 20.0)
+        if d.cascade {
+            s.command_list(d, d.shown, b, home, ink)
+            if d.side.at > 0.0 || d.sub {
+                // It comes out of the row that opened it.
+                let rest = box(home.right() + 6.0, home.y + 46.0, w, home.h)
+                let sub = box(rest.x - 6.0 * (1.0 - d.side.at), b.y + 46.0, w, rest.h)
+                s.plate("submenu", sub, 20.0, show * unit(d.side.at * 1.7))
+                d.wash(mut s, sub, 20.0)
+                s.command_list(d, "Recent", sub, rest, ink)
+            }
+        } else {
+            // One panel, whose commands trade places halfway.
+            let nested = d.side.at >= 0.5
+            s.alpha = show * std.f32.abs(d.side.at * 2.0 - 1.0)
+            s.command_list(d, if nested { "Recent" } else { d.shown.clone() }, b, home, ink)
+            if d.menu != "" && nested != d.sub {
+                // The new commands can be pressed before they are drawn.
+                s.alpha = 0.0
+                s.command_list(d, if d.sub { "Recent" } else { d.shown.clone() }, b, home, ink)
+            }
         }
+        s.alpha = 1.0
     }
     s.frame.layout.body = a
+    s.ring(d.hand)
     d.targets = s.frame.targets.clone()
     s.frame
 }

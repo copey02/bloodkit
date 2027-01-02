@@ -17,7 +17,7 @@ function mountChord(host,{images,renderer,fold}={}){
     wifi:"M2 8Q12 0 22 8M5 12Q12 6 19 12M8 16Q12 12 16 16M11 19H13",
     "battery.100":"M2 7H20V17H2ZM23 10V14M5 10H17V14H5Z",
     clock:"M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M12 6V12L16 14",
-    "arrow.left":"M21 12H3L11 4M3 12L11 20",
+    "chevron.backward":"M15 4L7 12L15 20","chevron.forward":"M9 4L17 12L9 20",
     magnifyingglass:"M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15L21 21",
     moon:"M21 15Q15 17 10 12Q6 8 8 3A9.5 9.5 0 1 0 21 15Z",
     circle:"M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12",
@@ -29,7 +29,9 @@ function mountChord(host,{images,renderer,fold}={}){
   function place(node,b){
     Object.assign(node.style,{left:b.x+"px",top:b.y+"px",width:b.w+"px",height:b.h+"px"});
   }
-  let ready=false,closed=false,raf=0,frame;
+  const titles=["App","File","View","Window"];let pressed="";
+  const follow=()=>buttons.get(hot)?.focus({preventScroll:true});
+  let ready=false,closed=false,raf=0,frame,hot="",over="",keyed="",held=false;
   const surface=controlSurface(root,schedule,name=>root.dataset.renderer=name,renderer!=="canvas");
   const contrast=matchMedia("(prefers-contrast:more), (prefers-reduced-transparency:reduce)");
   function schedule(){if(!closed&&!raf)raf=requestAnimationFrame(()=>{raf=0;paint()})}
@@ -39,10 +41,10 @@ function mountChord(host,{images,renderer,fold}={}){
     const hinge=fold==="book"?{x:width/2-12,y:0,w:24,h:height}:
       fold==="tabletop"?{x:0,y:height/2-12,w:width,h:24}:null;
     seam.hidden=!hinge;if(hinge)place(seam,hinge);
-    const view={width,height,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:photo}};
+    const view={width,height,touch:!!hinge||matchMedia("(pointer: coarse)").matches,reduced:matchMedia("(prefers-reduced-motion:reduce)").matches,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:photo}};
     const result=core.step(view,kind,text);
     const {frame:f,finish,notice}=result;
-    frame=f;if(f.moving)schedule();
+    frame=f;hot=result.hot;if(f.moving)schedule();
     root.setAttribute("aria-label",result.description);
     const scale=Math.min(3,devicePixelRatio);
     root.dataset.light=finish.style.light;
@@ -55,25 +57,48 @@ function mountChord(host,{images,renderer,fold}={}){
       let node=buttons.get(t.id);
       if(!node){
         node=document.createElement("button");node.type="button";node.dataset.id=t.id;
-        node.onclick=()=>paint(2,t.id);
-        node.onpointerenter=node.onfocus=()=>paint(1,t.id);
-        node.onpointerleave=node.onblur=()=>{if(node.isConnected)paint(1,"")};
+        // Keyboard clicks carry no detail, and their changes land at once.
+        node.onclick=e=>{paint(e.detail?2:8,t.id);if(!e.detail)follow()};
+        node.onfocus=()=>{if(node.matches(":focus-visible")){keyed=t.id;if(hot!==t.id)paint(1,t.id)}};
+        // A press blurs the last control; only a keyboard highlight leaves with it.
+        node.onblur=()=>{if(keyed===t.id){keyed="";if(node.isConnected&&hot===t.id)paint(1,"")}};
         controls.append(node);buttons.set(t.id,node);
       }
       node.setAttribute("aria-label",t.label);node.disabled=t.disabled;
-      if(t.id.startsWith("dock"))node.setAttribute("aria-pressed",t.selected);
-      if(["App","File","View","Window"].includes(t.id))node.setAttribute("aria-expanded",t.selected);
+      if(t.id.startsWith("dock")||t.id==="Magnification")node.setAttribute("aria-pressed",t.selected);
+      if(titles.includes(t.id))node.setAttribute("aria-expanded",t.selected);
       place(node,t.box);
     }
     for(const [id,node] of buttons)if(!seen.has(id)){buttons.delete(id);node.remove()}
-    if(previous&&!previous.isConnected)buttons.get("App")?.focus({preventScroll:true});
+    if(previous&&!previous.isConnected&&keyed)follow();
     if(live.textContent!==notice)live.textContent=notice;
   }
-  root.onclick=e=>{if(e.target===root)paint(2,"")};
+  root.addEventListener("pointerdown",e=>{
+    held=!!e.target.dataset.id;pressed=e.button?"":e.target.dataset.id||"";
+    if(held&&!e.button)paint(7,e.target.dataset.id);
+  });
+  // Hover follows a mouse that moved, so a control gliding under a still pointer lights nothing.
+  root.addEventListener("pointermove",e=>{
+    if(e.pointerType==="touch")return;
+    const next=e.target.dataset.id||"";
+    if(next!==over||(next&&next!==hot&&!e.buttons)){over=next;paint(6,next)}
+  });
+  root.onpointerleave=e=>{if(e.pointerType!=="touch"){over="";paint(6,"")}};
+  for(const name of ["pointerup","pointercancel"])root.addEventListener(name,e=>{
+    // Letting go of a menu title over a command picks it.
+    if(name==="pointerup"&&e.pointerType==="mouse"&&titles.includes(pressed))paint(9,e.target.dataset.id||"");
+    pressed="";paint(7,"");if(e.pointerType==="touch")paint(6,"");
+  });
+  // Only a press that began outside puts a menu away.
+  root.onclick=e=>{if(!e.target.dataset.id&&!held)paint(2,"")};
+  const open=()=>!!root.querySelector("[aria-expanded=true]");
   root.onkeydown=e=>{
-    const key=e.metaKey&&e.key==="n"?"New Note":e.metaKey&&e.shiftKey&&e.key==="L"?"Downloads":
-      ({ArrowLeft:"left",ArrowRight:"right",Escape:"escape"})[e.key];
-    if(key){e.preventDefault();paint(2,key)}
+    const go=e.metaKey&&e.key==="n"?"New Note":e.metaKey&&e.shiftKey&&e.key.toLowerCase()==="l"?"Downloads":"";
+    if(go){e.preventDefault();paint(8,go);return}
+    const key={ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right",Escape:"escape",
+      Tab:open()?e.shiftKey?"backtab":"tab":""}[e.key];
+    if(!key||(key==="escape"&&!open()))return;
+    e.preventDefault();paint(5,key);follow();
   };
   const observer=new ResizeObserver(schedule);observer.observe(host);
   contrast.addEventListener("change",schedule);

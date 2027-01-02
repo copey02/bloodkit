@@ -47,6 +47,10 @@ def native():
     replace(a.NATIVE / "vendor/bloodkit/src/panel_surface.blood",
             "mark.size, mark.weight, ink, VIBRANCY_NONE)",
             "std.num.min(25.0f32, mark.size), mark.weight, ink, VIBRANCY_NONE)")
+    # The shader draws the photograph without its material. Describe Blue Hour as the
+    # dark picture it is, so the audit weighs white text over it in Light too.
+    replace(a.NATIVE / "vendor/bloodkit/src/panel_surface.blood",
+            "area, glass.plate, photo", "area, (glasscontrols.Style {}).finish(opaque).plate, photo")
     replace(a.NATIVE / "bk.json", '"Chord"', '"Harbor"')
     replace(a.NATIVE / "bk.json", '"dev.bloodkit.chord"', '"dev.bloodkit.harbor"')
 

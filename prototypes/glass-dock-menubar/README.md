@@ -8,16 +8,25 @@ open personal files, change the Mac’s Dock or empty the system Trash.
 
 ## Explore
 
-- Hover or focus an icon. The selected tile and its neighbors grow while
-  their hit targets stay fixed. Select Mail or Chat to clear its badge.
-  The active app bounces, gets a larger running dot and takes the first
-  position in the menu bar. Downloads and Trash are simulated destinations.
-- Open **File → Open Recent**. A wide window shows both menus. A narrow
-  window replaces the first menu and offers **Back**. North Pier opens
-  Photos and Voyage log opens Notes. Escape backs out one level.
+- Hover an icon and it swells with its neighbors. The sides of their hit
+  targets stay fixed and the tops follow the icons up. Its name appears after half a second, then the neighbors
+  answer at once. Select Mail or Chat to clear its badge. An app that was
+  not running bounces as it opens. Downloads and Trash are simulated.
+- Menus open as the mouse button goes down. Let go on a command to pick it
+  in one motion, or click and then choose. An open menu follows the pointer
+  along the menu bar. Resting on **File → Open Recent** opens it, and
+  crossing another row on the way over does not close it. A narrow window
+  shows one menu at a time and offers **Back**.
 - Use **View → Magnification** to switch the wave off. The appearance and
   clarity pills cycle Light/Dark and Regular, Fully Tinted and Ultra Clear.
-  Open the first menu to quit the sample app and return to Harbor.
+  The first menu quits the sample app and returns to Harbor.
+- Controls light up as the pointer goes down and act on release. Slide off
+  to cancel and back on to take the press again.
+- Tab, Shift-Tab and arrows move between controls. In a menu, up and down
+  choose, left and right change menu or enter the submenu, Return picks and
+  Escape closes one level. Keyboard changes land at once.
+- Magnification, menus and labels ride critically damped springs that turn
+  around from wherever they are. Reduce Motion removes them and the bounce.
 - The clock uses local time. Wi-Fi and battery are decorative. Shortcut
   hints follow desktop conventions. System shortcuts such as ⌘Q remain
   owned by the host. Use the on-screen menu for the simulated Quit command.
@@ -64,18 +73,23 @@ To embed, serve the generated module and stylesheet alongside a local JPEG.
 The test target runs Blood check, lint, core tests and the import-free Wasm
 sweep, including fixed hit boxes, magnification, bounce and fold bounds.
 The Chrome harness needs installed Chrome, Playwright and pngjs. It runs
-offline and regenerates [24 captures](captures). In each appearance and
+offline and regenerates the [captures](captures). In each appearance and
 renderer it compares the full opaque Blue Hour card across the three clarity
-stops and separately verifies that the Dock glass changes.
+stops and separately verifies that the Dock glass changes. It also measures
+the menu bar, where a shade keeps white text at 4.5:1 or better.
 
 ```sh
 tools=$(mktemp -d)
 npm install --prefix "$tools" playwright pngjs
 NODE_PATH="$tools/node_modules" node prototypes/glass-dock-menubar/tests/browser.cjs
+# Add WebGPU or Canvas to run one renderer.
 python3 -B prototypes/glass-dock-menubar/build.py apple
 cd build/glass-dock-menubar/native
-./bin/bk audit --engine native --no-cache --notes
-./bin/bk audit --engine native --no-cache --stress --notes
+for scene in default clear tinted light light-clear light-tinted wave \
+    wave-light file file-light submenu submenu-light view about about-light; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --stress --notes
+done
 ./bin/bk check
 ./bin/bk lint
 ./bin/bk test

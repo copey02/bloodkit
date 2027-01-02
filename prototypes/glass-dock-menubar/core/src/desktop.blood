@@ -13,13 +13,29 @@ pub struct Desktop {
     now: f64 = 0.0
     local: u64 = 0u64
     until: f64 = 0.0
+    /// When the launched app started to bounce. Zero asks the next frame to start it.
     bounce: f64 = -1.0
     active: u64 = 0u64
     running: u64 = 23u64
     read: u64 = 0u64
-    hot: str = ""
-    down: str = ""
+    pub hand: Hand = Hand {}
     menu: str = ""
+    /// The press that opened the menu is still held, so its click does not close it again.
+    fresh: bool = false
+    /// The menu being drawn, which stays while it fades out.
+    shown: str = ""
+    said: str = ""
+    drop: Spring = Spring {}
+    side: Spring = Spring {}
+    note: Spring = Spring {}
+    wave: Vec<Spring> = Vec.new()
+    /// The Dock label, the app it names and until when its neighbors answer at once.
+    label: Spring = Spring {}
+    tip: u64 = 0u64
+    warm: f64 = -1.0
+    named: bool = false
+    aim: str = ""
+    since: f64 = 0.0
     sub: bool = false
     cascade: bool = false
     light: bool = false
@@ -42,15 +58,15 @@ fn Desktop.time(d: Desktop) -> str {
 pub fn Desktop.description(d: Desktop) -> str { "Harbor desktop, ${app_name(d.active)}, ${d.time()}" }
 
 fn Desktop.close_menu(mut d: Desktop) {
-    d.menu = ""; d.sub = false; d.hot = ""
+    d.menu = ""; d.sub = false; d.fresh = false
 }
 
 fn Desktop.open_app(mut d: Desktop, i: u64) {
     d.close_menu()
-    d.active = i; d.bounce = d.now
+    d.bounce = if (d.running & (1u64 << i)) == 0u64 { 0.0 } else { -1.0 }
+    d.active = i
     d.running = d.running | (1u64 << i)
     d.read = d.read | (1u64 << i)
-    d.hot = "dock${i}"
     d.notice = ""
 }
 
@@ -58,20 +74,21 @@ fn Desktop.press(mut d: Desktop, id: str) {
     for i in 0u64..8u64 {
         if id == "dock${i}" { d.open_app(i); return }
     }
+    if is_title(id) {
+        let same = d.menu == id
+        d.close_menu()
+        if !same { d.menu = id.clone() }
+        return
+    }
     match id {
         "theme" => d.light = !d.light,
         "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
-        "App" | "File" | "View" | "Window" => {
-            let same = d.menu == id
-            d.close_menu()
-            if !same { d.menu = id.clone() }
-            return
-        },
-        "Recent" | "right" => { if d.menu == "File" { d.sub = true }; return },
-        "escape" | "left" | "Back" => { if d.sub { d.sub = false } else { d.close_menu() }; return },
+        "Recent" => { if d.menu == "File" { d.sub = true }; return },
+        "escape" | "Back" => { if d.sub { d.sub = false } else { d.close_menu() }; return },
         "Magnification" => d.large = !d.large,
         "Quit" => {
-            if d.active != 0u64 { d.running = d.running ^ (1u64 << d.active) }
+            if d.active == 0u64 { return }
+            d.running = d.running ^ (1u64 << d.active)
             d.open_app(0u64); return
         },
         "North Pier" | "Photos" => { d.open_app(3u64); return },
@@ -84,30 +101,148 @@ fn Desktop.press(mut d: Desktop, id: str) {
     d.close_menu()
 }
 
-fn Desktop.hover(mut d: Desktop, id: str) {
-    d.hot = id.clone()
-    if id == "Recent" && d.cascade { d.sub = true }
-    if id == "New Note" || id == "Downloads" { d.sub = false }
+/// The pointer moved onto `id`. An open menu follows it along the menu bar, held down or not.
+pub fn Desktop.point(mut d: Desktop, id: str) {
+    if d.menu == "" || !is_title(d.hand.down) { d.hand.point(id) } else { d.hand.hot = id.clone(); d.hand.keyed = false }
+    if d.menu != "" && id != d.menu && is_title(id) { d.menu = id.clone(); d.sub = false }
+}
+
+/// Show a press the moment it lands. With a mouse, menus open on it too.
+pub fn Desktop.push(mut d: Desktop, id: str) {
+    d.hand.push(id)
+    if is_title(id) && !d.hand.touch && d.menu != id { d.press(id); d.fresh = true }
+}
+
+/// A press on a menu title was let go on `id`, which picks a command in one motion.
+pub fn Desktop.release(mut d: Desktop, id: str) {
+    let from = d.hand.down.clone()
+    d.hand.down = ""
+    if id == from { return }
+    d.fresh = false
+    if d.menu == "" || is_title(id) { return }
+    if id == "" { d.close_menu() } else { d.press(id) }
+}
+
+/// Keyboard changes land at once, and the highlight goes where the keys continue.
+pub fn Desktop.strike(mut d: Desktop, id: str) {
+    let menu = d.menu.clone()
+    let sub = d.sub
+    d.press(id)
+    d.hand.instant = true
+    d.bounce = -1.0
+    if d.sub && !sub { d.hand.hot = "North Pier" }
+    else if sub && !d.sub && d.menu != "" { d.hand.hot = "Recent" }
+    else if d.menu != "" && menu == "" { d.hand.hot = command(d.menu, 0u64) }
+    else if d.menu == "" && menu != "" { d.hand.hot = menu }
+}
+
+/// What the pointer or the keyboard is on.
+pub fn Desktop.focus(d: Desktop) -> str { d.hand.hot.clone() }
+
+fn Desktop.key(mut d: Desktop, k: str) {
+    if k == "escape" { d.strike(k); return }
+    if k == "enter" || k == "space" { let id = d.hand.hot.clone(); if id != "" { d.strike(id) }; return }
+    if d.menu == "" { let targets = d.targets.clone(); let _ = d.hand.walk(targets.view_of(), k); d.hand.instant = true; return }
+    let list = if d.sub { "Recent" } else { d.menu.clone() }
+    let hot = d.hand.hot.clone()
+    match k {
+        "up" | "down" | "tab" | "backtab" => {
+            let last = if list == "App" && d.active == 0u64 { 1u64 } else { 2u64 }
+            let back = k == "up" || k == "backtab"
+            let next = if back { last } else { 0u64 }
+            for j in 0u64..last + 1u64 {
+                if command(list, j) == hot { next = if back { (j + last) % (last + 1u64) } else { (j + 1u64) % (last + 1u64) } }
+            }
+            d.hand.hot = command(list, next)
+        },
+        "left" | "right" => {
+            if d.sub && k == "left" { d.strike("Back"); d.hand.keyed = true; return }
+            if !d.sub && k == "right" && hot == "Recent" { d.strike(hot); d.hand.keyed = true; return }
+            let titles: Vec<str> = Vec.new()
+            for t in d.targets.view_of() { if is_title(t.id) { titles.push(t.id.clone()) } }
+            let n = titles.len()
+            for j in 0u64..n {
+                if titles[j] == d.menu {
+                    d.menu = titles[if k == "left" { (j + n - 1u64) % n } else { (j + 1u64) % n }].clone()
+                    d.sub = false
+                    d.hand.hot = command(d.menu, 0u64)
+                    break
+                }
+            }
+        },
+        _ => return,
+    }
+    d.hand.keyed = true; d.hand.instant = true
 }
 
 pub fn Desktop.handle(mut d: Desktop, e: Event) {
     match e {
-        .Key(id) | .Activate(id) => d.press(id),
-        .Focus(id) => d.hover(id),
+        .Activate(id) => {
+            if d.fresh && is_title(id) { d.fresh = false; return }
+            d.press(id)
+        },
+        .Key(k) => d.key(k),
+        .Focus(id) => { d.hand.hot = id.clone(); d.hand.instant = true },
         .Pointer(phase, p) => {
             let id = ""
-            for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+            for t in d.targets.view_of() { if t.box.contains(p) && !t.disabled { id = t.id.clone(); break } }
             match phase {
-                .Down | .Hold => d.down = id.clone(),
-                .Hover => d.hover(id),
-                .Up => { if d.down == id { d.press(id) }; d.down = "" },
-                .Cancel => d.down = "",
-                _ => {},
+                .Down | .Hold => {
+                    d.push(id)
+                    // A press anywhere else puts the menu away.
+                    if id == "" { d.close_menu() }
+                },
+                .Hover | .Move => d.point(id),
+                .Up => {
+                    if d.menu != "" && is_title(d.hand.down) && id != d.hand.down { d.release(id) }
+                    else if d.hand.pointer(phase, id) { d.handle(.Activate(id)) }
+                    if d.hand.touch { d.hand.hot = "" }
+                },
+                _ => { let _ = d.hand.pointer(phase, id) },
             }
         },
-        .Cancel | .Suspend => { d.down = ""; d.close_menu() },
+        .Cancel | .Suspend => { d.hand.drop(); d.close_menu(); d.hand.time = -1.0 },
         _ => {},
     }
+}
+
+/// Move everything that travels one frame on.
+fn Desktop.settle(mut d: Desktop, lane: contextmenu.Box, step: f32) {
+    let now = d.hand.time
+    if d.hand.hot != d.aim {
+        d.aim = d.hand.hot.clone(); d.since = now
+        if d.named { d.warm = now + 0.3; d.named = false }
+    }
+    let rested = now - d.since
+    // Resting on Open Recent opens it. Crossing another row on the way over does not close it.
+    let over = d.menu == "File" && d.cascade && !d.hand.keyed
+    if over && !d.sub && d.aim == "Recent" { if rested >= 0.1 { d.sub = true } else { d.hand.busy = true } }
+    if over && d.sub && (d.aim == "New Note" || d.aim == "Downloads") {
+        if rested >= 0.25 { d.sub = false } else { d.hand.busy = true }
+    }
+    if d.menu != "" { d.shown = d.menu.clone() }
+    if d.notice != "" { d.said = d.notice.clone() }
+    let count = dock_count(lane)
+    let at = 100.0f32
+    let hover = 8u64
+    for j in 0u64..count {
+        if d.menu == "" && d.aim == "dock${dock_app(j, count)}" { at = j.to_f32(); hover = dock_app(j, count) }
+    }
+    if d.wave.is_empty() { d.wave = Vec.filled(8u64, Spring {}) }
+    for j in 0u64..count {
+        let goal = if d.large { std.num.max(0.0f32, 1.0 - std.f32.abs(j.to_f32() - at) * 0.55) } else { 0.0f32 }
+        d.hand.run(mut d.wave[dock_app(j, count)], goal, step)
+    }
+    // The first label waits half a second. Its neighbors answer at once until 0.3 s after the last.
+    if hover == 8u64 { d.named = false }
+    if hover < 8u64 && !d.named {
+        if d.hand.snap || rested >= 0.5 || now < d.warm { d.tip = hover; d.named = true } else { d.hand.busy = true }
+    }
+    d.hand.run(mut d.label, if d.named { 1.0 } else { 0.0 }, step)
+    d.hand.run(mut d.drop, if d.menu == "" { 0.0 } else { 1.0 }, step)
+    d.hand.run(mut d.side, if d.sub { 1.0 } else { 0.0 }, step)
+    d.hand.run(mut d.note, if d.notice == "" { 0.0 } else { 1.0 }, step)
+    if d.bounce == 0.0 { d.bounce = if d.hand.reduced { -1.0 } else { now } }
 }
 
 pub fn Desktop.style(d: Desktop) -> glasscontrols.Style {
@@ -115,18 +250,13 @@ pub fn Desktop.style(d: Desktop) -> glasscontrols.Style {
         tint: match d.clarity { 0u64 => 0.14, 1u64 => 0.32, _ => 0.8 } }
 }
 
-test "switching and quitting transfers active state and clears badges" {
-    let d = Desktop {}
-    d.press("dock1")
-    assert(d.active == 1u64 && d.read == 2u64)
-    d.press("Quit")
-    assert(d.active == 0u64 && (d.running & 2u64) == 0u64)
-}
-
-test "nested menu escape and activation" {
-    let d = Desktop {}
-    d.press("File"); d.press("Recent"); d.press("escape")
-    assert(!d.sub && d.menu == "File")
-    d.press("Recent"); d.press("Voyage log")
-    assert(d.active == 5u64 && d.menu == "")
+/// Set up a named state for captures, such as `light-clear`, `file` or `submenu-light`.
+pub fn Desktop.scene(mut d: Desktop, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    if name.contains("file") || name.contains("submenu") { d.press("File") }
+    if name.contains("submenu") { d.sub = true }
+    if name.contains("view") { d.press("View") }
+    if name.contains("wave") { d.hand.hot = "dock3" }
+    if name.contains("about") { d.press("About") }
 }
