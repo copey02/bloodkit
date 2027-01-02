@@ -1,0 +1,225 @@
+namespace chordkit
+
+fn centered(area: contextmenu.Box, y: f32, width: f32, h: f32) -> contextmenu.Box {
+    let w = std.num.min(area.w, width)
+    box(area.x + (area.w - w) * 0.5, y, w, h)
+}
+
+/// Where `b`, laid out in `from`, falls once `from` is squeezed into `to`.
+fn within(from: contextmenu.Box, to: contextmenu.Box, b: contextmenu.Box) -> contextmenu.Box {
+    let sx = to.w / from.w
+    let sy = to.h / from.h
+    box(to.x + (b.x - from.x) * sx, to.y + (b.y - from.y) * sy, b.w * sx, b.h * sy)
+}
+
+/// Light glass takes on the photo behind it, so it gets a wash that keeps dark text legible.
+fn Screen.wash(d: Screen, mut s: Scene, b: contextmenu.Box, radius: f32) {
+    if d.light { s.fill(b, radius, 0xF9FBFFu32, if d.clarity == 0u64 { 0.44 } else { 0.32 }) }
+}
+
+/// Returns where the digits end.
+fn Scene.clock(mut s: Scene, d: Screen, area: contextmenu.Box) -> f32 {
+    let w = std.num.min(area.w, 620.0f32)
+    let height = std.num.min(w / 2.75, area.h - 40.0)
+    let y = area.y + (area.h - height - 40.0) * 0.42
+    let date = d.subtitle()
+    let size: f32 = if w >= 400.0 { 20.0 } else { 14.0 }
+    // The sky is bright enough to swallow white text, so the date sits on a shade.
+    let shade = centered(area, y, date.len().to_f32() * size * 0.47 + 26.0, 32.0)
+    s.fill(shade, 16.0, 0x0B1526u32, 0.36)
+    s.label(date, centered(area, y, w, 32.0), size, 650u32, "center")
+    let h = d.local / 3600u64 % 24u64
+    let m = d.local / 60u64 % 60u64
+    let digits = [h / 10u64, h % 10u64, 10u64, m / 10u64, m % 10u64]
+    let step = height * 0.625
+    let x = area.x + area.w * 0.5 - step * 2.2
+    let stroke = d.stroke.at
+    for i in 0u64..5u64 {
+        let shift = if i == 2u64 { 0.3f32 } else if i > 2u64 { 0.6f32 } else { 0.0f32 }
+        let b = box(x + (i.to_f32() - shift) * step, y + 38.0, step, height)
+        s.frame.lenses.push(glasscontrols.Lens { id: "digit${i}", kind: "cell", box: b, radius: step * 0.2,
+            run: digits[i].to_f32() + 1.0, thickness: if d.solid { -stroke } else { stroke } })
+    }
+    y + 38.0 + height
+}
+
+fn Scene.controls(mut s: Scene, d: Screen, area: contextmenu.Box, ink: u32) {
+    let narrow = area.w < 285.0
+    let bar = centered(area, area.y, 404.0, if narrow { 98.0 } else { 54.0 })
+    s.plate("controls", bar, 27.0)
+    d.wash(mut s, bar, 27.0)
+    let w = if narrow { (bar.w - 10.0) * 0.5 } else { (bar.w - 42.0) * 0.25 }
+    for i in 0u64..4u64 {
+        let id = match i { 0u64 => "style", 1u64 => "weight", 2u64 => "theme", _ => "clarity" }
+        let label = match i {
+            0u64 => if d.solid { "Solid" } else { "Glass" },
+            1u64 => match d.weight { 0u64 => "Thin", 1u64 => "Bold", _ => "Heavy" },
+            2u64 => if d.light { "Light" } else { "Dark" },
+            _ => match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" },
+        }
+        let col = if narrow { i % 2u64 } else { i }
+        let b = box(bar.x + 5.0 + col.to_f32() * w, bar.y + 5.0 + (if narrow && i >= 2u64 { 44.0f32 } else { 0.0f32 }),
+            if !narrow && i == 3u64 { w + 32.0 } else { w }, 44.0)
+        s.fill(inset(b, 2.0, 3.0), 19.0, ink, s.glow(id, 0.09))
+        s.label(label, b, 13.0, 620u32, "center", ink)
+        let name = match i { 0u64 => "Clock style", 1u64 => "Clock weight", 2u64 => "Appearance", _ => "Glass clarity" }
+        s.hit(id, "${name}, ${label}", b)
+    }
+}
+
+fn Scene.message(mut s: Scene, b: contextmenu.Box, age: str, text: str, ink: u32) {
+    s.fill(box(b.x + 14.0, b.y + 15.0, 38.0, 38.0), 12.0, 0x087345u32, 1.0)
+    s.icon("message.fill", b.x + 33.0, b.y + 34.0, 20.0)
+    let left = b.x + 64.0
+    s.label("Maya", box(left, b.y + 12.0, b.w - 134.0, 21.0), 15.0, 660u32, "left", ink)
+    s.label(age, box(b.right() - 66.0, b.y + 12.0, 50.0, 21.0), 13.0, 510u32, "right", ink, 0.85)
+    s.label(text, box(left, b.y + 34.0, b.w - 78.0, 21.0), 13.0, 500u32, "left", ink)
+}
+
+/// `rise` is how far the player can move up for the messages to fan out.
+fn Scene.activity(mut s: Scene, d: Screen, area: contextmenu.Box, rise: f32, ink: u32) {
+    let fan = if rise > 0.0 { d.fan.at } else { 0.0 }
+    let b = centered(area, area.y - rise * fan, 334.0, 76.0)
+    s.plate("activity", b, 32.0)
+    d.wash(mut s, b, 32.0)
+    s.fill(box(b.x + 12.0, b.y + 12.0, 52.0, 52.0), 20.0, 0xA32153u32, 1.0)
+    s.icon("music.note", b.x + 38.0, b.y + 38.0, 22.0)
+    let x = b.x + 76.0
+    let w = b.w - 140.0
+    s.label("Afterglow", box(x, b.y + 11.0, w, 21.0), 16.0, 680u32, "left", ink)
+    s.label("Northbound", box(x, b.y + 32.0, w, 18.0), 13.0, 510u32, "left", ink)
+    let seconds = ((if d.playing { d.now } else { d.paused }) - d.offset).to_u64() % 206u64
+    s.fill(box(x, b.y + 58.0, w, 4.0), 2.0, ink, 0.24)
+    s.fill(box(x, b.y + 58.0, w * seconds.to_f32() / 206.0, 4.0), 2.0, ink, 0.95)
+    let play = box(b.right() - 55.0, b.y + 16.0, 44.0, 44.0)
+    s.fill(play, 22.0, ink, s.glow("play", 0.13))
+    s.icon(if d.playing { "pause.fill" } else { "play.fill" }, play.x + (if d.playing { 22.0 } else { 23.0 }), play.y + 22.0, 18.0, ink)
+    s.hit("play", if d.playing { "Pause Afterglow" } else { "Play Afterglow" }, play)
+    let under = centered(area, area.y + 88.0, 334.0, 68.0)
+    let note = box(under.x, b.bottom() + 12.0, under.w, 68.0)
+    for i in 1u64..3u64 {
+        let pad = i.to_f32() * 12.0
+        s.fill(box(note.x + pad, note.bottom() + i.to_f32() * 5.0 - 4.0, note.w - pad * 2.0, 4.0), 2.0, 0xEDF4FFu32, 0.46 * unit(1.0 - fan * 3.0))
+    }
+    if fan > 0.0 {
+        // The older message opens in the space the newer one leaves, so the two never cross.
+        let h = under.bottom() - note.bottom() - 8.0
+        if h > 4.0 {
+            let older = box(under.x, under.bottom() - h, under.w, h)
+            let radius = std.num.min(23.0f32, h * 0.5)
+            s.plate("older", older, radius, unit(fan * 1.6))
+            d.wash(mut s, older, radius)
+            s.fill(older, radius, ink, s.glow("stack", 0.0))
+            s.alpha = unit(fan * 5.0 - 4.0)
+            s.message(under, "4m", "I packed the trail map.", ink)
+            s.alpha = 1.0
+        }
+    }
+    s.plate("preview", note, 23.0)
+    d.wash(mut s, note, 23.0)
+    s.fill(note, 23.0, ink, s.glow("stack", 0.0))
+    let msg = if d.expanded { "Meet at the trailhead at 7?" } else { "2 new messages" }
+    s.message(note, "1m", msg, ink)
+    s.hit("stack", if d.expanded { "Maya, ${msg} Show less" } else { "Maya, ${msg}" },
+        box(note.x, note.y, note.w, if d.expanded && rise > 0.0 { under.bottom() - note.y } else { note.h }))
+}
+
+fn Scene.unlock(mut s: Scene, d: Screen, area: contextmenu.Box, ink: u32) {
+    let mid = area.x + area.w * 0.5
+    let y = area.bottom() - 146.0
+    let entry = d.mode == "entry" || d.mode == "retry"
+    let open = d.mode == "open"
+    let small = centered(area, y + 94.0, 174.0, 52.0)
+    let panel = centered(area, y, 294.0, 146.0)
+    // One piece of glass: the button grows into the keypad, and its contents trade places halfway.
+    let b = blend(small, panel, d.grow.at)
+    s.plate("unlock", b, mix(26.0, 29.0, d.grow.at))
+    d.wash(mut s, b, mix(26.0, 29.0, d.grow.at))
+    s.alpha = unit(1.0 - d.grow.at * 4.0)
+    if s.alpha > 0.0 {
+        s.fill(box(mid - 29.0, y, 58.0, 58.0), 29.0, 0x4356ADu32, 1.0)
+        s.label("AM", centered(area, y, 58.0, 58.0), 21.0, 680u32, "center")
+        s.label(if open { "Demo unlocked" } else { "Alex Morgan" }, centered(area, y + 60.0, 180.0, 30.0), 17.0, 640u32, "center")
+        let id = if open { "lock" } else { "unlock" }
+        let title = if open { "Lock again" } else { "Unlock demo" }
+        s.fill(b, 26.0, ink, s.glow(id, 0.0))
+        // Center the symbol and the title together.
+        let lead = small.x + (if open { 35.0 } else { 27.0 })
+        s.icon(if open { "lock.open" } else { "lock" }, lead + 8.0, small.y + 26.0, 17.0, ink)
+        s.label(title, box(lead + 24.0, small.y, small.right() - lead - 28.0, small.h), 15.0, 650u32, "left", ink)
+        if !entry { s.hit(id, title, small) }
+    }
+    s.alpha = unit(d.grow.at * 2.0 - 1.0)
+    if s.alpha > 0.0 || entry {
+        let shake = 0.0f32
+        if d.mode == "retry" && !d.hand.reduced {
+            let t = (d.now - d.failed).to_f32() / 0.56
+            shake = (t * 25.13274).sin() * 10.0 * (1.0 - t)
+        }
+        if d.mode == "retry" { s.frame.moving = true }
+        // What is drawn spreads out with the glass. What can be pressed is already in place.
+        s.label(if d.notice == "" || !entry { "Demo code   1 2 3 4" } else { d.notice.clone() },
+            within(panel, b, box(panel.x, y + 5.0, panel.w, 23.0)), 14.0, 650u32, "center", ink)
+        // The keys keep the panel's margin where there is room for it.
+        let pad: f32 = if panel.w >= 200.0 { 6.0 } else { 0.0 }
+        let w = (panel.w - pad * 2.0) * 0.25
+        for i in 0u64..4u64 {
+            let dot = within(panel, b, box(mid - 35.0 + i.to_f32() * 20.0 + shake, y + 31.0, 10.0, 10.0))
+            s.fill(dot, 5.0, if d.mode == "retry" { 0xFF5145u32 } else { ink }, if i < d.dots { 1.0 } else { 0.23 })
+            let key = box(panel.x + pad + w * i.to_f32(), y + 48.0, w, 48.0)
+            let n = i + 1u64
+            let face = within(panel, b, inset(key, 3.0, 3.0))
+            s.fill(face, face.h * 0.5, ink, s.glow("key${n}", 0.11))
+            s.label("${n}", face, 18.0, 620u32, "center", ink)
+            if entry { s.hit("key${n}", "Demo key ${n}", key) }
+        }
+        let cancel = centered(panel, y + 98.0, 110.0, 44.0)
+        let face = within(panel, b, inset(cancel, 3.0, 5.0))
+        s.fill(face, face.h * 0.5, ink, s.glow("cancel", 0.0))
+        s.label("Cancel", face, 14.0, 580u32, "center", ink)
+        if entry { s.hit("cancel", "Cancel", cancel) }
+    }
+    s.alpha = 1.0
+}
+
+pub fn Screen.frame(mut d: Screen, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    d.hand.touch = v.touch
+    let step = d.hand.beat(now, reduced)
+    let entry = d.mode == "entry" || d.mode == "retry"
+    d.hand.run(mut d.grow, if entry { 1.0 } else { 0.0 }, step)
+    d.hand.run(mut d.fan, if d.expanded { 1.0 } else { 0.0 }, step)
+    d.hand.run(mut d.stroke, match d.weight { 0u64 => 9.0f32, 1u64 => 13.0f32, _ => 16.0f32 }, step)
+    let s = Scene { style: Style {}, hot: d.hand.hot.clone(), down: d.hand.down.clone() }
+    s.frame.moving = d.hand.busy
+    let a = v.lane(contextmenu.Point {})
+    let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let ink = if d.light { 0x071429u32 } else { 0xFFFFFFu32 }
+    let side = a == z && a.h < 518.0 && a.w >= 500.0
+    let top = if side { box(a.x, a.y, a.w * 0.54, a.h) } else { a }
+    let low = if side { box(top.right() + 8.0, a.y, a.w * 0.46 - 8.0, a.h) } else { z }
+    let split = top != low
+    let margin = if low.h > 600.0 { 26.0f32 } else { 6.0f32 }
+    let has_media = low.h >= (if split { 338.0f32 } else { 540.0f32 }) && low.w >= 238.0
+    let bottom = low.bottom() - margin
+    let media_y = bottom - 146.0 - (if low.h > 700.0 { 46.0f32 } else { 14.0f32 }) - 166.0
+    let start = top.y + (if top.w < 285.0 { 106.0f32 } else { 62.0f32 })
+    let end = if split { top.bottom() } else if has_media { media_y - 8.0 } else { bottom - 158.0 }
+    s.controls(d, top, ink)
+    let digits = s.clock(d, box(top.x, start, top.w, end - start))
+    if has_media { s.activity(d, box(low.x, media_y, low.w, 166.0),
+        if media_y - (if split { low.y } else { digits }) >= 92.0 { 76.0 } else { 0.0 }, ink) }
+    s.unlock(d, box(low.x, low.y, low.w, bottom - low.y), ink)
+    d.card = contextmenu.Box {}
+    if !split && a.w >= 900.0 && a.h > 600.0 {
+        let b = box(a.x + 16.0, a.bottom() - 84.0, 226.0, 62.0)
+        d.card = b
+        s.fill(b, 19.0, 0x142333u32, 1.0)
+        s.icon("photo", b.x + 29.0, b.y + 31.0, 21.0)
+        s.label("Summit", box(b.x + 53.0, b.y + 8.0, 152.0, 24.0), 16.0, 650u32)
+        s.label("Wallpaper Studio", box(b.x + 53.0, b.y + 33.0, 152.0, 20.0), 13.0)
+    }
+    s.frame.layout.body = a
+    s.ring(d.hand)
+    d.targets = s.frame.targets.clone()
+    s.frame
+}

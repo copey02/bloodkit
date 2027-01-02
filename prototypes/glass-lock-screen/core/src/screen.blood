@@ -1,0 +1,162 @@
+namespace chordkit
+
+pub struct Screen {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    local: u64 = 0u64
+    now: f64 = 0.0
+    failed: f64 = -2.0
+    mode: str = "locked"
+    dots: u64 = 0u64
+    correct: bool = true
+    solid: bool = false
+    weight: u64 = 1u64
+    clarity: u64 = 1u64
+    light: bool = false
+    playing: bool = true
+    paused: f64 = 0.0
+    offset: f64 = 0.0
+    expanded: bool = false
+    pub hand: Hand = Hand {}
+    /// The unlock button growing into the keypad, the messages fanning out and the clock's stroke.
+    grow: Spring = Spring {}
+    fan: Spring = Spring {}
+    stroke: Spring = Spring {}
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+pub fn Screen.tick(mut d: Screen, now: f64, local: u64) {
+    d.now = now; d.local = local
+    if now - d.failed >= 0.56 && d.mode == "retry" {
+        d.mode = "entry"; d.dots = 0u64; d.correct = true
+    }
+}
+
+fn Screen.reset(mut d: Screen, mode: str) {
+    d.mode = mode.clone(); d.dots = 0u64; d.correct = true; d.notice = ""
+}
+
+fn Screen.press(mut d: Screen, id: str) {
+    match id {
+        "style" => d.solid = !d.solid,
+        "weight" => d.weight = (d.weight + 1u64) % 3u64,
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "play" => {
+            if d.playing { d.paused = d.now } else { d.offset += d.now - d.paused }
+            d.playing = !d.playing
+        },
+        "stack" => d.expanded = !d.expanded,
+        "unlock" => { if d.mode == "locked" { d.reset("entry") } },
+        "lock" | "cancel" => d.reset("locked"),
+        // Put away one thing at a time.
+        "escape" => if d.mode == "entry" || d.mode == "retry" { d.reset("locked") } else { d.expanded = false },
+        _ => {
+            // A new attempt does not wait for the shake.
+            if d.mode == "retry" && id.starts_with("key") { d.reset("entry") }
+            if d.mode != "entry" { return }
+            for i in 1u64..5u64 {
+                if id != "key${i}" { continue }
+                d.notice = ""
+                d.dots += 1u64
+                d.correct = d.correct && d.dots == i
+                if d.dots == 4u64 {
+                    if d.correct { d.reset("open"); d.notice = "Demo unlocked" }
+                    else { d.mode = "retry"; d.failed = d.now; d.notice = "Try 1 2 3 4" }
+                }
+                return
+            }
+        },
+    }
+}
+
+/// The pointer moved onto `id`.
+pub fn Screen.point(mut d: Screen, id: str) { d.hand.point(id) }
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Screen.push(mut d: Screen, id: str) { d.hand.push(id) }
+
+/// Keyboard changes land at once.
+pub fn Screen.strike(mut d: Screen, id: str) { d.press(id); d.hand.instant = true }
+
+/// What the pointer or the keyboard is on.
+pub fn Screen.focus(d: Screen) -> str { d.hand.hot.clone() }
+
+/// Set up a named state for captures, such as `light-clear`, `entry` or `messages-light`.
+pub fn Screen.scene(mut d: Screen, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    d.solid = name.contains("solid"); d.expanded = name.contains("messages")
+    if name.contains("entry") { d.press("unlock"); d.press("key1") }
+    if name.contains("open") { d.reset("open") }
+}
+
+pub fn Screen.handle(mut d: Screen, e: Event) {
+    match e {
+        .Activate(id) => d.press(id),
+        .Key(k) => {
+            let targets = d.targets.clone()
+            if d.hand.walk(targets.view_of(), k) { return }
+            if k == "escape" { d.strike(k) }
+            if k == "enter" || k == "space" { let id = d.hand.hot.clone(); d.strike(id) }
+        },
+        .Focus(id) => d.hand.hot = id.clone(),
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+            if d.hand.pointer(phase, id) { d.press(id) }
+        },
+        .Cancel | .Suspend => { d.hand.drop(); d.hand.time = -1.0 },
+        _ => {},
+    }
+}
+
+pub fn Screen.style(d: Screen) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.4 } else { 4.0 },
+        tint: match d.clarity { 0u64 => 0.16, 1u64 => 0.34, _ => 0.8 } }
+}
+fn two(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+
+fn Screen.time(c: Screen) -> str {
+    "${two(c.local / 3600u64 % 24u64)}:${two(c.local / 60u64 % 60u64)}"
+}
+
+// Gregorian date from local epoch days, using BloodKit's March-based era.
+fn Screen.date(c: Screen) -> (str, u64, u64) {
+    let z = c.local / 86400u64 + 719468u64
+    let doe = z % 146097u64
+    let y = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let doy = doe - (365u64 * y + y / 4u64 - y / 100u64)
+    let m = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * m + 2u64) / 5u64 + 1u64
+    let name = match m {
+        0u64 => "March", 1u64 => "April", 2u64 => "May", 3u64 => "June", 4u64 => "July",
+        5u64 => "August", 6u64 => "September", 7u64 => "October", 8u64 => "November",
+        9u64 => "December", 10u64 => "January", _ => "February",
+    }
+    let year = z / 146097u64 * 400u64 + y + (if m > 9u64 { 1u64 } else { 0u64 })
+    let leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let days = match m {
+        11u64 => if leap { 29u64 } else { 28u64 },
+        1u64 | 3u64 | 6u64 | 8u64 => 30u64,
+        _ => 31u64,
+    }
+    (name, d, days)
+}
+
+fn Screen.subtitle(c: Screen) -> str {
+    let (name, day, _) = c.date()
+    let weekday = match (c.local / 86400u64 + 4u64) % 7u64 {
+        0u64 => "Sunday", 1u64 => "Monday", 2u64 => "Tuesday", 3u64 => "Wednesday",
+        4u64 => "Thursday", 5u64 => "Friday", _ => "Saturday",
+    }
+    "${weekday}, ${name} ${day}   ·   68° Clear"
+}
+
+pub fn Screen.description(d: Screen) -> str {
+    // The dots are only drawn, so say how far the code has come.
+    let state = match d.mode {
+        "entry" => "Enter demo code, ${d.dots} of 4 digits", "retry" => "Wrong code", "open" => "Unlocked", _ => "Locked",
+    }
+    "Horizon demo, ${d.time()}, ${d.subtitle()}, ${state}"
+}
