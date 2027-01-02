@@ -1,0 +1,77 @@
+namespace glint
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub editor: seaglass.Editor = seaglass.Editor.demo()
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(glasscontrols.Event), Events(Vec<glasscontrols.Event>, bool) }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        w.editor.kit.viewport(v)
+        if w.scene == "focus" { let _ = w.editor.handle(.Activate("choose")) }
+        if w.scene == "music" { let _ = w.editor.handle(.Activate("play")) }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // An idle display link can be asleep for minutes. Start a new spring
+    // from the event that woke it, not from the last idle frame.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.editor.kit.frame(v, dt, reduced)
+    w.moving = f.moving
+    f
+}
+
+// UIKit can read the previous frame while an accessibility activation
+// is in flight. Announce the new state after the committed action only.
+fn spoken_change(t: glasscontrols.Target) -> str {
+    let state = match t.role {
+        "checkbox" => if t.selected { "checked" } else { "unchecked" },
+        "radio" => "selected",
+        "switch" => if t.selected { "on" } else { "off" },
+        "toggle" => if t.selected { "selected" } else { "not selected" },
+        _ => "",
+    }
+    if state == "" { "" } else { "${t.label}, ${state}" }
+}
+
+priv fn Win.receive(mut win: Win, event: glasscontrols.Event, mut fx: bloodkit.Effects<Msg>) {
+    let action = win.editor.handle(event)
+    if action != "" {
+        if win.editor.kit.current(action) is .Some(t) {
+            let phrase = spoken_change(t)
+            if phrase != "" { fx.announce(phrase) }
+        }
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+    }
+}
