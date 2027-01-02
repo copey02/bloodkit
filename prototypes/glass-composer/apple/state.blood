@@ -1,0 +1,118 @@
+namespace quill
+
+pub struct Data { pub print: str = "" }
+
+pub struct Win {
+    pub state: quillkit.State = quillkit.State {}
+    pub replies: Vec<str> = Vec.new()
+    pub sent: Vec<quillkit.Message> = Vec.new()
+    pub layout: quillkit.Layout = .Pill
+    pub style: quillkit.Style = quillkit.Style.standard()
+    pub effort: bool = true
+    pub queue: bool = true
+    pub chat: bool = false
+    pub settings: bool = false
+    pub files: bool = false
+}
+
+pub enum Msg {
+    Tick(u64, u64), Copy, Assist(str), Change(quillkit.Layout), Scene, Settings, Accent(u32), Limit(u32), Reset, Close, Focus,
+    Agent(str), Effort(str), Action(quillkit.Action), Example,
+    Choose, Photo, Attach(str), Detach(str), Preview(str), Files,
+}
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let dir = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { print: std.path.join(dir, "Headlands.jpg") }
+}
+
+fn new_window() -> Win {
+    let win = Win {}
+    win.state.draft.agent = "Opus 5.6"
+    win.state.draft.effort = "High"
+    win
+}
+
+/// Deterministic examples for bk look and the simulator. A normal launch always starts empty.
+pub fn init_win() -> Win needs { std.sys.Env, std.sys.Process } {
+    let win = new_window()
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    if scene == "pill" { win.layout = .Pill }
+    if scene == "chat" { win.chat = true }
+    if scene == "stack" {
+        win.layout = .Adaptive
+        win.state.draft.text = "Try a square crop for the album cover."
+        let _ = win.state.act(.Enqueue)
+        win.state.draft.text = "Can we give the sky a little more room?"
+        win.state.attach(attachment(init_data().print))
+    }
+    win
+}
+
+fn attachment(path: str) -> quillkit.Attachment {
+    let name = std.path.file_name(path) ?? path.clone()
+    let lower = name.lower()
+    let image = for ext in [".jpg", ".jpeg", ".png", ".heic", ".heif", ".webp", ".avif", ".gif", ".tiff", ".bmp"] {
+        if lower.ends_with(ext) { break true }
+    } else { false }
+    quillkit.Attachment { key: path.clone(), name, image }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    match msg {
+        .Assist(key) => {
+            if key == "voice" && win.state.listening { win.state.draft.text = "${win.state.draft.text}Keep the warm light." }
+            win.state.control(key)
+            fx.focus_field("draft")
+        },
+        .Tick(id, index) => {
+            if !win.state.streaming || id != win.replies.len() || id == 0u64 { return }
+            let parts = ["The lighthouse", " anchors the left side", " of the print.", " Keep the warm sky", " and a little more room", " above the ridge."]
+            if index >= parts.len() { return }
+            win.replies[id - 1u64] = "${win.replies[id - 1u64]}${parts[index]}"
+            if index + 1u64 == parts.len() { win.state.control("stop") }
+            else { fx.after("reply", 520u32, .Tick(id, index + 1u64)) }
+        },
+        .Copy => {
+            let s = win.style.resolved()
+            fx.copy_text("quillkit.Style { blur: ${s.blur}, tint: ${s.tint}, saturation: ${s.saturation}, radius: ${s.radius}, duration: ${s.duration}, max_lines: ${s.max_lines}u32, accent: ${s.accent}u32 }")
+            fx.announce("Initializer copied")
+        },
+        .Change(mode) => win.layout = mode,
+        .Scene => win.chat = !win.chat,
+        .Settings => win.settings = true,
+        .Accent(color) => win.style.accent = color,
+        .Limit(lines) => win.style.max_lines = lines,
+        .Focus => fx.focus_field("draft"),
+        .Files => win.files = true,
+        .Reset => { win.style = quillkit.Style.standard(); win.effort = true; win.queue = true },
+        .Close => { win.settings = false; win.files = false },
+        .Agent(name) => win.state.draft.agent = move name,
+        .Effort(level) => win.state.draft.effort = move level,
+        .Action(action) => {
+            if action is .Send && win.state.streaming { win.state.control("stop"); return }
+            if action is .Send && win.state.assist().choices.len() > 0u64 { win.state.control("accept"); return }
+            let focus = action is .Edit
+            if win.state.act(action) is .Some(item) {
+                win.state.control("stream")
+                win.sent.push(move item)
+                win.replies.push("")
+                fx.after("reply", 400u32, .Tick(win.replies.len(), 0u64))
+                win.chat = true
+            }
+            if focus { fx.focus_field("draft") }
+        },
+        .Example => win.state.waiting.push(quillkit.Message {
+            text: "Try a square crop for the album cover.", agent: win.state.draft.agent.clone(), effort: win.state.draft.effort.clone(),
+        }),
+        .Choose => fx.open_files("attach", "Attach files"),
+        .Photo => fx.pick_photo("photo"),
+        .Attach(path) => win.state.attach(attachment(path)),
+        .Detach(path) => {
+            win.state.detach(path)
+            if win.state.draft.files.len() == 0u64 { win.files = false }
+        },
+        .Preview(path) => fx.show_pictures([path.clone()], 0u32),
+    }
+}

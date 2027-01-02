@@ -1,0 +1,142 @@
+namespace quillkit
+
+/// The host owns file access. Keys can be local paths or opaque handles to browser File objects.
+/// File contents never cross the Wasm boundary.
+@derive(std.Json, Eq)
+pub struct Attachment {
+    pub key: str
+    pub name: str
+    pub image: bool
+}
+
+/// The selectors belong to a particular message. Changing agents after queueing leaves earlier choices intact.
+@derive(std.Json, Eq)
+pub struct Message {
+    pub text: str = ""
+    pub agent: str = ""
+    pub effort: str = ""
+    pub files: Vec<Attachment> = Vec.new()
+}
+
+@derive(std.Json)
+pub struct State {
+    pub draft: Message = Message {}
+    pub listening: bool = false
+    pub streaming: bool = false
+    pub selected: u64 = 0u64
+    pub dismissed: str = ""
+    pub waiting: Vec<Message> = Vec.new()
+}
+
+@derive(Copy)
+pub enum Action { Send, Enqueue, Edit, Next, SendNow, Remove }
+
+pub fn State.ready(s: State) -> bool { s.draft.text.trim().len() > 0u64 || s.draft.files.len() > 0u64 }
+
+pub fn Message.summary(m: Message) -> str {
+    let text = m.text.trim().replace("\n", " ")
+    if m.files.len() == 0u64 { return text }
+    let label = if m.files.len() == 1u64 { m.files[0].name.clone() } else { "${m.files.len()} files" }
+    if text.len() > 0u64 { "${label} · ${text}" } else { label }
+}
+
+pub fn State.attach(mut s: State, move item: Attachment) {
+    if item.key == "" || item.name == "" { return }
+    for f in s.draft.files { if f.key == item.key { return } }
+    s.draft.files.push(move item)
+}
+
+pub fn State.detach(mut s: State, key: str) {
+    for i in 0..s.draft.files.len() {
+        if s.draft.files[i].key != key { continue }
+        try { let _ = s.draft.files.remove(i)? } catch { std.NotFound { .. } => return }
+        return
+    }
+}
+
+priv fn State.take_draft(mut s: State) -> Message {
+    let text = std.mem.take(mut s.draft.text)
+    let files = std.mem.take(mut s.draft.files)
+    Message { text, files, agent: s.draft.agent.clone(), effort: s.draft.effort.clone() }
+}
+
+priv fn take_first(mut s: State) -> Option<Message> {
+    try { .Some(s.waiting.remove(0u64)?) } catch { std.NotFound { .. } => .None }
+}
+
+/// The host receives a message only on a send action. This component has no transport or storage.
+pub fn State.act(mut s: State, action: Action) -> Option<Message> {
+    match action {
+        .Send => {
+            if !s.ready() { return .None }
+            return .Some(s.take_draft())
+        },
+        .Enqueue => {
+            if s.ready() {
+                let message = s.take_draft()
+                s.waiting.push(move message)
+            }
+        },
+        .Edit => {
+            // Never overwrite an unsent draft. Swap it into the same place in the queue.
+            if s.waiting.len() > 0u64 {
+                if s.ready() { std.mem.swap(mut s.draft, mut s.waiting[0]) }
+                else if take_first(mut s) is .Some(m) { s.draft = move m }
+            }
+        },
+        .Next => if s.waiting.len() > 1u64 {
+            if take_first(mut s) is .Some(m) { s.waiting.push(move m) }
+        },
+        .SendNow => return take_first(mut s),
+        .Remove => { let _ = take_first(mut s) },
+    }
+    .None
+}
+
+@derive(std.Json)
+pub struct Assist {
+    pub choices: Vec<str> = Vec.new()
+    pub index: u64 = 0u64
+    pub characters: u64 = 0u64
+    pub tokens: u64 = 0u64
+    pub listening: bool = false
+    pub streaming: bool = false
+}
+
+fn tail(text: str) -> str {
+    let word = ""
+    for part in text.replace("\n", " ").replace("\t", " ").split(" ") { word = part.clone() }
+    word
+}
+
+pub fn State.assist(s: State) -> Assist {
+    let a = Assist { listening: s.listening, streaming: s.streaming }
+    for _ in s.draft.text.chars() { a.characters += 1u64 }
+    a.tokens = (s.draft.text.len() + 3u64) / 4u64
+    if s.dismissed == s.draft.text || s.draft.text.ends_with(" ") || s.draft.text.ends_with("\n") { return a }
+    let word = tail(s.draft.text).lower()
+    if !word.starts_with("/") && !word.starts_with("@") { return a }
+    for name in ["/summarize", "/rewrite", "/outline", "@Mira", "@Alex", "@Design"] {
+        if name.lower().starts_with(word) { a.choices.push(name.clone()) }
+    }
+    if a.choices.len() > 0u64 { a.index = s.selected % a.choices.len() }
+    a
+}
+
+pub fn State.control(mut s: State, key: str) {
+    if key == "input" { s.selected = 0u64; s.dismissed = "" }
+    if key == "voice" { s.listening = !s.listening }
+    if key == "stop" { s.streaming = false }
+    if key == "stream" { s.streaming = true; s.listening = false }
+    if key == "escape" { s.dismissed = s.draft.text.clone(); s.listening = false }
+    if key != "up" && key != "down" && key != "accept" { return }
+    let a = s.assist()
+    let n = a.choices.len()
+    if n == 0u64 { return }
+    if key == "accept" {
+        let word = tail(s.draft.text)
+        let prefix = s.draft.text[0u64..s.draft.text.len() - word.len()]
+        s.draft.text = "${prefix}${a.choices[a.index]} "
+        s.selected = 0u64
+    } else { s.selected = (a.index + if key == "down" { 1u64 } else { n - 1u64 }) % n }
+}

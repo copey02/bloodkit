@@ -1,0 +1,248 @@
+namespace bloodkit
+
+/// Adapter for BloodKit's chat host. The renderer resolves slots by name, never by insertion order.
+/// All window-independent measurements and motion live in compose, including the editor's wrap width.
+@derive(Eq)
+pub struct ComposerSurface {
+    pub unfolded: bool = false
+    pub streaming: bool = false
+    pub layout: quillkit.Layout = .Desk
+    pub style: quillkit.Style = quillkit.Style.standard()
+    pub artwork: str = ""
+    pub queue_count: u64 = 0u64
+}
+
+pub fn ChatComposer.surface<Msg>(mut b: ChatComposer<Msg>, move surface: ComposerSurface) {
+    b.plan.surface = .Some(move surface)
+}
+
+/// The native hosts keep the file. The two press targets share a stable key but have separate actions.
+pub fn ChatComposer.file<Msg>(mut b: ChatComposer<Msg>, id: str, item: quillkit.Attachment, move preview: Msg, move remove: Msg) {
+    let key = ui_key(b.inputs, UI_CTRL_BUTTON, id)
+    if !b.inputs.consumed && b.inputs.clicked_id == key { b.emitted.push(move preview) }
+    ui_chat_add_chip(mut b, id, item.name, if item.image { "photo" } else { "doc" }, if item.image { item.key } else { "" }, move remove)
+    b.plan.chips[b.plan.chips.len() - 1u64].preview = move key
+}
+
+priv fn composer_rect(origin: Rect, box: quillkit.Box) -> Rect {
+    Rect.new(origin.x + box.x, origin.y + box.y, box.w, box.h)
+}
+
+priv fn composer_paint(mut ctx: RenderContext, r: Rect, radius: f32, s: quillkit.Style) {
+    let light = ctx.is_light_mode
+    let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
+    let tint = if light { Color.white(s.tint) } else { Color.hex(0x16191Fu32, s.tint) }
+    if !flat {
+        ctx.needs_blur_pyramid = true
+        let sigma = s.blur * ctx.scale
+        let levels = if sigma <= 1.7 { 1u32 } else if sigma <= 7.8 { 2u32 }
+            else if sigma <= 17.1 { 3u32 } else if sigma <= 35.0 { 4u32 } else { 5u32 }
+        ctx.max_blur_mip = std.num.max(ctx.max_blur_mip, levels)
+    }
+    let rect = Rect.new(r.x - 42.0, r.y - 42.0, r.w + 84.0, r.h + 84.0)
+    let inst = UIInstance {
+        rect: ctx_to_px(ctx, rect), clip_rect: ctx_clip_px(ctx),
+        fill_color: color_to_vec4(tint), fill_color_bottom: no_grad(),
+        border_color: color_to_vec4(ctx.palette.canvas_bg),
+        params0: Vec4 { x: 0.0, y: 0.0, z: UI_MODE_LIQUID_GLASS, w: 1.0 },
+        params1: Vec4 { x: s.saturation, y: if ctx_is_rtl(ctx) { -1.0 } else { 1.0 }, z: if flat { 1.0 } else { 0.0 }, w: ctx.scale },
+        params2: Vec4 { x: r.w * 0.5, y: r.h * 0.5, z: radius, w: 0.0 },
+        params3: Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 0.0 },
+        params4: Vec4 { x: 1.0, y: 0.9, z: s.blur, w: if light { 1.0 } else { 0.0 } },
+        xform: id_xform(),
+    }
+    ctx.ui_layers[clamp_l(LAYER_GLASS_CHROME)].push(inst)
+}
+
+priv fn composer_send(mut rt: UiWindowRuntime, mut ctx: RenderContext, k: UiChatLook, b: UiChatComposerPlan, card: Rect, f: quillkit.Frame, s: quillkit.Style) needs { BkHost } {
+    let layer = LAYER_GLASS_CHROME
+    let send = composer_rect(card, f.send)
+    let face = composer_rect(card, f.face)
+    let feel = ui_feel(mut ctx, b.send.id, b.send.disabled)
+    let from = ui_ink_mark(ctx, layer)
+    let accent = if s.accent != 0u32 { Color.hex(s.accent, 1.0) } else if k.light { Color.hex(0x191A1Bu32, 1.0) } else { Color.white(0.97) }
+    let base = if b.send.disabled { color_with_alpha(ctx.palette.text_primary, 0.12) } else { accent }
+    let ink = if b.send.disabled { k.quiet } else { ui_stack_ink(accent) }
+    ctx_add_rect(mut ctx, layer, face, base, f.face_radius, 0.0, Color.clear())
+    ctx_add_symbol(mut ctx, layer, if b.send.label == "Stop" { "stop.fill" } else { "arrow.up" }, rect_center_x(face), rect_center_y(face), if k.touch { 16.0 } else { 14.0 }, 650u32, ink, VIBRANCY_NONE)
+    ui_ink_scale(mut ctx, layer, from, face, ui_feel_scale(feel))
+    let hr = HitRegion.new(b.send.id, send, UI_CHAT_Z, AX_ROLE_BUTTON, b.send.label)
+    hr.disabled = b.send.disabled
+    hr.cursor = if hr.disabled { CURSOR_ARROW } else { CURSOR_POINTER }
+    if b.alternate.len() > 0u64 && !b.send.disabled {
+        hr.has_menu = !k.touch
+        ui_chat_menu_note(mut rt, b.send.id, b.alternate)
+        if k.touch { ui_ios_context_menu(mut ctx, b.send.id, send, f.face_radius, b.alternate, k.fill, false) }
+    }
+    ctx_add_hit(mut ctx, hr)
+}
+
+priv fn composer_files(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, k: UiChatLook, b: UiChatComposerPlan, card: Rect, f: quillkit.Frame) needs { BkHost } {
+    if f.visible == 0u32 || f.files.h < 1.0 { return }
+    let layer = LAYER_GLASS_CHROME
+    ctx_push_clip(mut ctx, composer_rect(card, f.files))
+    for i in 0..f.visible.to_u64() {
+        let r = composer_rect(card, f.tile)
+        r.x = r.x + i.to_f32() * (r.w + 8.0)
+        let chip = b.chips[i]
+        ui_chat_chip(mut rt, mut ctx, win, layer, k, chip, r)
+        if chip.preview != "" {
+            let hit = Rect.new(r.x, r.y, fmax_f32(1.0, r.w - ui_chat_chip_end(k, r.h)), r.h)
+            let hr = HitRegion.new(chip.preview, hit, UI_CHAT_Z, AX_ROLE_BUTTON, "Preview ${chip.name}")
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        }
+    }
+    if f.more.w > 0.0 {
+        for t in b.tools {
+            if ui_key_id(t.button.id) != "more" { continue }
+            let btn = t.button.clone()
+            btn.title = "+${b.chips.len() - f.visible.to_u64()}"
+            ui_chat_button(mut ctx, layer, k, btn, composer_rect(card, f.more), UI_CHAT_SOFT, false)
+        }
+    }
+    ctx_pop_clip(mut ctx)
+}
+
+priv fn composer_queue(mut ctx: RenderContext, k: UiChatLook, b: UiChatComposerPlan, q: UiChatQueuedPlan, count: u64, card: Rect, f: quillkit.Frame) needs { BkHost } {
+    if f.top.h < 1.0 { return }
+    let layer = LAYER_GLASS_CHROME
+    ctx_push_clip(mut ctx, composer_rect(card, f.top))
+    for t in b.tools {
+        if ui_key_id(t.button.id) != "next" { continue }
+        let btn = t.button.clone()
+        if count > 1u64 { btn.title = "${count}"; btn.symbol = "" }
+        btn.disabled = count <= 1u64
+        if btn.disabled { btn.label = "Queued message" }
+        ui_chat_button(mut ctx, layer, k, btn, composer_rect(card, f.next), UI_CHAT_PLAIN, false)
+    }
+    for button in q.buttons {
+        let btn = button.clone()
+        if btn.id == chat_part_id(q.id, "edit") {
+            let r = composer_rect(card, f.edit)
+            let size = ui_chat_title_size(k)
+            let _ = ctx_add_text_truncated(mut ctx, layer, q.text, r.x, ui_chat_text_y(rect_center_y(r), size), r.w, size, 500u32, false, ctx.palette.text_primary, VIBRANCY_NONE)
+            let hr = HitRegion.new(btn.id, r, UI_CHAT_Z, AX_ROLE_BUTTON, "Edit queued message, ${q.text}")
+            hr.cursor = CURSOR_POINTER
+            ctx_add_hit(mut ctx, hr)
+        } else {
+            let now = btn.id == chat_part_id(q.id, "send")
+            if now { btn.symbol = "arrow.up.circle" }
+            ui_chat_button(mut ctx, layer, k, btn, composer_rect(card, if now { f.now } else { f.remove }), UI_CHAT_PLAIN, false)
+        }
+    }
+    ctx_pop_clip(mut ctx)
+    ctx_add_rect(mut ctx, layer, Rect.new(card.x + 14.0, card.y + f.top.h, card.w - 28.0, 0.5), ctx.palette.divider, 0.0, 0.0, Color.clear())
+}
+
+priv fn composer_dock(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64, look: UiChatLook,
+    chat: UiChatPlan, fields: [UiControlPlan], x: f32, w: f32, bottom: f32, room: f32, si: u64) -> f32 needs { BkHost } {
+    let k = look.clone()
+    let .Some(b) = chat.composer else { return bottom }
+    let .Some(opts) = b.surface else { return ui_chat_dock(mut rt, mut ctx, win, k, chat, fields, x, w, bottom, room) }
+    if opts.streaming { b.send.disabled = false; b.send.label = "Stop" }
+    let w = w
+    let x = x
+    let room = room
+    if opts.unfolded {
+        if ctx.viewport.w >= ctx.viewport.h {
+            w = fmin_f32(w, ctx.viewport.w * 0.5 - 32.0)
+            x = 16.0
+        } else { room = fmin_f32(room, bottom - ctx.viewport.h * 0.5 - 12.0) }
+    }
+    if opts.artwork != "" {
+        let pic = ui_load_photo_info(mut rt, win, opts.artwork, 2048u32)
+        if pic.0 != 0u32 {
+            ctx_add_image_fill(mut ctx, LAYER_BASE_CHROME, Rect.new(0.0, 0.0, ctx.viewport.w, ctx.viewport.h), pic.0, pic.1, pic.2, 0.0, 1.0)
+            if !k.light {
+                let bounds = Rect.new(0.0, 0.0, ctx.viewport.w, fmin_f32(260.0, ctx.viewport.h * 0.46))
+                ctx_add_gradient(mut ctx, LAYER_CARD_OVERLAYS, bounds, Color.black(0.42), Color.black(0.0), 0.0, 0.0, 0.0, Color.clear())
+            }
+        }
+    }
+    // The editor keeps the system text size. Cap labels on this toolbar, including its menus and chips.
+    k.body = fmin_f32(k.body, 24.0)
+    k.face = fmin_f32(k.face, 44.0)
+    k.quiet = if k.light { Color.black(0.76) } else { Color.white(0.86) }
+    k.hint = if k.light { Color.black(0.68) } else { Color.white(0.77) }
+    let c = fields[b.control].clone()
+    let s = opts.style.resolved()
+    if k.hc || k.large { s.tint = fmax_f32(0.74, s.tint) }
+    let i = quillkit.Input {
+        width: w, room, touch: k.touch, line: k.line, layout: opts.layout, style: s, queue_button: false,
+        writing: c.text != "" || b.chips.len() > 0u64, queued: chat.queue.len() > 0u64, files: b.chips.len().to_u32(),
+    }
+    for tool in b.tools {
+        let name = ui_key_id(tool.button.id)
+        if name == "agent" {
+            let label = tool.button.clone()
+            label.symbol = "asterisk"
+            i.agent_width = ui_chat_button_w(mut ctx, k, label, true)
+        }
+        if name == "effort" { i.effort_width = ui_chat_button_w(mut ctx, k, tool.button, true) }
+        if name == "queue" { i.queue_button = true }
+    }
+    let pad: f32 = if k.touch { 0.0 } else { 5.0 }
+    let inset: f32 = if k.touch { 12.0 } else { 0.0 }
+    let (_, measured) = ui_chat_field_h(mut ctx, look, c, quillkit.text_width(i) + pad * 2.0, s.max_lines.to_u64())
+    let lines = ((measured - inset) / k.line).round().to_u32()
+    let dt = fmin_f32(32.0, ((rt.last_now_s - rt.chats[si].composer_time) * 1000.0).to_f32())
+    rt.chats[si].composer_time = rt.last_now_s
+    let f = quillkit.frame(mut rt.chats[si].composer_motion, i, lines, dt, ctx_reduce_motion(ctx) || win == 0u64)
+    rt.chats[si].composer_moving = f.moving
+    if f.moving { rt.motion.moves = true }
+    let card = Rect.new(x, bottom - f.surface.h, w, f.surface.h)
+    let layer = LAYER_GLASS_CHROME
+    ctx_push_layer(mut ctx, layer)
+    defer { ctx_pop_layer(mut ctx) }
+    composer_paint(mut ctx, card, f.radius, s)
+    if c.text != "" && card.w >= 350.0 {
+        let count = quillkit.State { draft: quillkit.Message { text: c.text.clone() } }.assist()
+        let badge = Rect.new(card.x + card.w - 167.0, card.y - 32.0, 162.0, 26.0)
+        ctx_add_rect(mut ctx, layer, badge, Color.hex(0x102031u32, 0.95), 13.0, 0.0, Color.clear())
+        let _ = ctx_add_text_truncated(mut ctx, layer, "${count.characters} chars · ~${count.tokens} tokens",
+            badge.x + 11.0, badge.y + 5.0, 140.0, 12.0, 520u32, false, Color.white(1.0), VIBRANCY_NONE)
+    }
+    for tool in b.tools {
+        if ui_key_id(tool.button.id) == "focus" {
+            let hr = HitRegion.new(tool.button.id, card, 23, AX_ROLE_GROUP, "Message")
+            hr.cursor = CURSOR_IBEAM
+            ctx_add_hit(mut ctx, hr)
+        }
+    }
+    if chat.queue.len() > 0u64 { composer_queue(mut ctx, k, b, chat.queue[0], opts.queue_count, card, f) }
+    composer_files(mut rt, mut ctx, win, k, b, card, f)
+    let text = composer_rect(card, f.editor)
+    let shown = f.visible_lines.to_f32() * look.line + inset
+    let content = fmin_f32(text.h, shown)
+    let editor = Rect.new(text.x - pad, text.y + (text.h - content) * 0.5, text.w + pad * 2.0,
+        if k.touch { fmax_f32(44.0, content) } else { content + 4.0 })
+    if !k.touch && f.opacity < 0.99 { editor.x += pad; editor.w -= pad * 2.0 }
+    if k.touch && f.opacity >= 0.99 { editor.y = fmin_f32(editor.y, card.y + f.add.y - editor.h) }
+    if k.touch && c.text == "" {
+        // UIKit's standard placeholder disappears against a translucent, patterned backdrop.
+        ctx_push_decorative(mut ctx)
+        let _ = ctx_add_text_truncated(mut ctx, layer, c.placeholder, editor.x, editor.y + 6.0, editor.w, look.body, 400u32, false, k.hint, VIBRANCY_NONE)
+        ctx_pop_decorative(mut ctx)
+        c.placeholder = ""
+    }
+    ui_chat_draw_field(mut rt, mut ctx, win, look, c, editor, k.hint)
+    for t in b.tools {
+        let name = ui_key_id(t.button.id)
+        if name == "suggest" {
+            ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, t, Rect.new(card.x, card.y - 48.0, 166.0, 44.0))
+            continue
+        }
+        let box = if name == "voice" { f.voice } else if name == "add" { f.add } else if name == "agent" { f.agent }
+            else if name == "effort" { f.effort } else if name == "queue" { f.queue } else { quillkit.Box {} }
+        if box.w <= 0.0 || (name != "voice" && name != "add" && f.opacity <= 0.0) { continue }
+        let mark = ui_ink_mark(ctx, layer)
+        let tool = t.clone()
+        if name == "agent" && box.w >= i.agent_width { tool.button.symbol = "asterisk" }
+        if name == "add" && i.files > 0u32 && f.visible == 0u32 { tool.button.symbol = "paperclip" }
+        ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, tool, composer_rect(card, box))
+        if name != "voice" && name != "add" { ui_ink_fade(mut ctx, layer, mark, f.opacity) }
+    }
+    composer_send(mut rt, mut ctx, k, b, card, f, s)
+    card.y
+}
