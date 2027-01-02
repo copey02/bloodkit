@@ -318,6 +318,7 @@ python3 scripts/test-gauntlet-p0-cli.py
 ./scripts/test-ios-swipe-scroll-sim.sh            # Swipe rows, scroll, VoiceOver, and split selection
 ./scripts/test-ios-button-row-sim.sh --udid UDID  # Dynamic Type while the app runs
 ./scripts/test-ios-search-text-size-sim.sh --udid UDID  # Dynamic Type and the search field. Needs an iPad simulator
+./scripts/test-ios-large-title-text-size-sim.sh --udid UDID  # Dynamic Type and the large title. Needs an upright iPhone
 ./scripts/test-ios-notice-keyboard-sim.sh         # Notices above the keyboard on a page, sheet, and cover
 
 # UIKit on this Mac
