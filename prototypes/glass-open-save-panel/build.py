@@ -50,6 +50,9 @@ def native():
     replace(field, '"Search commands…"', 't.label.clone()')
     replace(field, '    let wire = part.fields[0u64]\n', '')
     replace(field, 'let field = quillkit.Field', 'let wire = part.fields[if t.id == ":name" { 1u64 } else { 0u64 }]\n        let field = quillkit.Field')
+    # The pill behind a field is drawn. Its text starts 12 points in, as in the browser. AppKit adds 2 of them itself.
+    replace(field, "if !ctx.is_ios_platform { rect.x += 2.0; rect.w -= 4.0 }",
+            "let pad: f32 = if ctx.is_ios_platform { 12.0 } else { 10.0 }\n        rect.x += pad\n        rect.w -= pad * 2.0")
     replace(field, 'kind: "search"', 'kind: if t.id == ":name" { "text" } else { "search" }')
     a.stage(packages, "apple", c.ART)
     src = a.NATIVE / "vendor/bloodkit/src"
