@@ -1,0 +1,132 @@
+namespace chordkit
+
+fn app_name(i: u64) -> str {
+    match i {
+        0u64 => "Harbor", 1u64 => "Mail", 2u64 => "Chat", 3u64 => "Photos",
+        4u64 => "Music", 5u64 => "Notes", 6u64 => "Downloads", _ => "Trash",
+    }
+}
+
+pub struct Desktop {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    now: f64 = 0.0
+    local: u64 = 0u64
+    until: f64 = 0.0
+    bounce: f64 = -1.0
+    active: u64 = 0u64
+    running: u64 = 23u64
+    read: u64 = 0u64
+    hot: str = ""
+    down: str = ""
+    menu: str = ""
+    sub: bool = false
+    cascade: bool = false
+    light: bool = false
+    clarity: u64 = 1u64
+    large: bool = true
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+pub fn Desktop.tick(mut d: Desktop, now: f64, local: u64) {
+    d.now = now; d.local = local
+    if now >= d.until { d.notice = "" }
+}
+
+fn Desktop.time(d: Desktop) -> str {
+    let h = d.local / 3600u64 % 24u64
+    let m = d.local / 60u64 % 60u64
+    if m < 10u64 { "${h}:0${m}" } else { "${h}:${m}" }
+}
+
+pub fn Desktop.description(d: Desktop) -> str { "Harbor desktop, ${app_name(d.active)}, ${d.time()}" }
+
+fn Desktop.close_menu(mut d: Desktop) {
+    d.menu = ""; d.sub = false; d.hot = ""
+}
+
+fn Desktop.open_app(mut d: Desktop, i: u64) {
+    d.close_menu()
+    d.active = i; d.bounce = d.now
+    d.running = d.running | (1u64 << i)
+    d.read = d.read | (1u64 << i)
+    d.hot = "dock${i}"
+    d.notice = ""
+}
+
+fn Desktop.press(mut d: Desktop, id: str) {
+    for i in 0u64..8u64 {
+        if id == "dock${i}" { d.open_app(i); return }
+    }
+    match id {
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "App" | "File" | "View" | "Window" => {
+            let same = d.menu == id
+            d.close_menu()
+            if !same { d.menu = id.clone() }
+            return
+        },
+        "Recent" | "right" => { if d.menu == "File" { d.sub = true }; return },
+        "escape" | "left" | "Back" => { if d.sub { d.sub = false } else { d.close_menu() }; return },
+        "Magnification" => d.large = !d.large,
+        "Quit" => {
+            if d.active != 0u64 { d.running = d.running ^ (1u64 << d.active) }
+            d.open_app(0u64); return
+        },
+        "North Pier" | "Photos" => { d.open_app(3u64); return },
+        "Voyage log" | "New Note" => { d.open_app(5u64); return },
+        "Downloads" => { d.open_app(6u64); return },
+        "Mail" => { d.open_app(1u64); return },
+        "About" => { d.notice = "Harbor  •  Desktop study"; d.until = d.now + 3.0 },
+        _ => {},
+    }
+    d.close_menu()
+}
+
+fn Desktop.hover(mut d: Desktop, id: str) {
+    d.hot = id.clone()
+    if id == "Recent" && d.cascade { d.sub = true }
+    if id == "New Note" || id == "Downloads" { d.sub = false }
+}
+
+pub fn Desktop.handle(mut d: Desktop, e: Event) {
+    match e {
+        .Key(id) | .Activate(id) => d.press(id),
+        .Focus(id) => d.hover(id),
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+            match phase {
+                .Down | .Hold => d.down = id.clone(),
+                .Hover => d.hover(id),
+                .Up => { if d.down == id { d.press(id) }; d.down = "" },
+                .Cancel => d.down = "",
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.close_menu() },
+        _ => {},
+    }
+}
+
+pub fn Desktop.style(d: Desktop) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.5 } else { 5.0 },
+        tint: match d.clarity { 0u64 => 0.14, 1u64 => 0.32, _ => 0.8 } }
+}
+
+test "switching and quitting transfers active state and clears badges" {
+    let d = Desktop {}
+    d.press("dock1")
+    assert(d.active == 1u64 && d.read == 2u64)
+    d.press("Quit")
+    assert(d.active == 0u64 && (d.running & 2u64) == 0u64)
+}
+
+test "nested menu escape and activation" {
+    let d = Desktop {}
+    d.press("File"); d.press("Recent"); d.press("escape")
+    assert(!d.sub && d.menu == "File")
+    d.press("Recent"); d.press("Voyage log")
+    assert(d.active == 5u64 && d.menu == "")
+}
