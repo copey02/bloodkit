@@ -1,0 +1,161 @@
+namespace dial
+
+fn ev(clock: bloodkit.UiClock, n: f32) -> str {
+    let value = clock.format_number(if n.abs() < 0.005 { 0.0 } else { n.to_f64() }, 2u32)
+    if n >= 0.005 { "+${value} EV" } else { "${value} EV" }
+}
+
+fn whole(clock: bloodkit.UiClock, n: f32) -> str { clock.format_number(n.to_f64(), 0u32) }
+
+priv fn editor(mut cv: bloodkit.CanvasScope<Msg>, win: Win, clock: bloodkit.UiClock, font: f32, touch: bool, unfolded: bool) {
+    let (px, py, width, available) = dialkit.pane(cv.width, cv.height,
+        if unfolded && cv.width >= cv.height { cv.width * 0.5 } else { 0.0 },
+        if unfolded && cv.width < cv.height { cv.height * 0.5 } else { 0.0 })
+    let style = win.material()
+    let w = std.num.min(406.0f32, width - if width < 366.0 { 24.0 } else { 32.0 })
+    let pad = if width < 366.0 { 12.0f32 } else { 18.0f32 }
+    let rail = dialkit.measure(w - pad * 2.0, style)
+    let line = (font * 1.46).round()
+    let body = line + rail.height
+    let height = match win.mode {
+        .Continuous => body * 2.0 + 28.0,
+        .Stepped => body + 33.0 + font,
+        .Trim => body * 2.0 + 72.0,
+        .Range => body + 68.0,
+    }
+    let space = std.num.max(0.0f32, available - height)
+    let top = if touch && win.settings { space * 0.12 } else { std.num.max(0.0f32, space - available * 0.08) }
+    let row = bloodkit.SliderRow {
+        x: px + (width - rail.width) * 0.5, y: py + top + 15.0, font, line,
+        panel_h: height, padding: pad, appearance: win.appearance,
+    }
+    match win.mode {
+        .Continuous => {
+            row.label = "Exposure"
+            row.symbol = "sun.max"
+            row.readout = ev(clock, win.exposure.preview.low)
+            row.value = ev(clock, win.exposure.value.low)
+            cv.glass_slider("exposure", row, win.exposure, rail, style, touch) { e => .Input(.Exposure, e, rail, touch) }
+            row.panel_h = 0.0
+            row.y += body + 5.0
+            row.label = "Saturation"
+            row.symbol = "drop.halffull"
+            row.readout = "${whole(clock, win.saturation.preview.low)} %"
+            row.value = "${whole(clock, win.saturation.value.low)} %"
+            cv.glass_slider("saturation", row, win.saturation, rail, style, touch) { e => .Input(.Saturation, e, rail, touch) }
+        },
+        .Stepped => {
+            row.label = "Temperature"
+            row.symbol = "thermometer.medium"
+            row.readout = "${whole(clock, win.kelvin.preview.low)} K"
+            row.value = "${whole(clock, win.kelvin.value.low)} kelvin"
+            for k in 0..5u64 {
+                row.captions.push(whole(clock, win.kelvin.spec.at(k.to_f32() * 0.25)))
+            }
+            cv.glass_slider("kelvin", row, win.kelvin, rail, style, touch) { e => .Input(.Kelvin, e, rail, touch) }
+        },
+        .Trim => {
+            row.label = "Trim"
+            row.symbol = "timeline.selection"
+            row.readout = "${whole(clock, win.trim.preview.low)} – ${whole(clock, win.trim.preview.high)} s"
+            row.value = "${whole(clock, win.trim.value.low)} seconds"
+            row.upper = "${whole(clock, win.trim.value.high)} seconds"
+            row.low_label = "Start"
+            row.high_label = "End"
+            cv.glass_slider("trim", row, win.trim, rail, style, touch) { e => .Input(.Trim, e, rail, touch) }
+            row.panel_h = 0.0
+            row.y += body
+            row.label = "Brightness"
+            row.symbol = "sun.max"
+            row.low_label = ""
+            row.readout = "${whole(clock, win.brightness.preview.low * 100.0)} %"
+            row.value = row.readout.clone()
+            cv.glass_slider("brightness", row, win.brightness, rail, style, touch) { e => .Input(.Brightness, e, rail, touch) }
+            let sw = dialkit.switch_rail(touch)
+            row.y += body
+            row.line = 0.0
+            row.x += rail.width - sw.width
+            row.label = "Adjustments"
+            row.symbol = "circle.lefthalf.filled"
+            row.lead = rail.width - sw.width
+            row.value = if win.enabled.value.low >= 0.5 { "On" } else { "Off" }
+            cv.glass_slider("enabled", row, win.enabled, sw, style, touch) { e => .Input(.Enabled, e, sw, touch) }
+        },
+        .Range => {
+            row.label = "Levels"
+            row.symbol = "chart.bar.xaxis"
+            row.readout = "${whole(clock, win.levels.preview.low)} – ${whole(clock, win.levels.preview.high)}"
+            row.value = whole(clock, win.levels.value.low)
+            row.upper = whole(clock, win.levels.value.high)
+            row.low_label = "Black point"
+            row.high_label = "White point"
+            row.histogram = true
+            cv.glass_slider("levels", row, win.levels, rail, style, touch) { e => .Input(.Levels, e, rail, touch) }
+        },
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    // bk-lint: allow internal-inputs-in-draw (the prototype host adds the fold to its inputs)
+    let unfolded = app.inputs.unfolded
+    let font = app.slider_font()
+    let clock = app.clock()
+    app.title("Dial")
+    app.on_file_drop { path => .Pick(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Pick(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Pick(path.clone())) }
+    if !win.settings {
+        app.shortcut("o", bloodkit.MOD_CMD, "Choose a photo…", .Choose)
+        app.shortcut_when_not_typing("1", 0u32, "Continuous", .Mode(.Continuous))
+        app.shortcut_when_not_typing("2", 0u32, "Stepped", .Mode(.Stepped))
+        app.shortcut_when_not_typing("3", 0u32, "Range", .Mode(.Range))
+        app.shortcut_when_not_typing("4", 0u32, "Trim", .Mode(.Trim))
+        app.shortcut_when_not_typing("escape", 0u32, "Cancel adjustment", .Cancel)
+    }
+    app.page("photo", if touch { "" } else { "Dial" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.photo != "" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_button("clear", "Reset adjustments", "arrow.counterclockwise", .Plain, .Clear)
+        p.toolbar_menu("format", "Slider mode", "slider.horizontal.2.square") { m =>
+            m.option("Continuous", win.mode is .Continuous, .Mode(.Continuous))
+            m.option("Stepped", win.mode is .Stepped, .Mode(.Stepped))
+            m.option("Trim", win.mode is .Trim, .Mode(.Trim))
+            m.option("Range", win.mode is .Range, .Mode(.Range))
+        }
+        p.toolbar_button("settings", "Customize glass", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("print", 0.0, "Photograph") { cv =>
+            cv.graded_photo(if win.photo == "" { data.print } else { win.photo }, win.grade())
+            editor(mut cv, win, clock, font, touch, unfolded)
+        }
+    }
+    if win.settings {
+        app.sheet("glass", "Customize glass") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    s.color_picker("accent", "Accent", mut win.accent)
+                    s.slider("thumb", "Thumb", mut win.style.thumb, 16.0, 34.0)
+                    s.slider("track", "Track", mut win.style.track, 2.0, 14.0)
+                }
+                f.section("") { s =>
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.5, 20.0)
+                    s.slider("elasticity", "Elasticity", mut win.style.elasticity, 0.0, 1.0)
+                    s.slider("response", "Response (ms)", mut win.style.response, 0.0, 650.0)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood initializer", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}

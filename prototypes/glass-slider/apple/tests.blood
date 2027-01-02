@@ -1,0 +1,131 @@
+namespace dial
+
+fn drag(id: str, phase: bloodkit.CanvasDragPhase, x: f32, y: f32 = 0.5, step: i32 = 0i32) -> bloodkit.UiCanvasDragEv {
+    bloodkit.UiCanvasDragEv {
+        id: id.clone(), phase, raw_x: x, raw_y: y, nudge: step,
+        x: std.num.clamp(x, 0.0, 1.0), y: std.num.clamp(y, 0.0, 1.0),
+    }
+}
+
+fn send(mut win: Win, platform: u32, move d: bloodkit.UiCanvasDragEv) -> u64 {
+    let data = Data { print: "/tmp/Headlands.jpg" }
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = platform
+    inputs.clock = bloodkit.UiClock.fixed(0.0, 0i64)
+    inputs.canvas_drags.push(move d)
+    let app = bloodkit.App.new<Msg>(inputs.clone())
+    draw(mut data, mut win, mut app)
+    assert(app.emitted.len() == 1u64)
+    let fx = bloodkit.Effects.new<Msg>()
+    for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+    inputs.consumed = true
+    let replay = bloodkit.App.new<Msg>(move inputs)
+    draw(mut data, mut win, mut replay)
+    assert(replay.emitted.len() == 0u64)
+    let c = replay.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.canvas_cmds[0].grade == win.grade())
+    for spot in c.regions.view_of() {
+        assert(spot.is_slider && spot.drags && spot.h >= 44.0 && spot.w >= 44.0)
+        assert(spot.value != "")
+    }
+    if win.mode is .Range {
+        assert(c.lenses.len() == 1u64 && c.regions.len() == 2u64)
+        assert(c.regions[0].label == "Black point" && c.regions[1].label == "White point")
+        assert(c.regions[0].x + c.regions[0].w == c.regions[1].x)
+        assert(c.lenses[0].state == win.levels)
+    }
+    if win.mode is .Continuous {
+        assert(c.lenses.len() == 2u64 && c.regions.len() == 2u64)
+        assert(c.lenses[0].state == win.exposure && c.lenses[1].state == win.saturation)
+        assert(c.regions[0].value == ev(replay.clock(), win.exposure.value.low))
+    }
+    fx.cmds.len()
+}
+
+test "Mac and iOS preview a grade, cancel without committing, then retain independent adjustments" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = Win {}
+        let before = w.grade()
+        let _ = send(mut w, platform, drag("exposure", .Began, 0.5))
+        let _ = send(mut w, platform, drag("exposure", .Changed, 0.7))
+        assert(w.exposure.value.low == 0.0 && w.exposure.preview.low > 0.0 && w.grade().gain > before.gain)
+        let _ = send(mut w, platform, drag("exposure", .Cancelled, 0.8))
+        assert(w.grade() == before && !w.exposure.held)
+        let _ = send(mut w, platform, drag("exposure", .Began, 0.5))
+        let _ = send(mut w, platform, drag("exposure", .Ended, 1.15))
+        let _ = send(mut w, platform, drag("saturation", .Began, 0.0))
+        let _ = send(mut w, platform, drag("saturation", .Ended, 0.0))
+        assert(w.exposure.value.low == 2.0 && w.saturation.value.low == 0.0)
+        assert(w.grade().saturation == 0.0 && (w.grade().gain - 2.0 * before.gain).abs() < 0.001)
+    }
+}
+
+test "the ruler ticks only on a new step and ends a gesture when the mode changes" {
+    let w = Win { mode: .Stepped }
+    let p = bloodkit.PLATFORM_IOS
+    assert(send(mut w, p, drag("kelvin", .Began, 0.5)) == 1u64)
+    assert(send(mut w, p, drag("kelvin", .Changed, 0.55)) == 1u64)
+    assert(w.kelvin.preview.low == 5750.0 && w.kelvin.value.low == 5500.0)
+    assert(send(mut w, p, drag("kelvin", .Changed, 0.551)) == 0u64)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Mode(.Range), mut fx)
+    assert(!w.kelvin.held && w.grade().warmth == 0.0)
+    on(mut data, mut w, .Mode(.Stepped), mut fx)
+    assert(send(mut w, p, drag("kelvin", .Ended, 0.9)) == 0u64)
+    assert(w.kelvin.value.low == 5500.0)
+    assert(send(mut w, bloodkit.PLATFORM_MACOS, drag("kelvin", .Ended, 0.0, 0.0, -1i32)) == 0u64)
+    assert(w.kelvin.value.low == 5250.0)
+}
+
+test "two accessibility actions can nudge separate thumbs and either side can drag the whole interval" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let w = Win { mode: .Range }
+        let _ = send(mut w, platform, drag("levels", .Ended, 0.0, 0.0, 1i32))
+        let _ = send(mut w, platform, drag("levels-high", .Ended, 0.0, 0.0, -1i32))
+        assert(w.levels.value.low == 15.0 && w.levels.value.high == 240.0)
+        let _ = send(mut w, platform, drag("levels-high", .Began, 0.2))
+        assert(w.levels.active is .Band)
+        let _ = send(mut w, platform, drag("levels-high", .Ended, -0.4))
+        assert(w.levels.value.low == 0.0 && w.levels.value.high == 225.0)
+        let _ = send(mut w, platform, drag("levels", .Began, 0.12))
+        let _ = send(mut w, platform, drag("levels", .Ended, 2.5))
+        assert(w.levels.value.low == 177.0 && w.levels.value.high == 225.0)
+        let _ = send(mut w, platform, drag("levels-high", .Ended, 0.0, 0.0, -1i32))
+        assert(w.levels.value.high == 225.0)
+    }
+}
+
+test "resetting the grade preserves glass settings, and resetting glass preserves the photo" {
+    let data = Data { print: "Headlands.jpg" }
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    w.accent = bloodkit.Color.hex(0xFF7100u32, 1.0)
+    on(mut data, mut w, .Pick("/tmp/Vallée.PNG"), mut fx)
+    on(mut data, mut w, .Clear, mut fx)
+    assert(w.grade().gain == 1.0 && w.grade().offset == 0.0 && w.material().accent == 0xFF7100u32)
+    on(mut data, mut w, .Reset, mut fx)
+    assert(w.material() == dialkit.Style.standard() && w.photo == "/tmp/Vallée.PNG")
+    on(mut data, mut w, .Restore, mut fx)
+    assert(w.photo == "" && data.print == "Headlands.jpg")
+}
+
+test "larger type and narrow viewports reserve two independent touch regions" {
+    for mode in [Mode.Continuous, Mode.Stepped, Mode.Range, Mode.Trim] {
+        let w = Win { mode }
+        let data = Data {}
+        let input = bloodkit.UiFrameInputs.empty()
+        input.platform = bloodkit.PLATFORM_IOS
+        input.clock = bloodkit.UiClock.fixed(0.0, 0i64)
+        input.dynamic_type_scale = 3.15
+        input.viewport_w = 344.0
+        let app = bloodkit.App.new<Msg>(move input)
+        draw(mut data, mut w, mut app)
+        let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+        let row = c.lenses[0].row
+        assert(row.font > 15.0 && row.panel_h >= 125.0)
+        for spot in c.regions.view_of() {
+            assert(spot.x >= 12.0 && spot.x + spot.w <= 332.0 && spot.h >= 44.0)
+        }
+    }
+}

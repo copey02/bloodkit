@@ -1,0 +1,82 @@
+namespace slider_web
+
+struct Host {
+    state: dialkit.State
+    motion: dialkit.Motion = dialkit.Motion {}
+    rail: dialkit.Rail = dialkit.Rail {}
+    style: dialkit.Style = dialkit.Style {}
+}
+
+@export("sl_open")
+pub fn open(min: f32, max: f32, steps: u32, flags: u32, gap: f32, low: f32, high: f32) -> u64 {
+    let spec = dialkit.Spec { min, max, steps, toggle: (flags & 4u32) != 0u32, center: (flags & 8u32) != 0u32, range: (flags & 1u32) != 0u32, min_gap: gap, disabled: (flags & 2u32) != 0u32 }
+    std.hot.box_new<Host>(Host { state: dialkit.State.new(spec, dialkit.Values { low, high }) })
+}
+
+@export("sl_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Host>(handle) }
+
+@export("sl_layout")
+pub fn layout(handle: u64, width: f32, style: [u8]) -> bool {
+    let s = if style.len() == 0u64 { dialkit.Style.standard() }
+        else { try { std.json.decode<dialkit.Style>(std.text.from_utf8_lossy(style))? } catch { std.json.Bad { .. } => return false } }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let r = if h.state.spec.toggle { dialkit.switch_rail(width >= 64.0) } else { dialkit.measure(width, s) }
+    if h.rail != r && h.state.held { let _ = h.state.handle(h.rail, .Cancel) }
+    h.rail = r
+    h.style = s.resolved()
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+@export("sl_style")
+pub fn style(handle: u64, mut dst: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0u32 }
+    let value = h.style.literal()
+    let _ = std.hot.try_box_put(handle, move h)
+    if value.len() <= dst.len() { let _ = std.slice.copy_from(mut dst, value) }
+    value.len().to_u32()
+}
+
+/// A true result means this event committed a new value. Preview stays in the frame.
+@export("sl_input")
+pub fn input(handle: u64, code: u32, x: f32, y: f32, flags: u32) -> bool {
+    let pt = dialkit.Point { x, y, touch: (flags & 1u32) != 0u32, fine: (flags & 2u32) != 0u32 }
+    let part: dialkit.Part = if (flags & 4u32) != 0u32 { .High } else { .Low }
+    let e: dialkit.Event = match code {
+        0u32 => .Down(pt), 1u32 => .Move(pt), 2u32 => .Up(pt), 3u32 => .Cancel,
+        4u32 => .Set(part, x), 5u32 => .Nudge(part, std.num.clamp(x, -1000000.0, 1000000.0).to_i32()),
+        6u32 => .Reset(dialkit.Values { low: x, high: y }), _ => return false,
+    }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let changed = h.state.handle(h.rail, e)
+    let _ = std.hot.try_box_put(handle, move h)
+    changed
+}
+
+fn bit(b: bool) -> f32 { if b { 1.0 } else { 0.0 } }
+
+/// One reusable packet for geometry, accessible bounds, state and optics.
+@export("sl_draw")
+pub fn draw(handle: u64, elapsed: f32, reduced: bool, mut out: [f32]) -> bool {
+    if out.len() < 39u64 { return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let s = h.style
+    let r = h.rail
+    let f = dialkit.frame(mut h.motion, h.state, r, s, elapsed, reduced)
+    let v = h.state.preview
+    let c = h.state.value
+    let a = h.state.bounds(.Low)
+    let b = h.state.bounds(.High)
+    let values = [
+        r.width, r.height, r.inset, r.travel, f.start, f.end, f.thickness, bit(f.moving),
+        f.low.x, f.low.w, f.low.h, f.low.lift, f.high.x, f.high.w, f.high.h, f.high.lift,
+        v.low, v.high, c.low, c.high, a.0, a.1, b.0, b.1,
+        bit(h.state.held), bit(h.state.dragging), bit(h.state.fine), bit(h.state.spec.range),
+        bit(h.state.spec.disabled), bit(h.state.active is .High), bit(h.state.active is .Band),
+        s.thumb, s.track, s.refraction, s.tint, s.blur, s.elasticity, s.response, s.accent.to_f32(),
+    ]
+    for i in 0..values.len() { out[i] = values[i] }
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
