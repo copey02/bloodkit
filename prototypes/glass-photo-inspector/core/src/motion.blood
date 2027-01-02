@@ -1,0 +1,67 @@
+namespace chordkit
+
+/// Critically damped, so it settles without bounce and turns around from where it is.
+@derive(Copy)
+struct Spring { at: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Returns whether it is still on its way. `snap` lands at once.
+fn Spring.run(mut s: Spring, goal: f32, step: f32, snap: bool, near: f32) -> bool {
+    if snap { s.at = goal; s.speed = 0.0; return false }
+    let h = step * 0.25
+    for _ in 0u64..4u64 {
+        s.speed += (440.0 * (goal - s.at) - 42.0 * s.speed) * h
+        s.at += s.speed * h
+    }
+    if std.f32.abs(goal - s.at) < near && std.f32.abs(s.speed) < near * 20.0 { s.at = goal; s.speed = 0.0; return false }
+    true
+}
+
+/// Past a limit the divider follows less and less, and never leaves `room`.
+fn stretch(over: f32, room: f32) -> f32 {
+    if room <= 0.0 { return 0.0 }
+    let n = std.f32.abs(over)
+    let eased = (1.0 - 1.0 / (n * 0.55 / room + 1.0)) * room
+    if over < 0.0 { -eased } else { eased }
+}
+
+/// Advance the clock and every panel. The photograph moves in `stage`.
+fn Studio.animate(mut d: Studio, now: f64, reduced: bool) -> bool {
+    let first = d.time < 0.0
+    let dt = if first { 0.0f32 } else { std.num.max(0.0f32,(now - d.time).to_f32()) }
+    d.time = now
+    // The first step after standing still is one frame, however long that was.
+    d.step = std.num.min(dt,if d.busy { 0.08f32 } else { 0.0167f32 })
+    d.snap = first || reduced || d.instant
+    d.instant = false
+    if d.snap { d.glide = false }
+    let a = d.open.run(if d.inspect { 1.0 } else { 0.0 },d.step,d.snap,0.004)
+    let b = d.tray.run(if d.markup { 1.0 } else { 0.0 },d.step,d.snap,0.004)
+    let c = d.wipe.run(if d.compare { 1.0 } else { 0.0 },d.step,d.snap,0.0005)
+    let held = d.down == "split"
+    let e = !held && d.pull.run(0.0,d.step,d.snap,0.1)
+    a || b || c || e
+}
+
+/// Carry the photograph and its crop to where they belong. Returns whether they are still moving.
+fn Studio.settle(mut d: Studio, image: contextmenu.Box, crop: contextmenu.Box) -> bool {
+    let goal = [image.x,image.y,image.w,image.h,crop.x,crop.y,crop.w,crop.h]
+    let moving = false
+    for i in 0u64..8u64 {
+        let s = d.place[i]
+        if s.run(goal[i],d.step,!d.glide,0.3) { moving = true }
+        d.place[i] = s
+    }
+    d.glide = moving
+    let p = d.place
+    d.image = box(p[0].at,p[1].at,p[2].at,p[3].at)
+    d.crop = box(p[4].at,p[5].at,p[6].at,p[7].at)
+    moving
+}
+
+/// Shift a panel toward the control that opened it while it arrives.
+fn Scene.arrive(mut s: Scene, ink: u64, lens: u64, progress: f32) {
+    let y = (1.0 - progress) * 8.0
+    for i in ink..s.frame.ink.len() { s.frame.ink[i].box.y += y }
+    for i in lens..s.frame.lenses.len() { s.frame.lenses[i].box.y += y }
+    s.alpha = 1.0
+}

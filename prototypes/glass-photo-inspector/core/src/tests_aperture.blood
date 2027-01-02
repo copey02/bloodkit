@@ -1,0 +1,138 @@
+namespace chordkit
+
+test "source metadata and RGB plot update together" {
+    let d = Studio {}
+    for i in 0u64..4u64 {
+        let photo = photograph(i)
+        assert(photo.bins.len() == 192u64)
+        assert(d.asset() == "${photo.key}0")
+        d.press("photo")
+    }
+    assert(d.index == 0u64)
+}
+
+fn near(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.01 }
+
+test "the photograph runs under the status bar, a fitted or cropped one does not" {
+    let d = Studio { bleed: [0.0, 60.0, 0.0, 34.0] }
+    let v = contextmenu.View { width: 400.0, height: 700.0 }
+    let _ = d.frame(v,0.0,true)
+    assert(near(d.crop.y,-60.0) && near(d.crop.bottom(),734.0) && near(d.crop.w,400.0))
+    assert(d.image.y < -59.99 && d.image.bottom() > 733.99)
+    d.press("fit")
+    let _ = d.frame(v,0.0,true)
+    assert(near(d.crop.y,0.0) && near(d.crop.bottom(),700.0) && near(d.image.w,400.0))
+    d.press("fit"); d.press("crop")
+    let _ = d.frame(v,0.0,true)
+    assert(near(d.crop.y,150.0) && near(d.crop.h,400.0))
+}
+
+test "fit, crop and rotation preserve the image aspect" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 900.0, height: 600.0 }
+    d.press("rotate"); d.press("fit")
+    let _ = d.frame(v,0.0,true)
+    assert(d.image.h == 600.0 && d.image.w == 400.0)
+    d.press("crop"); d.press("reset")
+    let _ = d.frame(v,0.0,true)
+    assert(d.crop.w == 600.0 && d.image.h == 900.0)
+    for _ in 0u64..15u64 { d.press("minus") }
+    assert(d.zoom == 25u64)
+}
+
+test "markup gestures group into reversible strokes" {
+    let d = Studio {}
+    d.press("markup")
+    let _ = d.frame(contextmenu.View { width: 390.0, height: 844.0 },0.0,true)
+    let p = contextmenu.Point { x: 88.0, y: 280.0 }
+    d.pointer(.Down,p); d.pointer(.Move,contextmenu.Point { x: 142.0,y: 312.0 }); d.pointer(.Up,p)
+    let n = d.marks.len()
+    assert(n > 12u64)
+    d.press("highlight"); d.pointer(.Hold,p); d.pointer(.Up,p)
+    assert(d.marks[n].high)
+    d.press("undo"); assert(d.marks.len() == n)
+    d.press("next"); assert(d.marks.len() == 0u64)
+}
+
+test "split drag stays inside the first fold pane" {
+    let d = Studio {}
+    d.press("compare")
+    let v = contextmenu.View { width: 820.0,height: 780.0,hinge: box(398.0,0.0,24.0,780.0) }
+    let f = d.frame(v,0.0,true)
+    for t in f.targets.view_of() {
+        if t.id == "split" { d.pointer(.Down,contextmenu.Point { x: t.box.x + 10.0,y: t.box.y + 10.0 }) }
+    }
+    d.pointer(.Move,contextmenu.Point { x: 800.0,y: 490.0 })
+    let _ = d.frame(v,0.0,true)
+    assert(d.divider > 300.0 && d.divider < 398.0)
+}
+
+test "the divider keeps its grip, resists past its limit and comes back" {
+    let d = Studio {}
+    d.press("compare")
+    let v = contextmenu.View { width: 1000.0, height: 700.0 }
+    let _ = d.frame(v,0.0,true)
+    let x = d.divider
+    let y = d.lane.y + d.lane.h * 0.5
+    d.pointer(.Down,contextmenu.Point { x: x + 15.0, y })
+    d.pointer(.Move,contextmenu.Point { x: x + 25.0, y })
+    let _ = d.frame(v,0.016,false)
+    assert(std.f32.abs(d.divider - x - 10.0) < 0.1)
+    d.pointer(.Move,contextmenu.Point { x: 1400.0, y })
+    let _ = d.frame(v,0.032,false)
+    let limit = d.lane.x + d.lane.w * 0.9
+    assert(d.divider > limit + 5.0 && d.divider <= d.lane.right() - 22.0)
+    d.pointer(.Up,contextmenu.Point { x: 1400.0, y })
+    for i in 3u64..60u64 { let _ = d.frame(v,i.to_f64() * 0.016,false) }
+    assert(std.f32.abs(d.divider - limit) < 0.2)
+}
+
+test "zoom glides and turns around without a jump" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 900.0, height: 600.0 }
+    let _ = d.frame(v,0.0,false)
+    let w = d.image.w
+    d.press("plus")
+    let f = d.frame(v,0.016,false)
+    assert(f.moving && d.image.w > w && d.image.w < w * 1.1)
+    for i in 2u64..8u64 { let _ = d.frame(v,i.to_f64() * 0.016,false) }
+    let partway = d.image.w
+    d.press("reset")
+    let _ = d.frame(v,0.128,false)
+    assert(std.f32.abs(d.image.w - partway) < w * 0.05)
+    d.strike("fit")
+    let _ = d.frame(v,0.144,false)
+    assert(d.image.h == 600.0)
+}
+
+test "a press slides off, and arrows then Return reach every control" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 900.0, height: 600.0 }
+    let _ = d.frame(v,0.0,true)
+    let b = d.targets[1].box
+    let p = contextmenu.Point { x: b.x + 10.0, y: b.y + 10.0 }
+    d.pointer(.Down,p); assert(d.hot == "theme" && d.down == "theme")
+    d.pointer(.Move,contextmenu.Point { x: 20.0, y: 300.0 }); assert(d.hot == "")
+    d.pointer(.Up,contextmenu.Point { x: 20.0, y: 300.0 }); assert(!d.light)
+    d.hot = ""
+    d.handle(.Key("down")); d.handle(.Key("down")); d.handle(.Key("enter"))
+    assert(d.light)
+}
+
+test "Shift-Tab walks back and unrelated keys stay put" {
+    let d = Studio {}
+    let _ = d.frame(contextmenu.View { width: 900.0, height: 800.0 }, 0.0, true)
+    d.handle(.Key("tab")); let first = d.hot.clone()
+    d.handle(.Key("tab")); assert(d.hot != first)
+    d.handle(.Key("backtab")); assert(d.hot == first)
+    d.handle(.Key("home")); d.handle(.Key("delete")); assert(d.hot == first)
+}
+
+test "the description reads out what the inspector shows" {
+    let d = Studio {}
+    assert(d.description().contains("1536 by 1024") && d.description().contains("Sample EXIF, Nikon Z 8, 35 mm"))
+    d.press("rotate")
+    assert(d.description().contains("1024 by 1536"))
+    d.press("inspector")
+    assert(!d.description().contains("Nikon"))
+}
