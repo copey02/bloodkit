@@ -1,0 +1,151 @@
+namespace chordkit
+
+pub struct Studio {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    options: bool = false
+    format: u64 = 1u64
+    location: bool = false
+    all_data: bool = false
+    people: u64 = 0u64
+    apps: u64 = 0u64
+    page: u64 = 0u64
+    offset: u64 = 0u64
+    light: bool = false
+    clarity: u64 = 1u64
+    elapsed: f32 = -1.0
+    frozen: bool = false
+    toast: f32 = 0.0
+    time: f64 = -1.0
+    hot: str = ""
+    down: str = ""
+    origin: contextmenu.Point = contextmenu.Point {}
+    chosen: str = ""
+    spring: f32 = 0.0
+    speed: f32 = 0.0
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn person(i: u64) -> str {
+    match i { 0u64 => "Maya", 1u64 => "Eli", 2u64 => "June", 3u64 => "Kai", 4u64 => "Ava", 5u64 => "Leo", _ => "Sam" }
+}
+fn app_name(i: u64) -> str {
+    match i { 0u64 => "Messages", 1u64 => "Mail", 2u64 => "Notes", 3u64 => "Reminders", 4u64 => "Freeform", _ => "More…" }
+}
+fn action(i: u64) -> str {
+    match i { 0u64 => "Copy", 1u64 => "Copy Link", 2u64 => "Save to Files", 3u64 => "Add to Shared Album", 4u64 => "Markup", _ => "Print…" }
+}
+fn quality(i: u64) -> str {
+    match i { 0u64 => "Automatic", 1u64 => "SLIDE Lossless", _ => "Original Quality" }
+}
+pub fn Studio.status(d: Studio) -> str {
+    if d.elapsed < 0.0 { return "AirDrop" }
+    if d.elapsed < 0.8 { return "Waiting…" }
+    if d.elapsed >= 3.8 { return "Sent ✓" }
+    let percent = ((d.elapsed - 0.8) * 100.0 / 3.0).to_u64()
+    "Sending ${percent}%"
+}
+
+pub fn Studio.scene(mut d: Studio, name: str) {
+    d.options = name.contains("options")
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    d.elapsed = if name.contains("sending") { 2.85f32 } else if name.contains("sent") { 3.8f32 } else { -1.0f32 }
+    d.frozen = d.elapsed >= 0.0
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.notice = ""; d.toast = 0.0
+    match id {
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "options" => { d.options = !d.options; d.offset = 0u64; d.page = 0u64 },
+        "format" => d.format = (d.format + 1u64) % 3u64,
+        "location" => d.location = !d.location,
+        "data" => d.all_data = !d.all_data,
+        "airdrop" => { d.elapsed = 0.0; d.frozen = false; d.time = -1.0 },
+        "next" => d.people = (d.people + 1u64) % 7u64,
+        "prev" => d.people = (d.people + 6u64) % 7u64,
+        "apps" => d.apps = (d.apps + 1u64) % 6u64,
+        "actions" => d.offset = (d.offset + 1u64) % 6u64,
+        "page" => d.page = (d.page + 1u64) % 3u64,
+        "escape" => { d.options = false; d.offset = 0u64; d.page = 0u64; d.hot = "" },
+        _ => {
+            for i in 0u64..7u64 {
+                if id == "person${i}" { d.notice = "Selected ${person(i)}"; return }
+                if i >= 6u64 { break }
+                if id == "app${i}" { d.notice = "Selected ${app_name(i)}"; return }
+                if id == "action${i}" {
+                    d.chosen = if d.chosen == id { "" } else { id.clone() }
+                    d.notice = if d.chosen == "" { "Selection cleared" } else { "${action(i)} selected" }
+                    return
+                }
+            }
+        },
+    }
+}
+
+fn Studio.focus(mut d: Studio, id: str) {
+    if d.hot != id { d.hot = id.clone(); d.spring = 0.0; d.speed = 0.0 }
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Activate(id) => d.press(id),
+        .Focus(id) => d.focus(id),
+        .Key(k) => {
+            let n = d.targets.len()
+            if k == "escape" { d.press(k); return }
+            if k == "enter" || k == "space" { let id = d.hot.clone(); d.press(id); return }
+            if n == 0u64 { return }
+            let back = k == "up" || k == "left" || k == "shift-tab"
+            let at = if back { 0u64 } else { n - 1u64 }
+            for i in 0u64..n { if d.targets[i].id == d.hot { at = i; break } }
+            let next = if back { (at + n - 1u64) % n } else { (at + 1u64) % n }
+            let id = d.targets[next].id.clone()
+            d.focus(id)
+        },
+        .Scroll(next) => d.press(if next { "next" } else { "prev" }),
+        .Pointer(phase,p) => {
+            let id = ""
+            for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+            match phase {
+                .Down | .Hold => { d.origin = p; d.down = id.clone(); d.focus(id) },
+                .Hover => d.focus(id),
+                .Up => {
+                    let dx = p.x - d.origin.x
+                    if std.f32.abs(dx) > 32.0 && (d.down.starts_with("person") || d.down == "airdrop") {
+                        d.press(if dx < 0.0 { "next" } else { "prev" })
+                    } else if id == d.down { d.press(id) }
+                    d.down = ""
+                },
+                .Cancel => d.down = "",
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.focus(""); d.time = -1.0 },
+        _ => {},
+    }
+}
+
+pub fn Studio.description(d: Studio) -> str { "Relay share simulation. Tide. AirDrop ${d.status()}" }
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.4 } else { 5.5 },
+        tint: match d.clarity { 0u64 => 0.13, 1u64 => 0.32, _ => 0.82 } }
+}
+
+fn Studio.animate(mut d: Studio, now: f64, reduced: bool) -> bool {
+    let dt = if d.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32,(now - d.time).to_f32()) }
+    d.time = now
+    if d.notice != "" { d.toast += std.num.min(dt,0.1f32); if d.toast >= 1.8 { d.notice = "" } }
+    if !d.frozen && d.elapsed >= 0.0 && d.elapsed < 3.8 { d.elapsed = std.num.min(3.8f32,d.elapsed + dt) }
+    let h = std.num.min(dt,0.08f32) * 0.25
+    if reduced || d.hot == "" { d.spring = 1.0; d.speed = 0.0 }
+    else {
+        for _ in 0u64..4u64 {
+            d.speed += (420.0 * (1.0 - d.spring) - 26.0 * d.speed) * h
+            d.spring += d.speed * h
+        }
+    }
+    d.notice != "" || (!d.frozen && d.elapsed >= 0.0 && d.elapsed < 3.8) || std.f32.abs(d.spring - 1.0) > 0.002 || std.f32.abs(d.speed) > 0.04
+}
