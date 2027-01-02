@@ -89,7 +89,11 @@ byId("copy").onclick=()=>{
 };
 window.addEventListener("pagehide",e=>{if(!e.persisted)app.close()});
 
-seek.oninput=()=>app.send("set","progress",Number(seek.value)/100);
+// Drag to follow on a spring. A key lands at once.
+let typed=false;
+seek.addEventListener("keydown",()=>typed=true);
+seek.addEventListener("pointerdown",()=>typed=false);
+seek.oninput=()=>app.send("set","progress",Number(seek.value)/100,+typed);
 function refresh(){
   document.body.dataset.mode=theme.value;
   app.configure({...app.state?.finish.style,...appearance()});

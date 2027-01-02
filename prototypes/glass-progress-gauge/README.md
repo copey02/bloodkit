@@ -18,6 +18,9 @@ Both pages run offline. Append `?renderer=canvas` to force software rendering. T
 
 - **Rings** compares three channels. **Dial** tracks the aggregate through a 270° arc with highlighted end caps and fixed-width digits. The pill beneath it displays simulated signal levels. **Orbit** previews continuous motion.
 - Scrub the buffer to seek and pause. **Resume** shows indeterminate bars while connecting, then streams simulated telemetry. Pause, interrupt the link, retry, finish or reset without leaving the dashboard.
+- Point at a control to brighten it. It lights more while pressed, acts on release and cancels when you slide off. The charts cross-fade while one center plate and number travel between them. The bars glide into the connecting sweep and back out. All of it can turn around midway.
+- A symbol without a caption shows its name after half a second, then at once for its neighbors. With the keyboard it shows at once.
+- Tab moves between controls. Arrows, Home and End change the chart. Return or Space activates a button and Escape leaves it. Keyboard changes land at once, and Reduce Motion removes the travel.
 - Select Light or Dark and Ultra Clear, Regular or Fully Tinted in the browser. Open the sliders for the individual optics, geometry, accent and motion controls. The Apple app follows system appearance and uses continuous Tint and Blur sliders. Its Progress slider applies on confirmation. Cancel keeps the current transfer.
 - The demo does not use a microphone or network. Storage, signal levels and timing are synthetic.
 
@@ -32,9 +35,10 @@ python3 -B build.py test
 npm install --prefix ../../build/glass-progress-gauge/tools playwright pngjs
 export NODE_PATH="$PWD/../../build/glass-progress-gauge/tools/node_modules"
 node tests/browser.cjs
+# Add WebGPU or Canvas to run one renderer.
 ```
 
-The test build checks and lints the staged workspace, runs core and example tests, verifies zero Wasm imports and sweeps geometry, semantic targets and fold clearances. Chrome must be installed with WebGPU available. The browser suite opens the full demo offline on each backend, compares the complete opaque host with overlays hidden, samples the exposed edge with overlays visible and checks that the panel changes between presets and appearances. It regenerates [36 PNGs](captures/) including phone and simulated book and tabletop layouts.
+The test build checks and lints the staged workspace, runs core and example tests, verifies zero Wasm imports and sweeps geometry, semantic targets and fold clearances. Chrome must be installed with WebGPU available. The browser suite opens the full demo offline on each backend, compares the complete opaque host with overlays hidden, samples the exposed edge with overlays visible and checks that the panel changes between presets and appearances. It also covers press, slide-off, names, cross-fades and keys, and measures text contrast at 4.5:1 or better. It regenerates [44 PNGs](captures/) including phone and simulated book and tabletop layouts.
 
 ```sh
 python3 -B build.py apple
@@ -43,8 +47,11 @@ cd ../../build/glass-progress-gauge/native
 ./bin/bk lint
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/media"
-./bin/bk audit --engine native --no-cache --notes
-./bin/bk audit --engine native --stress --no-cache --notes
+for scene in default default-clear default-tinted dial dial-clear dial-tinted \
+    orbit error complete connecting name name-clear settings; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --stress --no-cache --notes
+done
 ```
 
 The native adapter uses the unfolded trait and estimates a 12-point fold at the viewport midpoint. Web hosts can supply the hinge rectangle. The stress audit checks layout and controls without reporting text measurements. Native screen inspection with bk look, actual fold and rotation transitions, Metal pixel comparisons and VoiceOver traversal still require an unlocked session.

@@ -1,5 +1,108 @@
 namespace downlink
 
+fn lens(f: halokit.Frame, id: str) -> halokit.Lens {
+    for l in f.lenses.view_of() { if l.id == id { return l.clone() } }
+    halokit.Lens { id: "", kind: "", box: contextmenu.Box {} }
+}
+
+priv fn wide() -> contextmenu.View { contextmenu.View { width: 880.0, height: 620.0 } }
+
+priv fn over(t: Transfer, id: str) -> contextmenu.Point {
+    for a in t.targets.view_of() { if a.id == id { return center(a.box) } }
+    contextmenu.Point { x: -1.0, y: -1.0 }
+}
+
+priv fn lit(f: halokit.Frame, alpha: f32) -> u64 {
+    let n = 0u64
+    for i in f.ink.view_of() { if i.kind == "fill" && (i.alpha - alpha).abs() < 0.0001 { n += 1u64 } }
+    n
+}
+
+test "charts cross-fade and turn around from where they are" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let p = over(t, "view:1")
+    let _ = t.handle(.Pointer(.Down, p, 0.0))
+    let _ = t.handle(.Pointer(.Up, p, 0.1))
+    let a = t.frame(wide(), 60.0, false)
+    assert(a.moving && lens(a, "dial:0").opacity > 0.1 && lens(a, "arc:0").opacity > 0.1)
+    assert((lens(a, "dial:0").opacity + lens(a, "arc:0").opacity - 1.0).abs() < 0.001)
+    let b = t.frame(wide(), 20.0, false)
+    assert(lens(b, "selection").box.x > lens(a, "selection").box.x)
+    let _ = t.handle(.Activate("view:0"))
+    let c = t.frame(wide(), 0.0, false)
+    assert(lens(c, "arc:0").opacity == lens(b, "arc:0").opacity && lens(c, "window").box == lens(b, "window").box)
+    for _ in 0u32..40u32 { let _ = t.frame(wide(), 16.0, false) }
+    let d = t.frame(wide(), 16.0, false)
+    assert(!d.moving && lens(d, "arc:0").id == "" && lens(d, "dial:0").opacity == 1.0)
+}
+
+test "keyboard changes land on the next frame" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let _ = t.handle(.Focus("view:0"))
+    let _ = t.handle(.Key("right"))
+    let a = t.frame(wide(), 16.0, false)
+    assert(!a.moving && lens(a, "arc:0").opacity == 1.0 && lens(a, "dial:0").id == "")
+    let _ = t.handle(.Focus("reset"))
+    let _ = t.handle(.Key("enter"))
+    let b = t.frame(wide(), 16.0, false)
+    assert(!b.moving && lens(b, "channel0").id == "" && lens(b, "channel0:0").amount == 0.0)
+    t.seek(0.5)
+    t.jump()
+    assert(!t.frame(wide(), 16.0, false).moving)
+}
+
+test "a bar glides into the connecting sweep and back out" {
+    let t = Transfer.new()
+    let last = lens(t.frame(wide(), 0.0, false), "channel0:0")
+    let _ = t.handle(.Activate("main"))
+    for n in 0u32..140u32 {
+        if n == 110u32 { let _ = t.handle(.Activate("main")) }
+        let l = lens(t.frame(wide(), 16.0, false), "channel0:0")
+        assert((l.amount - last.amount).abs() < 0.12 && (l.start - last.start).abs() < 0.12)
+        last = move l
+    }
+    assert(last.start == 0.0)
+}
+
+test "a press shows at once, lets go when it slides off and then does nothing" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let p = over(t, "reset")
+    let out = contextmenu.Point { x: 2.0, y: 2.0 }
+    let _ = t.handle(.Pointer(.Hover, p, 0.0))
+    assert(lit(t.frame(wide(), 16.0, false), 0.08) == 1u64)
+    let _ = t.handle(.Pointer(.Down, p, 0.0))
+    assert(lit(t.frame(wide(), 16.0, false), 0.18) == 1u64)
+    let _ = t.handle(.Pointer(.Move, out, 0.1))
+    let f = t.frame(wide(), 16.0, false)
+    assert(lit(f, 0.18) == 0u64 && lit(f, 0.08) == 0u64)
+    let _ = t.handle(.Pointer(.Move, p, 0.2))
+    assert(lit(t.frame(wide(), 16.0, false), 0.18) == 1u64)
+    let _ = t.handle(.Pointer(.Move, out, 0.3))
+    assert(t.handle(.Pointer(.Up, out, 0.4)) == "" && t.amount == 0.68)
+}
+
+test "names wait once and then follow the pointer" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let _ = t.handle(.Pointer(.Hover, over(t, "loss"), 0.0))
+    for _ in 0u32..30u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "")
+    for _ in 0u32..3u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "loss")
+    let _ = t.handle(.Pointer(.Hover, over(t, "finish"), 0.0))
+    let _ = t.frame(wide(), 16.0, false)
+    assert(t.tip == "finish")
+    let _ = t.handle(.Pointer(.Hover, over(t, "main"), 0.0))
+    for _ in 0u32..30u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "" && !t.frame(wide(), 16.0, false).moving)
+    let _ = t.handle(.Focus("style"))
+    let _ = t.frame(wide(), 16.0, false)
+    assert(t.tip == "style")
+}
+
 test "the dial sweeps three quarters and keeps the readout aligned" {
     let t = Transfer.new()
     let v = contextmenu.View { width: 880.0, height: 620.0 }
@@ -7,8 +110,8 @@ test "the dial sweeps three quarters and keeps the readout aligned" {
     let _ = t.handle(.Activate("view:1"))
     t.seek(0.5)
     let f = t.frame(v, 0.0, true)
-    assert(f.lenses[0].start == 0.625 && f.lenses[0].amount == 0.375)
-    assert(f.lenses[1].id == "monitor")
+    assert(f.lenses[1].start == 0.625 && f.lenses[1].amount == 0.375)
+    assert(f.lenses[2].id == "monitor")
     assert(f.targets[0].number == 0.5)
 }
 

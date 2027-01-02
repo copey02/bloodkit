@@ -1,0 +1,110 @@
+namespace downlink
+
+// Critically damped. A reversal starts from where it is, at the speed it has.
+@derive(Copy)
+struct Glide {
+    value: f32 = 0.0
+    speed: f32 = 0.0
+}
+
+fn Glide.follow(mut g: Glide, goal: f32, ms: f32, response: f32) -> bool {
+    if response > 0.0 && (g.value != goal || g.speed != 0.0) {
+        let w = 7200.0 / std.num.max(32.0f32, response)
+        let dt = ms * 0.001
+        let delta = g.value - goal
+        let k = g.speed + delta * w
+        let decay = (-w * dt).exp()
+        g.value = goal + (delta + k * dt) * decay
+        g.speed = (g.speed - k * w * dt) * decay
+        if (g.value - goal).abs() > 0.002 || g.speed.abs() > 0.02 { return true }
+    }
+    g = Glide { value: goal }
+    false
+}
+
+/// The three charts keep their own state, so one can fade out while the next fades in.
+fn Transfer.chart(t: Transfer, n: u32) -> halokit.Model {
+    let state = if n == 2u32 && t.state == "paused" { "active" } else { t.state.clone() }
+    let m = halokit.Model { label: "Total", kind: match n { 0u32 => "activity", 1u32 => "ring", _ => "spinner" },
+        value: t.amount, state: move state, caption: false }
+    if n == 0u32 {
+        for k in 0u32..3u32 {
+            m.bands.push(halokit.Band { label: channel(k), value: t.part(k), color: if k == 0u32 { halokit.ACCENT } else { pigment(k, t.style) } })
+        }
+    }
+    m
+}
+
+fn Transfer.setup(mut t: Transfer) {
+    for n in 0u32..3u32 {
+        let m = t.chart(n)
+        t.charts.push(halokit.Indicator.new(move m))
+        t.weights.push(Glide { value: if n == t.mode { 1.0 } else { 0.0 } })
+    }
+}
+
+fn Transfer.refresh(mut t: Transfer) {
+    for n in 0u32..3u32 {
+        let value = t.part(n)
+        let _ = t.bars[n.to_u64()].set(value, t.state)
+        let m = t.chart(n)
+        let _ = t.charts[n.to_u64()].update(move m)
+    }
+}
+
+/// Skip the travel of the next change.
+pub fn Transfer.jump(mut t: Transfer) { t.instant = true }
+
+/// Step everything once. A keyboard change lands at once.
+fn Transfer.step(mut t: Transfer, ms: f32, s: halokit.Style, reduced: bool) -> bool {
+    let show = !t.layout.mini || t.detail
+    let still = reduced || s.response == 0.0
+    let snap = still || t.instant
+    let moving = false
+    for n in 0u32..3u32 {
+        let i = n.to_u64()
+        if t.instant { t.charts[i].settle(); t.bars[i].settle() }
+        let goal = if n == t.mode { 1.0f32 } else { 0.0f32 }
+        if t.weights[i].follow(goal, ms, if snap { 0.0 } else { s.response }) && show { moving = true }
+        // A hidden chart keeps up without asking for frames.
+        let live = goal > 0.0 || t.weights[i].value > 0.0
+        if t.charts[i].tick(ms, s, reduced || !live) && live && show { moving = true }
+        if t.bars[i].tick(ms, s, reduced) && !t.detail { moving = true }
+    }
+    let down = t.inside && t.held != "" && t.held == t.pushed && !still
+    if t.push.follow(if down { 1.0 } else { 0.0 }, ms, if snap { 0.0 } else { 130.0 }) { moving = true }
+    t.instant = false
+    moving
+}
+
+/// Symbols without a caption get a name. The first waits half a second. Its neighbors follow at once.
+fn Transfer.name(mut t: Transfer, mut f: halokit.Frame, ms: f32, still: bool) {
+    let aim = if t.keyed { t.focus.clone() } else if t.held == "" && t.hover != t.hush { t.hover.clone() } else { "" }
+    if aim == "main" || aim.starts_with("view:") { aim = "" }
+    if aim != t.aim { t.aim = aim.clone(); t.wait = 0.0 }
+    if t.hover != t.hush && t.held == "" { t.hush = "" }
+    if t.tip != "" && t.tip != aim { t.tip = ""; t.warm = 300.0 }
+    if aim == "" {
+        t.warm = std.num.max(0.0f32, t.warm - ms)
+        if t.warm > 0.0 { f.moving = true }
+        return
+    }
+    let .Some(a) = t.target(aim) else { return }
+    if t.tip == "" {
+        if t.keyed || t.warm > 0.0 { t.tip = aim.clone(); t.veil = Glide { value: 1.0 } }
+        else if t.wait >= 500.0 { t.tip = aim.clone(); t.veil = Glide {} }
+        else { t.wait += ms; f.moving = true; return }
+    }
+    if t.veil.follow(1.0, ms, if still { 0.0 } else { 130.0 }) { f.moving = true }
+    let size = 13.0 * t.layout.scale
+    let w = a.label.len().to_f32() * size * 0.56 + 22.0
+    let h = size + 13.0
+    // On the rim of the panel, where it covers neither a symbol nor a value.
+    let p = if t.layout.mini && t.detail { t.layout.modes } else { t.layout.panel }
+    let x = std.num.clamp(center(a.box).x - w * 0.5, p.x, std.num.max(p.x, p.right() - w))
+    let upper = center(a.box).y < center(p).y
+    let y = if upper { std.num.min(p.y - h * 0.5, a.box.y - h) } else { std.num.max(p.bottom() - h * 0.5, a.box.bottom() + 1.0) }
+    let b = rect(x, std.num.clamp(y, 1.0, std.num.max(1.0f32, t.view.height - h - 1.0)), w, h)
+    f.fill(b, h * 0.5, 0x0B1526u32, t.veil.value)
+    f.label(a.label, b, size, 590u32, "center", t.veil.value)
+}
