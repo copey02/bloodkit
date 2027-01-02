@@ -142,6 +142,8 @@ List only what is merged on main. Take the entry from the pull request's title.
   keyboard. A selection in the text area itself still comes first (#85).
 - 2026-12-29: Keep what tests copy off the system's clipboard. A process without a window, such as `blood test` and `bk audit`,
   has a clipboard of its own, and `BK_TEST_CLIPBOARD=1` gives one to an app with windows (#85).
+- 2027-01-02: Draw the rows of a Mac list in their new place at once when a banner comes or goes above it. They stayed behind until the
+  pointer moved.
 
 ### Removed
 

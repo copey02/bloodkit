@@ -93,6 +93,7 @@
 @property (nonatomic, assign) BOOL suppressingBounds;
 @property (nonatomic, strong) BKTiledScrollPool *tilePool;
 - (void)drawnAtX:(double)x y:(double)y;
+- (void)drawnFromY:(double)y;
 - (BOOL)takeMovedSinceDrawn;
 - (void)animateToOrigin:(NSPoint)p done:(void (^)(void))done;
 - (void)putAtOrigin:(NSPoint)p;
@@ -103,12 +104,18 @@
 @implementation BKMacHostedScrollEntry {
     BOOL _drawn;
     double _drawnX, _drawnY;
+    BOOL _drawnFrom;
+    double _drawnContentY;
 }
 /// The place the app draws the rows for in this frame.
-- (void)drawnAtX:(double)x y:(double)y { _drawn = YES; _drawnX = x; _drawnY = y; }
+- (void)drawnAtX:(double)x y:(double)y { _drawn = YES; _drawnFrom = NO; _drawnX = x; _drawnY = y; }
+/// Where on the canvas the app takes the first row to be. It is told so before the scroll view gets its frame for this frame.
+- (void)drawnFromY:(double)y { _drawnFrom = YES; _drawnContentY = y; }
 - (BOOL)takeMovedSinceDrawn {
-    BOOL moved = _drawn && (fabs(_offsetX - _drawnX) > 0.5 || fabs(_offsetY - _drawnY) > 0.5);
+    BOOL moved = _drawn && (fabs(_offsetX - _drawnX) > 0.5 || fabs(_offsetY - _drawnY) > 0.5 ||
+                            (_drawnFrom && fabs(_contentY - _drawnContentY) > 0.5));
     _drawn = NO;
+    _drawnFrom = NO;
     return moved;
 }
 /// Whether AppKit animates the list by a page, for the keys or a click beside the scroll bar's knob. Put elsewhere before
