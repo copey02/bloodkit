@@ -1,0 +1,171 @@
+namespace glasscontrols
+
+priv fn Control.meter_face(mut c: Control, mut f: Frame, s: Style, ink: u32, ms: f32, snap: bool) {
+    let b = c.box
+    let v = c.slider.preview.low
+    let symbol = if c.field.id == "light" {
+        if v < 40.0 { "sun.min" } else { "sun.max" }
+    } else if v == 0.0 { "speaker.slash" } else if v < 34.0 { "speaker.wave.1" }
+        else if v < 67.0 { "speaker.wave.2" } else { "speaker.wave.3" }
+    f.icon(symbol, b.x + 23.0, center(b).y, 19.0, 1.0, ink)
+    let m = slider.frame(mut c.motion, c.slider, c.rail, s.lumen(), ms, snap)
+    if m.moving { f.moving = true }
+    let t = m.low
+    let r = c.track(false)
+    let width = std.num.min(t.w, 2.0 * (c.rail.inset + 6.0))
+    let reach = (r.w - width) * 0.5 + 6.0
+    let x = std.num.clamp(t.x - r.w * 0.5, -reach, reach)
+    f.lenses.push(Lens { id: c.field.id.clone(), kind: "rail", box: r, lift: t.lift,
+        center: x, thumb_w: width, thumb_h: t.h, run: c.rail.travel * 0.5, thickness: m.thickness })
+}
+
+fn track(index: u32) -> (str, str) {
+    match index { 0u32 => ("Solstice", "Aster"), 1u32 => ("Lagoon", "Inlet"), _ => ("Violet", "Mira") }
+}
+
+priv fn Frame.album(mut f: Frame, tile: contextmenu.Box, index: u32, shift: f32, alpha: f32, ink: u32) {
+    let room = tile.h - 44.0
+    let side = std.num.min(54.0f32, room - 14.0)
+    let x = tile.x + 11.0 + shift
+    let y = tile.y + (room - side) * 0.5
+    let base = match index { 0u32 => 0x242052u32, 1u32 => 0x063D48u32, _ => 0x682342u32 }
+    let sun = match index { 0u32 => 0xFF794Au32, 1u32 => 0x67E5AEu32, _ => 0xF4B9FFu32 }
+    // A miniature screen print for each local track.
+    f.fill(rect(x, y, side, side), 8.0, base, alpha)
+    let d = side * 0.64
+    f.fill(rect(x + side * 0.18, y + side * 0.13, d, d), d * 0.5, sun, alpha)
+    for i in 0u32..5u32 {
+        let n = i.to_f32()
+        f.fill(rect(x + side * 0.12, y + side * (0.49 + n * 0.072), side * 0.76, side * 0.04), 0.5, base, alpha)
+    }
+    f.fill(rect(x + side * 0.26, y + side * 0.81, side * 0.48, side * 0.026), 0.5, sun, alpha)
+    let (title, artist) = track(index)
+    let left = x + side + 8.0
+    let w = tile.right() + shift - left - 6.0
+    let cy = tile.y + room * 0.5
+    let font = std.num.min(16.0f32 * f.layout.scale, std.num.min(w / 4.35, room * 0.32))
+    f.label(title, rect(left, cy - font * 1.34, w, font * 1.34), font, 660u32, "left", alpha, ink)
+    f.label(artist, rect(left, cy, w, font * 1.34), font * 0.88, 490u32, "left", alpha, ink)
+}
+
+/// Two faces share one place. The first leaves before the second arrives.
+fn trade(t: f32, second: bool) -> f32 { limit(if second { t * 2.0 - 1.0 } else { 1.0 - t * 2.0 }, 0.0, 1.0) }
+
+/// Brightness answers the pointer on the same frame, also under Reduce Motion.
+fn Kit.glow(k: Kit, i: u64) -> f32 {
+    let id = k.controls[i].field.id
+    if k.target(id) is .None { return 0.0 }
+    if k.held == id { if k.inside { 0.18 } else { 0.0 } } else if k.held == "" && k.hover == id { 0.08 } else { 0.0 }
+}
+
+/// Symbols without a caption get a name. The first waits half a second. Its neighbors follow at once.
+fn Kit.name(mut k: Kit, mut f: Frame, ms: f32, snap: bool) {
+    let aim = if k.keyed { k.focus.clone() } else if k.held == "" && k.hover != k.hush { k.hover.clone() } else { "" }
+    let named = false
+    if k.target(aim) is .Some(t) { let i = t.index; named = i < 4u64 || i == 9u64 || i == 10u64 || (i > 14u64 && i < 18u64) }
+    if !named { aim = "" }
+    if aim != k.aim { k.aim = aim.clone(); k.wait = 0.0 }
+    if k.hover != k.hush && k.held == "" { k.hush = "" }
+    if k.tip != "" && k.tip != aim { k.tip = ""; k.warm = 300.0 }
+    if aim == "" {
+        k.warm = std.num.max(0.0f32, k.warm - ms)
+        if k.warm > 0.0 { f.moving = true }
+        return
+    }
+    if k.tip == "" {
+        if k.keyed || k.warm > 0.0 { k.tip = aim.clone(); k.veil = Spring { value: 1.0 } }
+        else if k.wait >= 500.0 { k.tip = aim.clone(); k.veil = Spring {} }
+        else { k.wait += ms; f.moving = true; return }
+    }
+    if k.veil.follow(1.0, ms * 0.001, if snap { 0.0 } else { 130.0 }) { f.moving = true }
+    let .Some(t) = k.target(aim) else { return }
+    let size = 13.0 * f.layout.scale
+    let w = t.label.len().to_f32() * size * 0.58 + 22.0
+    let h = size + 13.0
+    let lane = f.layout.lane
+    let x = std.num.clamp(center(t.box).x - w * 0.5, lane.x + 4.0, std.num.max(lane.x + 4.0, lane.right() - w - 4.0))
+    // It sits over the gap between rows, or on the panel's top edge, and leaves the symbols clear.
+    let gap = k.controls[7].box.y - k.controls[2].box.bottom()
+    let y = (if t.index < 2u64 { t.box.y - 6.0 } else { t.box.bottom() + gap * 0.5 }) - h * 0.5
+    let b = rect(x, std.num.max(y, lane.y + 1.0), w, h)
+    f.fill(b, h * 0.5, 0x0B1526u32, k.veil.value)
+    f.label(t.label, b, size, 590u32, "center", k.veil.value)
+}
+
+fn Kit.bento(mut k: Kit, mut f: Frame, ms: f32, still: bool) {
+    let snap = still || k.instant
+    k.instant = false
+    let s = k.applied
+    let dt = ms * 0.001
+    let pace = if snap { 0.0f32 } else { s.response }
+    let ink = if s.light { 0x07182Du32 } else { 0xFFFFFFu32 }
+    let a = k.controls[0].box
+    let music = k.controls[4].box
+    let player = rect(music.x, a.y, a.w * 2.0, a.h * 2.0)
+    let radius = std.num.min(26.0f32, a.h * 0.49)
+    if k.turn.follow(if k.picker { 1.0 } else { 0.0 }, dt, pace) { f.moving = true }
+    if k.spin.follow(k.disc.to_f32(), dt, pace) { f.moving = true }
+    let turn = k.turn.value
+    f.cell("network", rect(a.x, a.y, a.w * 2.0, a.h * 2.0), radius, 0.0, 1.0)
+    f.cell("player", player, radius, 0.0, 1.0)
+    // Tracks pass through one place, so skipping twice or back never restarts.
+    let near = k.spin.value.round()
+    let off = near - k.spin.value
+    f.album(player, (((near.to_i32() % 3i32) + 3i32) % 3i32).to_u32(), off * 16.0, 1.0 - off.abs() * 2.0, ink)
+    for i in 0..k.controls.len() {
+        let c = center(k.controls[i].box)
+        let b = k.controls[i].box
+        let glow = k.glow(i)
+        let on = k.controls[i].field.kind == "toggle" && k.controls[i].field.value > 0.0
+        if k.controls[i].fill.follow(if on { 1.0 } else { 0.0 }, dt, pace) { f.moving = true }
+        if k.controls[i].press.follow(if glow > 0.1 { 1.0 } else { 0.0 }, dt, pace * 0.6) { f.moving = true }
+        let amount = limit(k.controls[i].fill.value, 0.0, 1.0)
+        let press = limit(k.controls[i].press.value, 0.0, 1.0)
+        // The quick tiles and the Focus modes trade places.
+        let show = if i >= 15u64 { trade(turn, true) } else if i >= 7u64 && i < 11u64 { trade(turn, false) } else { 1.0f32 }
+        let color = if amount > 0.5 && i != 5u64 && i != 13u64 { 0xFFFFFFu32 } else { ink }
+        let shade = if amount > 0.5 && i != 13u64 { 0x000000u32 } else { ink }
+        let symbol = k.controls[i].field.symbol.clone()
+        if i == 5u64 && on { symbol = "pause.fill" }
+        let size = 20.0 * (1.0 - press * 0.08)
+        if i < 4u64 {
+            let d = std.num.min(59.0f32, std.num.min(b.w, b.h) - 8.0)
+            let circle = rect(c.x - d * 0.5, c.y - d * 0.5, d, d)
+            f.fill(circle, d * 0.5, ink, 0.115 * (1.0 - amount))
+            f.fill(circle, d * 0.5, if i == 3u64 { 0x0E7D54u32 } else { 0x0B6BDBu32 }, amount)
+            f.fill(circle, d * 0.5, shade, glow)
+            f.icon(symbol, c.x, c.y, size, 1.0, color)
+        } else if i < 7u64 || i == 8u64 {
+            let d = 40.0f32
+            f.fill(rect(c.x - d * 0.5, c.y - d * 0.5, d, d), d * 0.5,
+                if i == 8u64 && k.controls[7].fill.value > 0.5 { 0x000000u32 } else { ink }, glow)
+            let tint = if i == 8u64 && k.controls[7].fill.value > 0.5 { 0xFFFFFFu32 } else { ink }
+            f.icon(symbol, c.x, c.y, if i == 8u64 { size - 7.0 } else if i == 5u64 { size + 3.0 } else { size - 2.0 }, show, tint)
+        } else {
+            let tile = if i == 7u64 { rect(b.x, b.y, b.w + 44.0, b.h) } else { b }
+            let r = std.num.min(tile.w, tile.h) * 0.5
+            // Two of the tiles stay put while what is on them changes.
+            if i == 9u64 || i == 10u64 {
+                f.cell("tile-${i}", tile, r, 0.5 * std.num.max(press, limit(k.controls[i + 8u64].press.value, 0.0, 1.0)), 1.0)
+            } else if i < 17u64 && show > 0.0 { f.cell("tile-${i}", tile, r, press * 0.5, show) }
+            if i != 13u64 { f.fill(tile, r, if i == 7u64 || i >= 15u64 { 0x6944D9u32 } else { 0x0B6BDBu32 }, amount * show) }
+            f.fill(tile, r, shade, glow * show)
+            if i == 11u64 || i == 12u64 {
+                k.controls[i].meter_face(mut f, s, ink, ms, snap)
+            } else if i == 7u64 || i == 13u64 || i == 14u64 {
+                let text = if i == 7u64 {
+                    if !on { "Focus" } else { match k.focus_mode { 1u32 => "Work", 2u32 => "Sleep", _ => "DND" } }
+                } else if i == 13u64 { if s.light { "Light" } else { "Dark" } } else { k.clarity_name() }
+                if i == 7u64 { symbol = k.controls[15u64 + k.focus_mode.to_u64()].field.symbol.clone() }
+                f.icon(symbol, b.x + 23.0, c.y, size - 1.0, show, color)
+                let w = b.w - 43.0
+                let font = std.num.min(15.0f32 * f.layout.scale, w / (if i == 14u64 { 6.1 } else { 3.05 }))
+                if show > 0.0 { f.label(text, rect(b.x + 40.0, b.y, w, b.h), font, 590u32, "left", show, color) }
+            } else { f.icon(symbol, c.x, c.y, size, show, color) }
+        }
+        if k.keyed && k.focus == k.controls[i].field.id {
+            f.ink.push(Ink { kind: "focus", box: inset(b, 2.0, 2.0), size: std.num.min(b.h, b.w) * 0.4 })
+        }
+    }
+    k.name(mut f, ms, still)
+}
