@@ -1,0 +1,75 @@
+namespace loom
+
+fn shortcuts(mut app: bloodkit.App<Msg>) {
+    app.shortcut("o", bloodkit.MOD_CMD, "Choose a photo…", .Choose)
+    app.shortcut_when_not_typing("c", bloodkit.MOD_CMD, "Copy Name", .CopyName)
+    app.shortcut_when_not_typing("s", bloodkit.MOD_SHIFT | bloodkit.MOD_CMD, "Save As…", .Preview("save"))
+    app.shortcut_when_not_typing("i", bloodkit.MOD_ALT | bloodkit.MOD_CMD, "Get Info", .Preview("info"))
+    if !app.is_ios() { return }
+    app.shortcut_when_not_typing("f", 0u32, "Toggle Favorite", .Key("f"))
+    for key in ["up", "down", "left", "right", "home", "end", "escape", "space", "1", "2"] {
+        app.shortcut_when_not_typing(key, 0u32, "Menu ${key}", .Key(key.clone()))
+    }
+    app.shortcut_when_not_typing("return", 0u32, "Select action", .Key("enter"))
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    let now = app.now()
+    let env = app.menu_environment()
+    let was_open = win.menu.opened
+    app.title("Loom")
+    app.on_background(.Menu(.Blur))
+    app.on_file_drop { path => .Image(path.clone()) }
+    if app.files_opened("image") is .Some(paths) && paths.len() > 0u64 { app.emit(.Image(paths[0].clone())) }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Image(path.clone())) }
+    if !win.settings && !env.hidden {
+        shortcuts(mut app)
+        let events = app.take_menu_events()
+        for e in events.view_of() { app.emit(.Menu(e)) }
+    }
+    app.page("photo", if touch { "" } else { "Loom" }) { p =>
+        p.toolbar_menu("images", "Photograph", "photo.badge.plus") { m =>
+            if touch { m.option_ex("Photo Library…", "photo.on.rectangle", false, false, false, .Photo) }
+            m.option_ex("Choose a file…", "folder", false, false, false, .Choose)
+            if win.path != "" { m.option_ex("Restore Headlands", "arrow.uturn.backward", false, false, false, .Restore) }
+        }
+        p.toolbar_button("open", "Show context menu", "ellipsis.circle", .Plain, .Show(false))
+        p.toolbar_button("settings", "Appearance & Physics", "slider.horizontal.3", .Plain, .Settings)
+        p.canvas("print", 0.0, "Photo actions") { cv =>
+            let panel = win.present(env, cv.width, cv.height, now)
+            cv.image(if win.path == "" { data.print } else { win.path }, 0.0, 0.0, cv.width, cv.height, 0.0)
+            cv.context_menu("actions", move panel) { event => .Menu(event) }
+        }
+    }
+    if touch && !was_open && win.menu.opened && win.menu.held() { app.emit(.Opened) }
+    if win.settings {
+        app.sheet("style", "Appearance & Physics") { sh =>
+            if touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.switch("icons", "Icons", mut win.style.icons)
+                    s.picker("material", "Material", mut win.finish, ["Clear", "Regular", "Tinted"])
+                    s.picker("appearance", "Appearance", mut win.appearance, ["System", "Light", "Dark"])
+                    s.color_picker("accent", "Accent", mut win.accent)
+                }
+                f.section("") { s =>
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Blur", mut win.style.blur, 0.0, 28.0)
+                    s.slider("refraction", "Refraction", mut win.style.refraction, 0.0, 1.0)
+                    s.slider("liquid", "Liquid", mut win.style.liquid, 0.0, 1.0)
+                    s.slider("width", "Width", mut win.style.width, 198.0, 356.0)
+                    s.slider("radius", "Corners", mut win.style.radius, 0.0, 44.0)
+                    s.slider("row", "Row height", mut win.style.row, 32.0, 54.0)
+                    s.picker("playback", "Playback", mut win.playback, ["1×", "½×", "¼×"])
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood initializer", .Copy)
+                    s.button("reset", "Reset style", .Reset)
+                }
+            }
+        }
+    }
+}

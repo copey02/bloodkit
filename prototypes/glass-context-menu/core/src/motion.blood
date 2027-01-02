@@ -1,0 +1,62 @@
+namespace loomkit
+
+@derive(Copy, Eq)
+struct Spring { value: f32 = 0.0, speed: f32 = 0.0 }
+
+// Bound the integration step so a delayed frame cannot fling the menu.
+// A new target retains the current velocity, even mid-dismissal. Critically
+// damped: nobody threw the menu, so it never bounces.
+fn Spring.follow(mut s: Spring, target: f32, dt: f32, snap: bool, rate: f32) -> bool {
+    if !snap {
+        let rest = std.num.min(0.4f32, dt)
+        while rest > 0.0 {
+            let t = std.num.min(rest, 1.0f32 / 240.0)
+            let force = rate * (target - s.value) - 2.0 * s.speed
+            s.speed = s.speed + t * rate * force
+            s.value = s.value + t * s.speed
+            rest = rest - t
+        }
+        if (s.value - target).abs() > 0.001 || s.speed.abs() > 0.03 { return true }
+    }
+    s = Spring { value: target }
+    false
+}
+
+@derive(Copy, Eq)
+struct Motion {
+    face: Spring = Spring {}
+    child: Spring = Spring { value: 1.0 }
+}
+
+@derive(std.Json, Eq)
+pub struct Frame {
+    pub layout: Layout
+    pub opened: bool
+    pub moving: bool
+    pub held: bool
+    pub typing: bool
+    pub progress: f32
+}
+
+/// Only visual time is scaled. Long press, hover intent and typeahead keep
+/// their wall-clock thresholds under reduced motion and slow playback.
+pub fn Menu.frame(mut m: Menu, v: View, ms: f32 = 0.0, reduced: bool = false, speed: f32 = 1.0) -> Frame {
+    let elapsed = cap(ms, 0.0, 0.0, 10000.0)
+    m.timer(v, elapsed)
+    let dt = elapsed * 0.001 * cap(speed, 1.0, 0.1, 2.0)
+    let opening = m.opened
+    let moving = m.motion.face.follow(if opening { 1.0 } else { 0.0 }, dt, reduced,
+        if opening { 27.0 } else { 44.0 })
+    if m.motion.child.follow(1.0, dt, reduced, 33.0) { moving = true }
+    if !opening && m.motion.face.value <= 0.0 { m.path.clear() }
+    let l = m.measure(v)
+    let side = l.sub.body.w > 0.0
+    // The highlight is under the pointer on the next frame. Easing it would trail one row behind.
+    l.main.pill = l.main.active_y()
+    l.main.highlight = if l.main.pill >= 0.0 { 1.0 } else { 0.0 }
+    l.sub.pill = l.sub.active_y()
+    l.sub.highlight = if l.sub.pill >= 0.0 { 1.0 } else { 0.0 }
+    if side { l.sub.progress = m.motion.child.value } else { l.main.progress = m.motion.child.value }
+    if m.pointer.waiting || m.hover >= 0i32 || m.grace > 0.0 || m.typing > 0.0 { moving = true }
+    Frame { layout: move l, opened: m.opened, moving, held: m.held(), typing: m.typing(), progress: m.motion.face.value }
+}

@@ -1,0 +1,179 @@
+namespace loomkit
+
+@derive(Copy, Eq)
+pub enum Phase { Context, Hold, Down, Move, Hover, Up, Cancel }
+
+@derive(Copy, Eq)
+struct Pointer {
+    down: bool = false
+    waiting: bool = false
+    opening: bool = false
+    outside: bool = false
+    traveled: bool = false
+    start: Point = Point {}
+    last: Point = Point {}
+    age: f32 = 0.0
+}
+
+pub fn Menu.held(m: Menu) -> bool { m.pointer.down }
+pub fn Menu.typing(m: Menu) -> bool { m.typing > 0.0 }
+
+fn Panel.can_enter(p: Panel, i: i32) -> bool {
+    for row in p.rows.view_of() {
+        if row.index == i { return !row.item.disabled && row.item.child != "" }
+    }
+    false
+}
+
+pub fn Menu.pick(mut m: Menu, p: Panel, index: i32, keyboard: bool = false) -> str {
+    let depth = p.depth.to_u64()
+    if !m.opened || depth >= m.depth() || index == -1i32 { return "" }
+    if m.pages[m.path[depth].page].id != p.page { return "" }
+    let found = for row in p.rows.view_of() {
+        if row.index == index && !row.item.disabled { break true }
+    } else { false }
+    if !found { return "" }
+    while m.depth() > depth + 1u64 { m.back() }
+    if index == BACK { m.back(); return "" }
+    if index == EARLIER || index == MORE {
+        let start = p.start.to_u64()
+        let target = if index == EARLIER && start > 0u64 { start - 1u64 } else { start + p.count.to_u64() }
+        if target < m.pages[m.path[depth].page].items.len() {
+            m.path[depth].first = target
+            m.highlight(-1i32)
+        }
+        return ""
+    }
+    m.visit(index, if keyboard { .Activate } else { .Click })
+}
+
+/// Project the last segment onto the near edge of the child. A near-vertical
+/// movement through the parent takes effect immediately, including reversal.
+priv fn toward(prev: Point, pt: Point, target: Box) -> bool {
+    let edge = if target.x > prev.x { target.x } else { target.right() }
+    let dx = pt.x - prev.x
+    let dy = pt.y - prev.y
+    if dx.abs() < 0.1 || (edge - prev.x) * dx <= 0.0 { return false }
+    let projected = prev.y + dy * (edge - prev.x) / dx
+    let allowance = 6.0 + (edge - prev.x).abs() * 0.268
+    projected >= target.y - allowance && projected <= target.bottom() + allowance
+}
+
+priv fn Menu.track(mut m: Menu, l: Layout, pt: Point, previous: Point, hover: bool) {
+    if !m.opened { return }
+    m.grace = 0.0
+    if l.sub.body.contains(pt) {
+        m.path[l.sub.depth.to_u64()].first = l.sub.start.to_u64()
+        m.highlight(l.sub.hit(pt))
+        return
+    }
+    let i = l.main.hit(pt)
+    if l.sub.body.w > 0.0 {
+        if !l.main.body.contains(pt) || i == l.main.active { return }
+        if hover && toward(previous, pt, l.sub.body) {
+            // Allow a diagonal crossing, but follow a pointer that comes to
+            // rest on an adjacent action without needing another move.
+            m.grace = 220.0
+            return
+        }
+        m.back()
+    }
+    m.path[l.main.depth.to_u64()].first = l.main.start.to_u64()
+    m.highlight(i)
+    if hover && l.main.cascade && i >= 0i32 && l.main.can_enter(i) && m.hover != i {
+        m.hover = i
+        m.delay = 100.0
+    }
+}
+
+fn Menu.timer(mut m: Menu, v: View, elapsed: f32) {
+    m.typing = std.num.max(0.0f32, m.typing - elapsed)
+    if m.pointer.down {
+        m.pointer.age = m.pointer.age + elapsed
+        if m.pointer.waiting && m.pointer.age >= 500.0 {
+            let pt = m.pointer.start
+            if m.show(pt) { m.pointer = Pointer { down: true, opening: true, start: pt, last: pt } }
+        }
+    }
+    if m.hover >= 0i32 {
+        m.delay = m.delay - elapsed
+        if m.delay <= 0.0 {
+            let i = m.hover
+            m.clear_hover()
+            let _ = m.visit(i, .Hover)
+        }
+    }
+    if m.grace > 0.0 {
+        m.grace = m.grace - elapsed
+        if m.grace <= 0.0 {
+            let pt = m.pointer.last
+            m.track(m.measure(v), pt, pt, true)
+        }
+    }
+}
+
+/// The press that opened the menu stays down. Dragging on to an action and
+/// letting go picks it. Letting go where it started leaves the menu open.
+pub fn Menu.grab(mut m: Menu, pt: Point) {
+    if m.opened && pt.valid() { m.pointer = Pointer { down: true, opening: true, start: pt, last: pt } }
+}
+
+pub fn Menu.point(mut m: Menu, v: View, phase: Phase, pt: Point) -> str {
+    if phase is .Cancel || !pt.valid() {
+        let was_opening = m.pointer.opening
+        m.reset_input()
+        if was_opening { m.dismiss() }
+        return ""
+    }
+    if phase is .Context {
+        if m.show(pt) { m.pointer = Pointer { down: true, opening: true, start: pt, last: pt } }
+        return ""
+    }
+    if phase is .Hold && !m.opened {
+        m.pointer = Pointer { down: true, waiting: true, start: pt, last: pt }
+        return ""
+    }
+    if !m.opened && !m.pointer.waiting { return "" }
+    let previous = m.pointer.last
+    m.pointer.last = pt
+    if phase is .Down || phase is .Hold {
+        m.reset_input()
+        let l = m.measure(v)
+        let outside = !l.main.body.contains(pt) && !l.sub.body.contains(pt)
+        m.pointer = Pointer { down: true, start: pt, last: pt, outside }
+        if outside {
+            if !v.touch { m.dismiss() }
+        } else { m.track(l, pt, pt, false) }
+        return ""
+    }
+    if phase is .Hover && !m.pointer.down {
+        if !v.touch && previous != pt { m.track(m.measure(v), pt, previous, true) }
+        return ""
+    }
+    if !m.pointer.down { return "" }
+    let dx = pt.x - m.pointer.start.x
+    let dy = pt.y - m.pointer.start.y
+    if dx * dx + dy * dy > 100.0 { m.pointer.traveled = true }
+    if m.pointer.waiting {
+        if m.pointer.traveled || phase is .Up { m.reset_input() }
+        return ""
+    }
+    let drag = m.pointer
+    if phase is .Up {
+        m.pointer = Pointer { last: pt }
+        m.clear_hover()
+        if drag.outside {
+            if !drag.traveled { m.dismiss() }
+            return ""
+        }
+        // A plain context click or stationary long press only opens the menu.
+        if drag.opening && !drag.traveled { return "" }
+        let l = m.measure(v)
+        if l.sub.body.contains(pt) { return m.pick(l.sub, l.sub.hit(pt)) }
+        if l.main.body.contains(pt) { return m.pick(l.main, l.main.hit(pt)) }
+        if drag.opening && drag.traveled { m.dismiss() }
+    } else if !drag.outside && (!drag.opening || drag.traveled) {
+        m.track(m.measure(v), pt, previous, !v.touch)
+    }
+    ""
+}
