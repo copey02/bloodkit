@@ -1,0 +1,217 @@
+namespace vesperkit
+
+@derive(Copy, Eq)
+struct Spring { x: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Fade the backdrop without waiting for the sheet to come to rest.
+fn Spring.step(mut s: Spring, to: f32, dt: f32, rate: f32, snap: bool) -> bool {
+    if !snap {
+        let d = s.x - to
+        let v = s.speed + rate * d
+        let decay = (-rate * dt).exp()
+        s.x = to + (d + v * dt) * decay
+        s.speed = (s.speed - rate * v * dt) * decay
+        if (s.x - to).abs() > 0.0007 || s.speed.abs() > 0.025 { return true }
+    }
+    s = Spring { x: to }
+    false
+}
+
+fn Control.cancel(mut c: Control) {
+    c.press = .None
+    c.panel.cancel()
+    c.hover = ""
+}
+
+fn Control.expand(mut c: Control, full: bool) {
+    c.reveal_details = full && !c.expanded
+    c.expanded = full && c.model.sheet.details.len() > 0u64
+    c.page = 0u64
+    let _ = c.panel.show(if c.expanded { .Full } else { .Medium })
+}
+
+fn Control.present(mut c: Control, next: str) {
+    if next == c.mode { return }
+    c.cancel()
+    let old = c.mode.clone()
+    c.mode = next.clone()
+    c.frame_state.targets.clear()
+    c.exiting = ""
+    c.push = Spring {}
+    if next == "closed" {
+        c.exiting = old.clone()
+        let _ = c.panel.show(.Closed)
+        c.focus = if old == "popover" { "inspect" } else { "open" }
+    } else if next == "popover" {
+        c.focus = "close"
+    } else if next == "sheet" {
+        if old == "alert" {
+            c.focus = "remove"
+            c.transition = Spring { x: 0.53 }
+        } else {
+            c.original = .Some(c.model.sheet.clone())
+            c.expand(false)
+            c.focus = "submit"
+        }
+    } else {
+        c.return_sheet = old == "sheet"
+        c.focus = "primary"
+        if c.return_sheet { c.transition = Spring { x: 0.52 } }
+    }
+}
+
+fn Control.dismiss(mut c: Control) -> str {
+    if c.mode == "alert" {
+        c.present(if c.return_sheet { "sheet" } else { "closed" })
+        return "cancel"
+    }
+    if c.mode == "popover" { c.present("closed"); return "dismiss" }
+    if c.mode == "sheet" {
+        if c.dirty {
+            c.snap = false
+            c.transition = Spring { x: 0.72 }
+            let _ = c.panel.show(if c.expanded { .Full } else { .Medium })
+            c.focus = "cancel"
+            return "unsaved"
+        }
+        c.present("closed")
+        return "dismiss"
+    }
+    ""
+}
+
+/// Reserve a compact stop with space for the header and actions.
+/// The panel is measured in the safe pane so it never needs display pixels.
+fn Control.animate(mut c: Control, mut f: Frame, ms: f32, snap: bool) {
+    let lane = f.layout.pane
+    let l = f.layout.clone()
+    let scale = c.style.resolved()
+    let open = c.mode != "closed"
+    let duration = clamp(ms, 0.0, 700.0)
+    let sheet = f.modal == "sheet"
+    // Leaving is quicker than arriving.
+    let rate = 10.24 / scale.response * if open { 1.0 } else { 1.5 }
+    f.moving = c.transition.step(if open { 1.0 } else { 0.0 }, duration * 0.001, rate, snap)
+    let amount = clamp(c.transition.x, 0.0, 1.0)
+    c.panel.style = floatpanel.Style { presentation: .Drawer, inset: 0.0, drawer_width: scale.width,
+        radius: high(0.0, scale.radius - 4.0), liquid: 0.75 }
+    c.panel.advance(floatpanel.View { width: lane.w, height: lane.h, compact: true },
+        floatpanel.Box {}, floatpanel.Heights { peek: l.compact(), medium: l.medium, full: l.large }, if snap { 1000.0 } else { duration * 0.32 / scale.response })
+    let body = l.body
+    f.opacity = amount
+    if sheet && l.drawer {
+        let v = c.panel.frame
+        body.y = lane.y + v.body.y
+        body.h = v.body.h
+        f.dragging = c.panel.dragging
+        f.moving = f.moving || c.panel.moving
+        f.tension = v.tension
+        // A sheet slides away whole. It only thins under a finger that is
+        // pulling it below the compact stop.
+        if c.panel.dragging { c.fade = Spring { x: v.opacity } }
+        else { f.moving = c.fade.step(1.0, duration * 0.001, rate, snap) || f.moving }
+        f.opacity = clamp(c.fade.x, 0.0, 1.0)
+        // Out of sight is done. The spring has nothing left to show.
+        if !open && (snap || body.y >= lane.bottom() - 0.5) { f.moving = false }
+        let grip = low(106.0, high(44.0, body.w - 208.0))
+        f.layout.grip = rect(cx(body) - grip * 0.5, body.y, grip, 44.0)
+    } else if f.modal != "" {
+        // A popover grows out of its anchor. A dialog belongs to the whole
+        // pane, so it grows from its own center.
+        let popover = f.modal == "popover"
+        f.zoom = 1.0 - (1.0 - amount) * if popover { 0.06 } else { 0.04 }
+        f.origin = if popover { contextmenu.Point { x: clamp(c.anchor.x, body.x, body.right()), y: clamp(c.anchor.y, body.y, body.bottom()) } }
+            else { contextmenu.Point { x: cx(body), y: cy(body) } }
+        f.tension = 0.35 * (1.0 - amount)
+    }
+    f.shade = 0.0
+    f.layout.body = body
+}
+
+priv fn Frame.hit_test(f: Frame, p: contextmenu.Point) -> str {
+    for t in f.targets.view_of() { if t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+/// The speed at release. A pointer that rested before lifting placed the
+/// sheet and did not throw it.
+fn Press.follow(mut p: Press, y: f32, time: f64) {
+    let dt = (time - p.time).to_f32()
+    if dt <= 0.0 { p.last = y; return }
+    if dt > 0.09 { p.speed = 0.0 }
+    else if y != p.last || dt >= 0.024 {
+        let v = clamp((y - p.last) / dt, -4000.0, 4000.0)
+        p.speed = p.speed + (v - p.speed) * (1.0 - (-dt / 0.023).exp())
+    }
+    p.last = y
+    p.time = time
+    p.lowest = high(p.lowest, y)
+}
+
+/// Where a released sheet belongs. It closes on a throw of 500 points a
+/// second or once a quarter of its compact height is gone. Pulling back 10
+/// points means the person changed their mind.
+fn Press.landing(p: Press, l: Layout, near: floatpanel.Detent) -> floatpanel.Detent {
+    let drop = p.last - p.start.y
+    let extent = p.extent - drop
+    if drop > 0.0 && p.lowest - p.last >= 10.0 && p.speed > -500.0 { return p.from }
+    if drop > 10.0 && p.speed >= 500.0 {
+        return if p.from is .Full && extent > l.medium { .Medium } else { .Closed }
+    }
+    if extent < l.compact() * 0.75 { return .Closed }
+    if near is .Closed { .Peek } else { near }
+}
+
+fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f64) -> str {
+    if phase is .Cancel || !at.valid() || !std.f64.is_finite(time) { c.cancel(); return "" }
+    let key = c.frame_state.hit_test(at)
+    if phase is .Hover {
+        if c.press is .None { c.hover = key.clone() }
+        return ""
+    }
+    let l = c.frame_state.layout
+    let y = at.y - l.pane.y
+    if phase is .Down {
+        let hover = c.hover.clone()
+        c.cancel()
+        c.hover = move hover
+        c.keyboard = false
+        let outside = !l.body.contains(at)
+        let drag = c.mode == "sheet" && l.drawer && !outside && (key == "" || key == "grip")
+        if drag { let _ = c.panel.input(.Down, y, time * 1000.0) }
+        c.press = .Some(Press { key: move key, start: at, outside, track: drag && c.panel.held, from: c.panel.detent,
+            extent: l.pane.bottom() - l.body.y, lowest: at.y, last: at.y, time })
+        return ""
+    }
+    let .Some(p) = c.press.take() else { return "" }
+    let dx = (p.start.x - at.x).abs()
+    let dy = (p.start.y - at.y).abs()
+    if dx > 7.0 || dy >= 4.0 { p.moved = true }
+    if p.track && dx > 8.0 && dx > dy && !c.panel.dragging {
+        c.panel.cancel()
+        p.track = false
+        p.key = ""
+    }
+    p.follow(at.y, time)
+    p.over = p.key != "" && p.key == key
+    if phase is .Move {
+        if p.track { let _ = c.panel.input(.Move, y, time * 1000.0) }
+        if c.hover != key { c.hover = "" }
+        c.press = .Some(move p)
+        return ""
+    }
+    if p.track {
+        if !c.panel.dragging && dy < 4.0 { c.panel.cancel() }
+        else {
+            let _ = c.panel.input(.Up, y, time * 1000.0)
+            let _ = c.panel.show(p.landing(l, c.panel.detent))
+            if c.panel.detent is .Closed { return c.dismiss() }
+            if c.panel.detent is .Peek { c.expanded = false; c.page = 0u64 }
+            else { c.expand(c.panel.detent is .Full) }
+            return "detent"
+        }
+    }
+    if p.key != "" { return if p.over { c.activate(key) } else { "" } }
+    if p.outside && !p.moved && !l.body.contains(at) && (c.mode == "sheet" || c.mode == "popover") { return c.dismiss() }
+    ""
+}

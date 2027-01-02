@@ -1,0 +1,229 @@
+namespace vesperkit
+
+@derive(Eq, std.Json)
+pub struct Target {
+    pub id: str
+    pub box: contextmenu.Box
+    pub label: str
+    pub role: str = "button"
+    pub value: str = ""
+    pub selected: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Lens {
+    pub id: str
+    pub box: contextmenu.Box
+    pub radius: f32
+    pub material: str = "panel"
+    pub tension: f32 = 0.0
+}
+
+/// Coordinates, truncation limits and the symbol vocabulary are shared.
+/// Hosts supply their own glyphs, system fonts and accessibility nodes.
+@derive(Eq, std.Json)
+pub struct Ink {
+    pub kind: str
+    pub box: contextmenu.Box
+    pub text: str = ""
+    pub size: f32 = 0.0
+    pub weight: u32 = 500u32
+    pub align: str = "left"
+    pub color: u32 = 0xFFFFFFu32
+    pub alpha: f32 = 1.0
+}
+
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout = Layout {}
+    pub lenses: Vec<Lens> = Vec.new()
+    pub ink: Vec<Ink> = Vec.new()
+    pub targets: Vec<Target> = Vec.new()
+    pub title: str = ""
+    pub description: str = ""
+    pub modal: str = ""
+    pub focus: str = ""
+    pub expanded: bool = false
+    pub moving: bool = false
+    pub dragging: bool = false
+    pub shade: f32 = 0.0
+    pub opacity: f32 = 1.0
+    pub tension: f32 = 0.0
+    pub pressed: str = ""
+    /// The control under the press and how far it has sunk, from 0 to 1.
+    pub down: str = ""
+    pub push: f32 = 0.0
+    /// A surface on its way in or out, scaled about the point it came from.
+    /// Layout and targets already hold its final place.
+    pub zoom: f32 = 1.0
+    pub origin: contextmenu.Point = contextmenu.Point {}
+    pub hover: str = ""
+}
+
+fn Frame.describe(mut f: Frame, detail: str) {
+    if f.description != "" { f.description.push(". ") }
+    f.description.push(detail)
+}
+
+fn Frame.text(mut f: Frame, value: str, x: f32, cy: f32, width: f32, font: f32,
+    weight: u32, alpha: f32 = 1.0, align: str = "left") {
+    if width <= 0.0 || value == "" { return }
+    f.ink.push(Ink { kind: "text", text: value.clone(), box: rect(x, cy - font, width, 2.0 * font),
+        size: font, weight, align: align.clone(), alpha })
+}
+
+fn Frame.icon(mut f: Frame, name: str, cx: f32, cy: f32, size: f32 = 18.0, alpha: f32 = 1.0,
+    color: u32 = 0xFFFFFFu32) {
+    if name == "" { return }
+    f.ink.push(Ink { kind: "icon", text: name.clone(), box: rect(cx - size * 0.5, cy - size * 0.5, size, size),
+        color, size, alpha })
+}
+
+fn Frame.fill(mut f: Frame, b: contextmenu.Box, radius: f32, alpha: f32, color: u32 = 0xFFFFFFu32) {
+    f.ink.push(Ink { kind: "fill", box: b, size: radius, alpha, color })
+}
+
+fn Frame.plate(mut f: Frame, id: str, b: contextmenu.Box, radius: f32, material: str = "panel", tension: f32 = 0.0) {
+    if b.w <= 0.0 || b.h <= 0.0 { return }
+    f.lenses.push(Lens { id: id.clone(), box: b, radius: low(radius, low(b.w, b.h) * 0.5), material: material.clone(), tension })
+}
+
+fn Frame.hit(mut f: Frame, id: str, b: contextmenu.Box, label: str, role: str = "button",
+    selected: bool = false, value: str = "") {
+    f.targets.push(Target { id: id.clone(), box: b, label: label.clone(), role: role.clone(), selected, value: value.clone() })
+}
+
+fn Frame.sunk(f: Frame, key: str) -> f32 { if f.down == key { f.push } else { 0.0 } }
+
+priv fn shrink(b: contextmenu.Box, at: contextmenu.Point, k: f32) -> contextmenu.Box {
+    rect(at.x + (b.x - at.x) * k, at.y + (b.y - at.y) * k, b.w * k, b.h * k)
+}
+
+priv fn holds(a: contextmenu.Box, b: contextmenu.Box) -> bool {
+    b.x >= a.x && b.y >= a.y && b.right() <= a.right() && b.bottom() <= a.bottom()
+}
+
+/// Scale everything drawn inside area about one point.
+priv fn Frame.scale(mut f: Frame, area: contextmenu.Box, at: contextmenu.Point, k: f32) {
+    let inside = rect(area.x - 0.6, area.y - 0.6, area.w + 1.2, area.h + 1.2)
+    for i in 0..f.lenses.len() {
+        let b = f.lenses[i].box
+        if !holds(inside, b) { continue }
+        f.lenses[i].box = shrink(b, at, k)
+        f.lenses[i].radius = f.lenses[i].radius * k
+    }
+    for i in 0..f.ink.len() {
+        let b = f.ink[i].box
+        if !holds(inside, b) { continue }
+        f.ink[i].box = shrink(b, at, k)
+        f.ink[i].size = f.ink[i].size * k
+    }
+}
+
+fn Frame.pill(mut f: Frame, key: str, b: contextmenu.Box, title: str, kind: str,
+    symbol: str = "", ink: u32 = 0xFFFFFFu32) {
+    let push = f.sunk(key)
+    let radius = b.h * 0.5
+    if kind != "" { f.plate(key, b, radius, kind, 0.12 + 0.68 * push) }
+    let wash = (if f.hover == key { 0.08f32 } else { 0.0f32 }) + 0.1 * push
+    if wash > 0.001 { f.fill(b, radius, wash) }
+    if symbol == "" {
+        let size = 15.5 * low(f.layout.scale, 1.19)
+        f.text(title, b.x + 8.0, cy(b), b.w - 16.0, size, 630u32, 1.0, "center")
+        if title != "" && b.w > 16.0 { f.ink[f.ink.len() - 1u64].color = ink }
+    } else { f.icon(symbol, cx(b), cy(b), 18.0, 1.0, ink) }
+    f.hit(key, b, title)
+}
+
+priv fn Control.finish_frame(mut c: Control, mut f: Frame) {
+    if c.mode == "closed" && f.modal != "" { f.targets.clear() }
+    if f.dragging { f.targets.clear() }
+    let found = for t in f.targets.view_of() { if t.id == c.focus { break true } } else { false }
+    if !found && f.targets.len() > 0u64 {
+        c.focus = if f.modal == "alert" { "primary" } else if f.modal == "sheet" { "submit" } else { "open" }
+    }
+    f.focus = c.focus.clone()
+    if f.opacity < 1.0 {
+        for i in 0..f.ink.len() { f.ink[i].alpha = f.ink[i].alpha * f.opacity }
+    }
+    if !c.dark {
+        for i in 0..f.ink.len() {
+            let mark = f.ink[i]
+            if mark.color != 0xFFFFFFu32 { continue }
+            let tinted = for lens in f.lenses.view_of() {
+                if (lens.material == "primary" || lens.material == "destructive") &&
+                    lens.box.contains(contextmenu.Point { x: cx(mark.box), y: cy(mark.box) }) { break true }
+            } else { false }
+            if !tinted { f.ink[i].color = 0x111827u32 }
+        }
+    }
+    if f.push > 0.001 {
+        for t in f.targets.clone().view_of() {
+            if t.id == f.down { f.scale(t.box, contextmenu.Point { x: cx(t.box), y: cy(t.box) }, 1.0 - 0.03 * f.push) }
+        }
+    }
+    if c.keyboard {
+        for t in f.targets.clone().view_of() {
+            if t.id == c.focus {
+                // Outside the control, so it never covers the plate's rim.
+                let b = rect(t.box.x - 3.0, t.box.y - 3.0, t.box.w + 6.0, t.box.h + 6.0)
+                f.ink.push(Ink { kind: "focus", box: b, size: b.h * 0.5, color: if c.dark { 0xFFFFFFu32 } else { 0x111827u32 } })
+            }
+        }
+    }
+    if f.zoom != 1.0 { f.scale(rect(-9999.0, -9999.0, 29999.0, 29999.0), f.origin, f.zoom) }
+    c.frame_state = f.clone()
+}
+
+/// Emit only the active presentation. Keep the modal barrier until the
+/// outgoing sheet leaves the screen. Input can never fall through to a host.
+pub fn Control.frame(mut c: Control, view: contextmenu.View, elapsed_ms: f32 = 0.0, reduced: bool = false) -> Frame {
+    c.viewport(view)
+    let snap = reduced || !c.ready || c.snap
+    c.ready = true
+    c.snap = false
+    let l = c.measure()
+    let modal = if c.mode == "closed" { c.exiting.clone() } else { c.mode.clone() }
+    let f = Frame { layout: move l, modal: move modal, expanded: c.expanded, hover: c.hover.clone() }
+    if c.press is .Some(p) && p.over && !c.panel.dragging { f.pressed = p.key.clone() }
+    if f.pressed != "" && f.pressed != c.down { c.down = f.pressed.clone(); c.push = Spring {} }
+    let seconds = clamp(elapsed_ms, 0.0, 700.0) * 0.001
+    let sinking = c.push.step(if f.pressed != "" { 1.0 } else { 0.0 }, seconds, 62.0, snap)
+    f.down = c.down.clone()
+    f.push = clamp(c.push.x, 0.0, 1.0)
+    if f.layout.pane.w < 218.0 || f.layout.pane.h < 178.0 {
+        c.frame_state = f.clone()
+        return move f
+    }
+    if f.modal == "alert" && c.model.alert is .Some(a) { f.layout.alert(a) }
+    if f.modal == "popover" { f.layout.position(view, c.anchor) }
+    c.animate(mut f, elapsed_ms, snap)
+    let style = c.style.resolved()
+    let color = if style.finish(contextmenu.Backdrop { dark: c.dark }).primary.dark_ink { 0x261609u32 } else { 0xFFFFFFu32 }
+    if c.mode == "closed" && (!f.moving || f.opacity < 0.04) {
+        // The drawer can reach zero opacity before the backdrop. Finish
+        // both together so waking on a press cannot hide the launcher.
+        c.transition = Spring {}
+        c.exiting = ""
+        f.modal = ""
+        f.shade = 0.0
+        f.moving = c.rise.step(1.0, seconds, 40.0, snap)
+        f.opacity = clamp(c.rise.x, 0.0, 1.0)
+        f.launcher(c.model)
+        f.zoom = 0.97 + 0.03 * f.opacity
+        f.origin = contextmenu.Point { x: cx(f.layout.body), y: cy(f.layout.body) }
+    } else if f.modal == "popover" {
+        f.inspect(c.model, style)
+    } else if f.modal == "alert" && c.model.alert is .Some(alert) {
+        f.alert(alert, style, color)
+    } else if f.modal == "sheet" {
+        f.draw_sheet(c.model, style, color, c.page, c.reveal_details)
+        if c.dirty { f.describe("Unsaved changes. Cancel discards changes.") }
+        c.reveal_details = false
+        c.page = f.layout.page
+    }
+    if f.modal != "" { c.rise = Spring {} }
+    f.moving = f.moving || sinking
+    c.finish_frame(mut f)
+    move f
+}

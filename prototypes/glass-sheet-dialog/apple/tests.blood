@@ -1,0 +1,66 @@
+namespace vesper
+
+test "the same flight sheet moves from Mac to the phone to a Duo pane" {
+    let w = Win {}
+    let f = w.present(contextmenu.View { width: 960.0, height: 580.0 }, 0.0, true)
+    assert(f.modal == "sheet" && !f.layout.drawer)
+    let p = w.present(contextmenu.View { width: 390.0, height: 786.0, touch: true }, 1.0, true)
+    assert(p.layout.drawer && !p.layout.split)
+    let duo = contextmenu.View { width: 951.0, height: 669.0, touch: true,
+        hinge: contextmenu.Box { x: 470.0, w: 12.0, h: 669.0 } }
+    let d = w.present(duo, 2.0, true)
+    assert(d.layout.split && d.layout.body.x > 482.0 && d.modal == "sheet")
+}
+
+test "waking a sleeping window starts the spring at the current pose" {
+    let w = Win {}
+    let v = contextmenu.View { width: 393.0, height: 793.0, touch: true }
+    let start = w.present(v, 0.0, false)
+    let _ = w.flight.handle(.Expand(true))
+    let f = w.present(v, 360.0, false)
+    assert(f.moving && f.layout.body.y < start.layout.body.y)
+    assert(!w.present(v, 362.0, true).moving)
+}
+
+test "an alert survives rotation with only its actions" {
+    let w = Win {}
+    let _ = w.flight.handle(.Confirm)
+    let _ = w.present(contextmenu.View { width: 402.0, height: 800.0 }, 0.0, false)
+    let f = w.present(contextmenu.View { width: 768.0, height: 342.0, touch: true }, 1.0, false)
+    assert(f.modal == "alert" && f.targets.len() == 3u64 && f.focus == "primary")
+}
+
+test "named scenes stand in their final pose in the first frame" {
+    let v = contextmenu.View { width: 960.0, height: 640.0 }
+    for (scene, modal, tint) in [("sheet", "sheet", 0.45f32), ("alert-clear", "alert", 0.0), ("popover-tinted", "popover", 1.0), ("closed", "", 0.45)] {
+        let w = Win { scene: scene.clone() }
+        let f = w.present(v, 0.0, false)
+        assert(f.modal == modal && f.opacity == 1.0 && f.zoom == 1.0 && !f.moving)
+        assert(w.flight.control.style.tint == tint && f.targets.len() > 0u64)
+    }
+    let w = Win { scene: "settings" }
+    let _ = w.present(v, 0.0, false)
+    assert(w.settings)
+    let plain = Win {}
+    let _ = plain.present(v, 0.0, false)
+    let _ = plain.flight.handle(.Confirm)
+    assert(plain.present(v, 0.016, false).moving)
+}
+
+test "a mouse press that slides off a button runs nothing" {
+    let w = Win {}
+    let v = contextmenu.View { width: 960.0, height: 640.0 }
+    let f = w.present(v, 0.0, false)
+    let b = for t in f.targets.view_of() { if t.id == "submit" { break t.box } } else { contextmenu.Box {} }
+    let fx = bloodkit.Effects.new<Msg>()
+    let data = Data {}
+    let at = contextmenu.Point { x: b.x + 20.0, y: b.y + 20.0 }
+    let off = contextmenu.Point { x: at.x, y: b.y - 70.0 }
+    on(mut data, mut w, .Input(.Pointer(.Down, at, 1.0)), mut fx)
+    on(mut data, mut w, .Input(.Pointer(.Move, off, 1.1)), mut fx)
+    on(mut data, mut w, .Input(.Pointer(.Up, off, 1.2)), mut fx)
+    assert(w.flight.control.mode == "sheet")
+    on(mut data, mut w, .Input(.Pointer(.Down, at, 2.0)), mut fx)
+    on(mut data, mut w, .Input(.Pointer(.Up, at, 2.1)), mut fx)
+    assert(w.flight.control.mode == "closed")
+}

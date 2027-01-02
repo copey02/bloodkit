@@ -1,0 +1,102 @@
+@derive(Eq)
+pub struct ModalPanel {
+    pub frame: vesperkit.Frame
+    pub style: vesperkit.Style
+    pub dark: bool = true
+    pub blocked: bool = false
+}
+
+priv fn panel_key(code: u32, shift: bool, rtl: bool) -> str {
+    match code {
+        123u32 => if rtl { "right" } else { "left" },
+        124u32 => if rtl { "left" } else { "right" },
+        125u32 => "down", 126u32 => "up", 51u32 => "remove", 117u32 => "remove",
+        48u32 => if shift { "backtab" } else { "tab" },
+        36u32 => "enter", 76u32 => "enter", 49u32 => "space", 53u32 => "escape",
+        _ => "",
+    }
+}
+
+/// Only intercept the photo canvas. A native sheet, hosted text editor,
+/// platform shortcut or VoiceOver action retains its normal responder.
+fn ui_panel_event(mut rt: UiWindowRuntime, mut inp: UiFrameInputs, ctx: RenderContext, ev: Event) -> bool {
+    if ev.kind == EV_FOCUS_CHANGED && ev.a == 0u32 {
+        rt.panel_capture = false
+        inp.panel_events.push(.Cancel)
+        return false
+    }
+    let b = rt.panel_area
+    if rt.panel_blocked || b.w < 1.0 || b.h < 1.0 { return false }
+    if ev.kind == EV_KEY_DOWN && !ctx_is_text_focused(ctx) && (ev.mods & (MOD_CMD | MOD_CTRL | MOD_ALT)) == 0u32 {
+        let key = panel_key(ev.a, (ev.mods & MOD_SHIFT) != 0u32, ctx_is_rtl(ctx))
+        if key == "" { return false }
+        if ev.b == 0u32 || key == "left" || key == "right" || key == "up" || key == "down" {
+            rt.panel_capture = false
+            inp.panel_events.push(.Key(move key))
+        }
+        return true
+    }
+    if ev.d != 0u32 && ev.d.to_u64() != ctx.handle { return false }
+    let p = contextmenu.Point { x: if ctx_is_rtl(ctx) { b.x + b.w - ev.x } else { ev.x - b.x }, y: ev.y - b.y }
+    let inside = p.x >= 0.0 && p.x < b.w && p.y >= 0.0 && p.y < b.h
+    if ev.kind == EV_TOUCH_CANCELLED || (ev.kind == EV_TOUCH_BEGAN && ev.c == 0u32) {
+        inp.panel_events.push(.Cancel)
+        rt.panel_capture = false
+        return false
+    }
+    if ev.kind == EV_MOUSE_EXITED && !rt.panel_capture {
+        inp.panel_events.push(.Pointer(.Hover, contextmenu.Point { x: -1.0, y: -1.0 }, ev.timestamp_s))
+        return false
+    }
+    if ev.kind == EV_MOUSE_MOVE {
+        inp.panel_events.push(.Pointer(.Hover, p, ev.timestamp_s))
+        return false
+    }
+    if ev.kind == EV_MOUSE_DOWN && inside {
+        rt.panel_capture = true
+        inp.panel_events.push(.Pointer(.Down, p, ev.timestamp_s))
+        return true
+    }
+    if !rt.panel_capture { return false }
+    if ev.kind == EV_MOUSE_DRAGGED { inp.panel_events.push(.Pointer(.Move, p, ev.timestamp_s)); return true }
+    if ev.kind == EV_MOUSE_UP {
+        rt.panel_capture = false
+        inp.panel_events.push(.Pointer(.Up, p, ev.timestamp_s))
+        return true
+    }
+    false
+}
+
+pub fn App.take_panel_events<Msg>(mut app: App<Msg>) -> Vec<vesperkit.Event> {
+    std.mem.take(mut app.inputs.panel_events)
+}
+
+/// The backing stands in for the photo until it has loaded. It follows the
+/// appearance, so labels on clear glass can be read from the first frame.
+pub fn CanvasScope.panel_photo<Msg>(mut cv: CanvasScope<Msg>, path: str, b: contextmenu.Box, dark: bool) {
+    cv.image(path, b.x, b.y, b.w, b.h, 0.0)
+    cv.cmds[cv.cmds.len() - 1u64].tint = .Custom(Color.hex(if dark { 0x0D1A22u32 } else { 0xD9C9CEu32 }, 1.0))
+}
+
+/// Accessibility activations use the same command path and hit rectangles
+/// as touch. No launcher or sheet actions survive beneath an alert.
+pub fn CanvasScope.modal<Msg>(mut cv: CanvasScope<Msg>, id: str, move part: ModalPanel,
+    emit: (vesperkit.Event) -> Msg from { emit }) {
+    if !part.blocked {
+        for t in part.frame.targets.view_of() {
+            let b = t.box
+            let name = "${id}-${t.id}"
+            let label = t.label.clone()
+            if t.role == "toggle" && t.id == "more" {
+                label.push(if t.selected { ", Expanded" } else { ", Collapsed" })
+            }
+            if t.id == "open" && part.frame.description != "" { label.push(". ${part.frame.description}") }
+            cv.tap_region(name, b.x, b.y, b.w, b.h, label, emit(.Activate(t.id.clone())))
+            let j = cv.regions.len() - 1u64
+            cv.regions[j].choice = t.role == "choice"
+            cv.regions[j].chosen = t.selected
+            cv.regions[j].key_focus = part.frame.focus == t.id
+        }
+    }
+    cv.panels.push(move part)
+}
