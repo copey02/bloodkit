@@ -4,6 +4,29 @@ fn center(b: contextmenu.Box) -> contextmenu.Point {
     contextmenu.Point { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
 }
 
+/// The three charts, each as visible as its view is chosen. Without a plate in the middle, only a symbol fits there.
+fn Transfer.charted(t: Transfer, mut f: halokit.Frame, s: halokit.Style, b: contextmenu.Box) {
+    let d = b.w
+    for n in 0u32..3u32 {
+        let show = halokit.limit(t.weights[n.to_u64()].value, 0.0, 1.0)
+        if show < 0.004 { continue }
+        let at = f.lenses.len()
+        let area = halokit.inset(b, d * 0.05 * (1.0 - show))
+        t.charts[n.to_u64()].paint(mut f, match n { 0u32 => "dial", 1u32 => "arc", _ => "orbit" }, area, s, area, false)
+        if n == 1u32 { t.instrument(mut f, area, at, show) }
+        for k in at..f.lenses.len() { f.lenses[k].opacity = show }
+    }
+    if !t.layout.large { return }
+    let sign = t.state == "complete" || t.state == "error" || t.state == "busy"
+    let c = center(b)
+    let pulse = f.lenses[f.lenses.len() - 1u64].pulse
+    f.icon(t.sign(), c.x, c.y - d * 0.04 * t.weights[1].value, d * 0.17 * (1.0 + pulse * 0.14), if sign { 1.0 } else { t.weights[2].value })
+}
+
+fn Transfer.sign(t: Transfer) -> str {
+    match t.state { "error" => "exclamationmark", "complete" => "checkmark", _ => "antenna.radiowaves.left.and.right" }
+}
+
 // The charts cross-fade. One plate and one readout travel between them.
 priv fn Transfer.dial(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
     let b = t.layout.dial
@@ -20,38 +43,38 @@ priv fn Transfer.dial(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
     c.y -= d * 0.04 * arc
     middle.y -= d * 0.04 * arc
     f.plate("window", middle, side * 0.5)
-    for n in 0u32..3u32 {
-        let show = halokit.limit(t.weights[n.to_u64()].value, 0.0, 1.0)
-        if show < 0.004 { continue }
-        let at = f.lenses.len()
-        let area = halokit.inset(b, d * 0.05 * (1.0 - show))
-        t.charts[n.to_u64()].paint(mut f, match n { 0u32 => "dial", 1u32 => "arc", _ => "orbit" }, area, s, area, false)
-        if n == 1u32 { t.instrument(mut f, area, at, show) }
-        for k in at..f.lenses.len() { f.lenses[k].opacity = show }
-    }
+    t.charted(mut f, s, b)
     // Keep the readout legible when the horizon crosses the center.
     if !s.light { f.fill(halokit.inset(middle, 1.0), middle.w * 0.5, 0x020B1Au32, 0.2 * rings) }
-    let compact = d < 190.0 || (d < 235.0 && t.layout.scale > 1.35)
+    let compact = d < 190.0 || (d < 235.0 && t.layout.scale > 1.36)
     let words = if compact { 0.0f32 } else { halokit.limit(arc + if d >= 230.0 { rings } else { 0.0 }, 0.0, 1.0) }
     let offset = -d * 0.038 * words
     let unit = 0.139 * rings + 0.18 * (1.0 - rings)
     let sign = terminal || t.state == "busy"
-    let symbol = match t.state { "error" => "exclamationmark", "complete" => "checkmark", _ => "antenna.radiowaves.left.and.right" }
+    let symbol = t.sign()
     let pulse = f.lenses[f.lenses.len() - 1u64].pulse
     f.icon(symbol, c.x, c.y + offset, d * (unit + 0.03) * (1.0 + pulse * 0.14), if sign { 1.0 } else { orbit })
     if !sign && orbit < 0.99 {
-        digits(mut f, contextmenu.Point { x: c.x, y: c.y + offset }, t.charts[t.mode.to_u64()].displayed(), d * unit * 0.94, 1.0 - orbit)
+        digits(mut f, contextmenu.Point { x: c.x, y: c.y + offset }, t.charts[t.mode.to_u64()].displayed(), t.figure(d, unit * 0.94, side), 1.0 - orbit)
     }
     if words > 0.01 {
         let font = std.num.min(13.0f32 * t.layout.scale, d * (if sign { 0.045 } else { 0.06 }))
+        if t.layout.scale > 1.0 { font = std.num.max(font, std.num.min(13.0 * t.layout.scale, d * (if sign { 0.056 } else { 0.08 }))) }
         f.label(caption, rect(b.x + d * 0.23, c.y + d * (unit * 0.51 - 0.01), d * 0.54, font * 1.5), font, 550u32, "center", words)
     }
 }
 
-/// How dark or bright a control gets under the pointer.
-priv fn Transfer.shade(t: Transfer) -> u32 { if t.style.light { 0x091D35u32 } else { 0xFFFFFFu32 } }
+/// The number in the ring. It grows with the text even where the ring has to get smaller.
+priv fn Transfer.figure(t: Transfer, d: f32, unit: f32, side: f32) -> f32 {
+    let s = t.layout.scale
+    if s <= 1.0 { return d * unit }
+    std.num.max(d * unit, std.num.min(grow(t.layout.plain * unit, s), side * 0.4))
+}
 
-priv fn Transfer.glow(t: Transfer, id: str) -> f32 {
+/// How dark or bright a control gets under the pointer.
+fn Transfer.shade(t: Transfer) -> u32 { if t.style.light { 0x091D35u32 } else { 0xFFFFFFu32 } }
+
+fn Transfer.glow(t: Transfer, id: str) -> f32 {
     if t.inside && t.held == id { 0.18 } else if t.hover == id && (t.held == "" || t.held == id) { 0.08 } else { 0.0 }
 }
 
@@ -72,7 +95,7 @@ priv fn Transfer.selector(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
     }
 }
 
-priv fn Transfer.total(t: Transfer, mut f: halokit.Frame, b: contextmenu.Box) {
+fn Transfer.total(t: Transfer, mut f: halokit.Frame, b: contextmenu.Box) {
     f.targets.push(halokit.Target { id: "total", role: "progress", label: "Downlink", number: t.amount, busy: t.state == "busy",
         value: "${t.status()}, ${halokit.percent(t.amount)}", box: b })
 }
@@ -149,7 +172,7 @@ priv fn Transfer.button_ink(t: Transfer, mut f: halokit.Frame, a: halokit.Target
     if primary {
         f.fill(b, b.h * 0.5, 0xF3F9FFu32, 0.94)
         f.fill(b, b.h * 0.5, 0x0A1929u32, glow * 0.9)
-        let font = std.num.min(16.0f32 * t.layout.scale, 21.0f32)
+        let font = 16.0f32 * t.layout.scale
         let name = t.primary()
         let left = if name == "Resume" { 2.04f32 } else if name == "Replay" { 1.81f32 } else { 1.56f32 }
         let label = b.w >= font * (left * 2.0 + 1.86)
@@ -162,7 +185,7 @@ priv fn Transfer.button_ink(t: Transfer, mut f: halokit.Frame, a: halokit.Target
             f.plate(a.id, b, b.h * 0.5, true)
         }
         f.fill(b, b.h * 0.5, t.shade(), glow)
-        let size = if a.id == "finish" { 16.0f32 } else { 19.0f32 }
+        let size = (if a.id == "finish" { 16.0f32 } else { 19.0f32 }) * std.num.max(1.0f32, t.layout.scale)
         f.icon(symbol, c.x, c.y, size, alpha)
     }
 }
@@ -180,6 +203,13 @@ pub fn Transfer.frame(mut t: Transfer, v: contextmenu.View, elapsed_ms: f32, red
     let show = !l.mini || t.detail
     if t.step(ms, s, reduced) { f.moving = true }
     let _ = t.signal.tick(ms, s, reduced)
+    if l.large {
+        t.large(mut f, s)
+        for a in t.targets.view_of() { f.targets.push(a.clone()) }
+        t.ring(mut f, s)
+        contrast(mut f, s)
+        return f
+    }
     if show {
         if l.mini { t.total(mut f, l.dial) }
         t.dial(mut f, s)
@@ -193,18 +223,29 @@ pub fn Transfer.frame(mut t: Transfer, v: contextmenu.View, elapsed_ms: f32, red
     for a in t.targets.view_of() {
         f.targets.push(a.clone())
         if a.role == "button" { t.button_ink(mut f, a) }
+    }
+    t.ring(mut f, s)
+    contrast(mut f, s)
+    t.name(mut f, ms, reduced || s.response == 0.0)
+    // Below the default size only the text gets smaller, so controls stay easy to hit.
+    let small = halokit.limit(v.scale, 0.5, 1.0, 1.0)
+    if small < 1.0 { for i in 0u64..f.ink.len() { if f.ink[i].kind == "text" { f.ink[i].size *= small } } }
+    f
+}
+
+priv fn Transfer.ring(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    for a in t.targets.view_of() {
         if a.id == t.focus {
-            f.ink.push(halokit.Ink { kind: "focus", box: halokit.inset(a.box, 1.0), size: a.box.h * 0.5,
+            f.ink.push(halokit.Ink { kind: "focus", box: halokit.inset(a.box, 1.0), size: std.num.min(a.box.h * 0.5, 30.0f32),
                 color: if s.light { 0x0A4A9Cu32 } else { 0x96D5FFu32 } })
         }
     }
-    if s.light {
-        for k in 0..f.ink.len() {
-            if f.ink[k].color == 0xFFFFFFu32 && (f.ink[k].kind == "text" || f.ink[k].kind == "icon") {
-                f.ink[k].color = 0x091D35u32
-            }
-        }
+}
+
+/// Light glass takes dark text and symbols.
+priv fn contrast(mut f: halokit.Frame, s: halokit.Style) {
+    if !s.light { return }
+    for k in 0..f.ink.len() {
+        if f.ink[k].color == 0xFFFFFFu32 && (f.ink[k].kind == "text" || f.ink[k].kind == "icon") { f.ink[k].color = 0x091D35u32 }
     }
-    t.name(mut f, ms, reduced || s.response == 0.0)
-    f
 }

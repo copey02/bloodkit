@@ -24,6 +24,10 @@ Both pages run offline. Append `?renderer=canvas` to force software rendering. T
 - Select Light or Dark and Ultra Clear, Regular or Fully Tinted in the browser. Open the sliders for the individual optics, geometry, accent and motion controls. The Apple app follows system appearance and uses continuous Tint and Blur sliders. Its Progress slider applies on confirmation. Cancel keeps the current transfer.
 - The demo does not use a microphone or network. Storage, signal levels and timing are synthetic.
 
+## Dynamic Type
+
+The dashboard follows the text size. Up to the largest standard size it keeps its layout and every text grows, the number in the ring too. At the accessibility sizes, or where the dashboard has no room, the gauge gets a card of its own with the value and caption beside or beneath it. A second card holds everything else in full-size text: the status, the three channels, the views and every action by name. Swipe or use the two arrow buttons to turn its pages. Wide windows put the cards side by side and folds put them on either side of the hinge. In a small window the gauge moves into the pages. The default size looks exactly as before, and smaller text only makes the text smaller.
+
 ## Isolation
 
 The builder imports Halo's staging functions and copies the original packages into the ignored build tree. It applies Gauge's Blood and adapter changes there. The Metal, WebGPU and Canvas renderers reuse the existing glass optics. No generated application, shader library or Wasm binary belongs in source control. The native package retains its internal name `halo` with display name Gauge and bundle identifier `dev.bloodkit.gauge`.

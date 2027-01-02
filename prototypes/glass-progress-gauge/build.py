@@ -49,16 +49,39 @@ def packages(dest):
     wait: f32 = 0.0
     warm: f32 = 0.0
     veil: Glide = Glide {}
+    page: u64 = 0u64
+    origin: f32 = 0.0
 """)
     patch(demo, "    cursor: f32 = 0.0\n", "")
     patch(demo, '        hero: halokit.Indicator.new(halokit.Model { label: "Total" }),\n', "")
     patch(demo, "    t.refresh()\n    t\n}", "    t.setup()\n    t\n}")
+    patch(demo, '    if id == "style" { return "style" }\n', """    if id == "style" { return "style" }
+    if id == ":more" || id == ":back" { t.turn(id == ":more"); return id.clone() }
+""")
     text = demo.read_text()
     a, b = text.index("fn Transfer.refresh("), text.index("fn Transfer.report(")
     demo.write_text(text[:a] + text[b:])
     patch(source / "layout.blood", "centered(back, ideal_w + dial_w + gap, h)",
           "centered(back, std.num.min(ideal_w + dial_w + gap, w - halokit.limit((w - 620.0) * 0.3, 0.0, 24.0)), h)")
+    patch(source / "layout.blood", "    pub mini: bool = false\n", """    pub mini: bool = false
+    /// The layout for the accessibility text sizes, in large.blood.
+    pub large: bool = false
+    /// The width of the gauge at the default text size.
+    pub plain: f32 = 0.0
+""")
     keys = source / "input.blood"
+    patch(keys, "t.layout = layout(v)", "t.layout = arrange(v)")
+    patch(keys, "    if p.w <= 0.0 { return }\n", "    if p.w <= 0.0 { return }\n    if l.large { t.reach(); return }\n")
+    # A swipe turns the pages of large text.
+    patch(keys, '    if t.held == "" { return "" }\n', """    if phase is .Down { t.origin = p.y }
+    if phase is .Up && t.layout.large && (p.y - t.origin).abs() > 40.0 {
+        let next = p.y < t.origin
+        t.cancel()
+        t.turn(next)
+        return ""
+    }
+    if t.held == "" { return "" }
+""")
     patch(keys, "if phase is .Hover { t.hover = over.clone(); return", "if phase is .Hover { t.hover = over.clone(); t.keyed = false; return")
     patch(keys, "        t.held = over.clone()\n    }\n", """        t.held = over.clone()
         t.pushed = over.clone()
@@ -77,6 +100,8 @@ def packages(dest):
           'liquid.lenses[0].kind == "gauge" && liquid.lenses[0].amount == halokit.liquid_height(t.amount)',
           'liquid.lenses[0].id == "window"')
     patch(source / "tests.blood", "orbit.lenses[1].start", 'lens(orbit, "orbit:0").start')
+    # Short windows keep their two views at the normal text size. Large text has pages.
+    patch(source / "tests.blood", "height: 255.0, scale: 1.6, touch", "height: 255.0, touch")
     meter = dest / "core/src/indicator.blood"
     patch(meter, "    phase: f32 = 0.0\n", "    phase: f32 = 0.0\n    sweep: Spring = Spring {}\n")
     patch(meter, "milestone }\n}", "milestone,\n        sweep: Spring { value: if sweeps { 1.0 } else { 0.0 } } }\n}")
@@ -158,6 +183,25 @@ def main():
         sweep.write_text((BASE / "tests/wasm.cjs").read_text()
                          .replace("../../../build/progress-gauge/", "../")
                          .replace("../web/bridge.js", "./web/bridge.js"))
+        patch(sweep, "function verify(view,f,standalone=false){", "function verify(view,f,standalone=false,paged=false){")
+        patch(sweep, 'assert(ids.has("total")&&', 'assert((paged||ids.has("total"))&&')
+        # Large text has pages. Every control must be on one of them.
+        patch(sweep, "    const compact=frame(kit)", """    if(frame(kit).lenses.every(l=>l.id!=="modes")&&frame(kit).targets.every(t=>t.id!=="details")){
+      for(const value of [0,.68,1]){
+        kit.send("set","progress",value);
+        while(kit.send("press",":back").action);
+        const seen=new Set();
+        for(;;){
+          const f=frame(kit);f.targets.forEach(t=>seen.add(t.id));
+          verify(view,f,false,true);
+          if(!kit.send("press",":more").action)break;
+        }
+        for(const id of ["total","main","loss","finish","reset","style","channel0","channel1","channel2","view:0","view:1","view:2"])
+          assert(seen.has(id),JSON.stringify({view,id}));
+      }
+      continue;
+    }
+    const compact=frame(kit)""")
         run("node", sweep)
 
 
