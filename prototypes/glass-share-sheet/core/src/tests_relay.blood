@@ -106,3 +106,88 @@ test "Shift-Tab walks back and unrelated keys stay put" {
     d.handle(.Key("backtab")); assert(d.hot == first)
     d.handle(.Key("home")); d.handle(.Key("delete")); assert(d.hot == first)
 }
+
+/// Every control of a large layout: whole, apart, inside, clear of the hinge and easy to hit.
+fn reads(f: glasscontrols.Frame, v: contextmenu.View) {
+    let all = f.targets.view_of()
+    for m in f.ink.view_of() {
+        let b = m.box
+        assert(b.x >= -0.01 && b.y >= -0.01 && b.right() <= v.width + 0.01 && b.bottom() <= v.height + 0.01)
+        if v.hinge.w > 0.0 { assert(b.right() <= v.hinge.x + 0.01 || b.x >= v.hinge.right() - 0.01) }
+        if m.kind == "text" { assert(advance(m.text, m.size, m.weight) <= b.w + 0.01 && m.size <= b.h) }
+    }
+    for i in 0u64..all.len() {
+        assert(all[i].box.w >= 44.0 && all[i].box.h >= 44.0)
+        for j in i + 1u64..all.len() {
+            let (a, b) = (all[i].box, all[j].box)
+            assert(a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01)
+        }
+    }
+}
+
+fn sized(width: f32, height: f32, scale: f32, hinge: contextmenu.Box) -> contextmenu.View {
+    contextmenu.View { width, height, scale, touch: true, hinge }
+}
+
+fn devices(scale: f32) -> Vec<contextmenu.View> {
+    let none = contextmenu.Box {}
+    [sized(402.0, 740.0, scale, none), sized(750.0, 350.0, scale, none), sized(466.0, 620.0, scale, none), sized(620.0, 430.0, scale, none),
+        sized(669.0, 900.0, scale, none), sized(900.0, 620.0, scale, contextmenu.Box { x: 438.0, y: 0.0, w: 24.0, h: 620.0 })]
+}
+
+test "default text size leaves the layout as it was" {
+    for v in devices(1.0).view_of() {
+        let d = Studio {}
+        let e = Studio {}
+        let a = d.frame(v, 1.0, true)
+        let _ = e.animate(1.0, true)
+        let b = e.compose(v, false, true)
+        assert(a == b)
+    }
+}
+
+test "larger standard sizes zoom every part" {
+    let d = Studio {}
+    let f = d.frame(sized(402.0, 740.0, 1.35, contextmenu.Box {}), 1.0, true)
+    let e = Studio {}
+    let g = e.frame(sized(402.0 / 1.35, 740.0 / 1.35, 1.0, contextmenu.Box {}), 1.0, true)
+    assert(f.ink.len() == g.ink.len() && f.targets.len() == g.targets.len())
+    for i in 0u64..f.ink.len() { assert(std.f32.abs(f.ink[i].size - g.ink[i].size * 1.35) < 0.01) }
+    for t in f.targets.view_of() { assert(t.box.right() <= 402.01 && t.box.bottom() <= 740.01 && t.box.w >= 44.0) }
+}
+
+test "the list shows every control in full at the accessibility sizes" {
+    let sizes: Vec<f32> = [1.65, 2.35, 3.15]
+    for scale in sizes.view_of() {
+        for v in devices(scale).view_of() {
+            for open in 0u64..2u64 {
+                let d = Studio {}
+                if open == 1u64 { d.press("options") }
+                let seen: Set<str> = Set.new()
+                for _ in 0u64..80u64 {
+                    let f = d.frame(v, 1.0, true)
+                    reads(f, v)
+                    for t in f.targets.view_of() { let _ = seen.insert(t.id.clone()) }
+                    for m in f.ink.view_of() { if m.kind == "text" { assert(m.size >= 13.0 * scale - 0.01) } }
+                    if d.reader.page + 1u64 >= d.reader.pages { break }
+                    d.press(":more")
+                }
+                let want: Vec<str> = if open == 1u64 { ["format", "location", "data", "options"] } else {
+                    ["options", "airdrop", "person0", "person6", "app0", "app5", "action0", "action3", "action5", "theme", "clarity"] }
+                for id in want.view_of() { assert(seen.contains(id)) }
+            }
+        }
+    }
+}
+
+test "pages turn by swipe, wheel and button, and another list starts at its top" {
+    let d = Studio {}
+    let v = sized(402.0, 740.0, 3.15, contextmenu.Box {})
+    let _ = d.frame(v, 1.0, true)
+    d.handle(.Scroll(true)); assert(d.reader.page == 1u64)
+    d.handle(.Pointer(.Down, contextmenu.Point { x: 200.0, y: 400.0 }))
+    d.handle(.Pointer(.Up, contextmenu.Point { x: 200.0, y: 480.0 })); assert(d.reader.page == 0u64)
+    d.press(":back"); assert(d.reader.page == 0u64)
+    d.press(":more"); d.press("options")
+    let _ = d.frame(v, 1.1, true); assert(d.reader.page == 0u64 && d.options)
+}

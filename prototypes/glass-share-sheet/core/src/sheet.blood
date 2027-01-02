@@ -29,7 +29,7 @@ fn Studio.list(d: Studio, mut s: Scene, r: contextmenu.Box) {
             s.fill(box(b.right() - 50.0 + 17.0 * d.knobs[i - 1u64],cy - 10.0,20.0,20.0),10.0,0xFFFFFFu32,1.0)
         } else {
             let icon = if selected { "checkmark" } else if d.options { "chevron.up.chevron.down" } else {
-                match i { 0u64 => "doc.on.doc", 1u64 => "link", 2u64 => "folder", 3u64 => "photo", 4u64 => "pencil", _ => "printer" }
+                action_symbol(i)
             }
             s.icon(icon,b.right() - 24.0,cy,if d.options { 15.0 } else { 19.0 },d.fg())
         }
@@ -56,9 +56,62 @@ fn Scene.reveal(mut s: Scene, from: u64, sheet: contextmenu.Box, top: f32, shade
 }
 
 pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
-    let s = Scene { style: Style {} }
     d.touch = v.touch
-    s.frame.moving = d.animate(now,reduced)
+    let moving = d.animate(now,reduced)
+    d.zoom = zoom(v,290.0,470.0)
+    if d.zoom == 0.0 { return d.reading(v,moving) }
+    let f = d.compose(within(v,d.zoom),moving,reduced)
+    magnify(mut f,d.zoom,v.scale)
+    d.card = enlarge(d.card,d.zoom)
+    f
+}
+
+/// The list for the accessibility text sizes.
+fn Studio.reading(mut d: Studio, v: contextmenu.View, moving: bool) -> glasscontrols.Frame {
+    let s = Scene { style: Style {}, hot: d.hot.clone(), down: d.down.clone() }
+    d.morph = false; d.tall = 0.0; d.shade = 1.0; d.card = contextmenu.Box {}
+    let all: Vec<Entry> = Vec.new()
+    let name = if d.format == 2u64 { "Tide.jpg" } else { "Tide.slide" }
+    if d.options {
+        all.push(Entry { id: "", text: "Photo Options" })
+        all.push(Entry { id: "format", text: "Format", note: quality(d.format), symbol: "photo" })
+        all.push(Entry { id: "location", text: "Include Location", switch: if d.location { 2u32 } else { 1u32 } })
+        all.push(Entry { id: "data", text: "All Photos Data", switch: if d.all_data { 2u32 } else { 1u32 } })
+        all.push(Entry { id: "options", text: "Done", symbol: "checkmark" })
+    } else {
+        all.push(Entry { id: "options", text: "Options", note: if d.format == 2u64 { "$name, 770 KB" } else { "$name, 1.65 MB" }, symbol: "photo" })
+        all.push(Entry { id: "", text: "People" })
+        let status = if d.status() == "AirDrop" { "" } else { d.status() }
+        all.push(Entry { id: "airdrop", text: "AirDrop", note: status, symbol: "airplayaudio" })
+        for i in 0u64..7u64 {
+            let origin = match i % 3u64 { 0u64 => "Messages", 1u64 => "Mail", _ => "AirDrop" }
+            all.push(Entry { id: "person${i}", text: person(i), note: origin, symbol: "person.crop.circle", selected: d.notice == "Selected ${person(i)}" })
+        }
+        all.push(Entry { id: "", text: "Apps" })
+        for i in 0u64..6u64 {
+            let icon = match i { 0u64 => "message", 1u64 => "envelope", 2u64 => "note.text", 3u64 => "checklist", 4u64 => "scribble", _ => "ellipsis" }
+            all.push(Entry { id: "app${i}", text: app_name(i), symbol: icon, selected: d.notice == "Selected ${app_name(i)}" })
+        }
+        all.push(Entry { id: "", text: "Actions" })
+        for i in 0u64..6u64 { all.push(Entry { id: "action${i}", text: action(i), symbol: action_symbol(i), selected: d.chosen == "action${i}" }) }
+        all.push(Entry { id: "", text: "Appearance" })
+        all.push(Entry { id: "theme", text: if d.light { "Light" } else { "Dark" }, symbol: "circle.lefthalf.filled" })
+        all.push(Entry { id: "clarity", text: d.glass(), symbol: "drop" })
+    }
+    let a = v.lane(contextmenu.Point {})
+    let z = v.lane(contextmenu.Point { x: v.width,y: v.height })
+    let room = if z.w * z.h >= a.w * a.h { z } else { a }
+    let tone = Tone { ink: d.fg(), back: if d.light { 0xF7FAFFu32 } else { 0x0A1629u32 }, accent: if d.light { 0x0060D0u32 } else { 0x8CC8FFu32 } }
+    s.frame.layout.body = s.reader(mut d.reader,if d.options { "options" } else { "share" },all,room,v.scale,tone)
+    s.frame.moving = moving
+    d.busy = moving
+    d.targets = s.frame.targets.clone()
+    s.frame
+}
+
+fn Studio.compose(mut d: Studio, v: contextmenu.View, moving: bool, reduced: bool) -> glasscontrols.Frame {
+    let s = Scene { style: Style {} }
+    s.frame.moving = moving
     let a = v.lane(contextmenu.Point {})
     let z = v.lane(contextmenu.Point { x: v.width,y: v.height })
     let split = a != z
@@ -68,7 +121,7 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool)
     let theme = box(bar.x + 3.0,bar.y + 3.0,barw * 0.4,44.0)
     let clarity = box(theme.right(),theme.y,bar.right() - theme.right() - 3.0,44.0)
     let tone = if d.light { "Light" } else { "Dark" }
-    let glass = match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" }
+    let glass = d.glass()
     d.target(mut s,"theme","Appearance, ${tone}",theme)
     d.target(mut s,"clarity","Glass clarity, ${glass}",clarity)
     s.label(tone,theme,13.0,610u32,"center",d.fg())

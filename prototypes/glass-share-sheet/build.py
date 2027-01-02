@@ -48,6 +48,10 @@ def native():
     replace(src / "panel_input.blood", "pub struct GlintPanel {",
             'pub struct GlintPanel {\n    pub media: str = ""')
     marker = "    chord_field(mut rt, mut ctx, win, cr, part)"
+    # A symbol grows with the text, and so does the room it is drawn in.
+    replace(src / "panel_surface.blood", "rect_center_x(r) - 22.0, rect_center_y(r) - 22.0, 44.0, 44.0)",
+            "rect_center_x(r) - std.num.max(22.0f32, mark.size * 0.8), rect_center_y(r) - std.num.max(22.0f32, mark.size * 0.8), "
+            "std.num.max(44.0f32, mark.size * 1.6), std.num.max(44.0f32, mark.size * 1.6))")
     replace(src / "panel_surface.blood", marker, (HERE / "apple/photos.blood").read_text() + marker)
     replace(a.NATIVE / "bk.json", '"Chord"', '"Relay"')
     replace(a.NATIVE / "bk.json", '"dev.bloodkit.chord"', '"dev.bloodkit.relay"')

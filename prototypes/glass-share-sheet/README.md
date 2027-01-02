@@ -17,6 +17,10 @@ A Liquid Glass share sheet with a simulated AirDrop transfer. It shares one phot
 
 Wide windows center the sheet. Phones, short windows and folded panes attach it to the bottom. Short panes show fewer actions at once. The shortest show people, apps and actions one section at a time. Book and tabletop layouts keep the sheet on one side of the hinge.
 
+## Dynamic Type
+
+On iPhone and iPad the sheet follows the text size. Up to the largest standard size, glass, symbols and spacing zoom with the text. At the accessibility sizes, or where the zoomed sheet has no room, the same controls become one list with full-size wrapped text. Swipe up or down, scroll, or use the two arrow buttons to turn its pages. Beside a hinge the list takes the larger side. The default size looks exactly as before.
+
 [Options](captures/webgpu-options.png) · [Pressed](captures/webgpu-pressed.png) · [Sending](captures/webgpu-sending.png) · [Sent](captures/webgpu-sent.png) · [Phone](captures/webgpu-phone.png) · [Book](captures/webgpu-book.png) · [Tabletop](captures/webgpu-tabletop.png)
 
 ## File sizes
