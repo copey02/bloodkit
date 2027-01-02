@@ -1,0 +1,251 @@
+namespace downlink
+
+fn center(b: contextmenu.Box) -> contextmenu.Point {
+    contextmenu.Point { x: b.x + b.w * 0.5, y: b.y + b.h * 0.5 }
+}
+
+/// The three charts, each as visible as its view is chosen. Without a plate in the middle, only a symbol fits there.
+fn Transfer.charted(t: Transfer, mut f: halokit.Frame, s: halokit.Style, b: contextmenu.Box) {
+    let d = b.w
+    for n in 0u32..3u32 {
+        let show = halokit.limit(t.weights[n.to_u64()].value, 0.0, 1.0)
+        if show < 0.004 { continue }
+        let at = f.lenses.len()
+        let area = halokit.inset(b, d * 0.05 * (1.0 - show))
+        t.charts[n.to_u64()].paint(mut f, match n { 0u32 => "dial", 1u32 => "arc", _ => "orbit" }, area, s, area, false)
+        if n == 1u32 { t.instrument(mut f, area, at, show) }
+        for k in at..f.lenses.len() { f.lenses[k].opacity = show }
+    }
+    if !t.layout.large { return }
+    let sign = t.state == "complete" || t.state == "error" || t.state == "busy"
+    let c = center(b)
+    let pulse = f.lenses[f.lenses.len() - 1u64].pulse
+    f.icon(t.sign(), c.x, c.y - d * 0.04 * t.weights[1].value, d * 0.17 * (1.0 + pulse * 0.14), if sign { 1.0 } else { t.weights[2].value })
+}
+
+fn Transfer.sign(t: Transfer) -> str {
+    match t.state { "error" => "exclamationmark", "complete" => "checkmark", _ => "antenna.radiowaves.left.and.right" }
+}
+
+// The charts cross-fade. One plate and one readout travel between them.
+priv fn Transfer.dial(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    let b = t.layout.dial
+    let c = center(b)
+    let d = b.w
+    let rings = t.weights[0].value
+    let arc = t.weights[1].value
+    let orbit = t.weights[2].value
+    let terminal = t.state == "complete" || t.state == "error"
+    let caption = if t.state == "error" { "Signal lost" } else if t.state == "complete" { "Complete" }
+        else if t.state == "busy" { "Connecting" } else { "Total" }
+    let side = d * (0.432 * rings + 0.54 * arc + 0.79 * orbit)
+    let middle = centered(b, side, side)
+    c.y -= d * 0.04 * arc
+    middle.y -= d * 0.04 * arc
+    f.plate("window", middle, side * 0.5)
+    t.charted(mut f, s, b)
+    // Keep the readout legible when the horizon crosses the center.
+    if !s.light { f.fill(halokit.inset(middle, 1.0), middle.w * 0.5, 0x020B1Au32, 0.2 * rings) }
+    let compact = d < 190.0 || (d < 235.0 && t.layout.scale > 1.36)
+    let words = if compact { 0.0f32 } else { halokit.limit(arc + if d >= 230.0 { rings } else { 0.0 }, 0.0, 1.0) }
+    let offset = -d * 0.038 * words
+    let unit = 0.139 * rings + 0.18 * (1.0 - rings)
+    let sign = terminal || t.state == "busy"
+    let symbol = t.sign()
+    let pulse = f.lenses[f.lenses.len() - 1u64].pulse
+    f.icon(symbol, c.x, c.y + offset, d * (unit + 0.03) * (1.0 + pulse * 0.14), if sign { 1.0 } else { orbit })
+    if !sign && orbit < 0.99 {
+        digits(mut f, contextmenu.Point { x: c.x, y: c.y + offset }, t.charts[t.mode.to_u64()].displayed(), t.figure(d, unit * 0.94, side), 1.0 - orbit)
+    }
+    if words > 0.01 {
+        let font = std.num.min(13.0f32 * t.layout.scale, d * (if sign { 0.045 } else { 0.06 }))
+        if t.layout.scale > 1.0 { font = std.num.max(font, std.num.min(13.0 * t.layout.scale, d * (if sign { 0.056 } else { 0.08 }))) }
+        f.label(caption, rect(b.x + d * 0.23, c.y + d * (unit * 0.51 - 0.01), d * 0.54, font * 1.5), font, 550u32, "center", words)
+    }
+}
+
+/// The number in the ring. It grows with the text even where the ring has to get smaller.
+priv fn Transfer.figure(t: Transfer, d: f32, unit: f32, side: f32) -> f32 {
+    let s = t.layout.scale
+    if s <= 1.0 { return d * unit }
+    std.num.max(d * unit, std.num.min(grow(t.layout.plain * unit, s), side * 0.4))
+}
+
+/// How dark or bright a control gets under the pointer.
+fn Transfer.shade(t: Transfer) -> u32 { if t.style.light { 0x091D35u32 } else { 0xFFFFFFu32 } }
+
+fn Transfer.glow(t: Transfer, id: str) -> f32 {
+    if t.inside && t.held == id { 0.18 } else if t.hover == id && (t.held == "" || t.held == id) { 0.08 } else { 0.0 }
+}
+
+priv fn Transfer.selector(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    let b = t.layout.modes
+    f.plate("modes", b, b.h * 0.5)
+    let w = (b.w - 8.0 - if t.layout.mini { 44.0 } else { 0.0 }) / 3.0
+    let cursor = t.weights[1].value + 2.0 * t.weights[2].value
+    let selected = rect(b.x + 4.0 + cursor * w, b.y + 4.0, w, b.h - 8.0)
+    f.plate("selection", selected, selected.h * 0.5, true)
+    f.fill(selected, selected.h * 0.5, 0xFFFFFFu32, if s.light { 0.115 } else { 0.05 })
+    for n in 0u32..3u32 {
+        let .Some(a) = t.target(mode_id(n)) else { continue }
+        let font = std.num.min(14.0 * t.layout.scale, (w - 6.0) * 0.28)
+        f.fill(rect(a.box.x, selected.y, a.box.w, selected.h), selected.h * 0.5, t.shade(), t.glow(a.id))
+        // The weight stays the same, so a label never changes width.
+        f.label(a.label, a.box, font, 600u32, "center", if s.light { 1.0 } else { 0.86 + 0.14 * t.weights[n.to_u64()].value })
+    }
+}
+
+fn Transfer.total(t: Transfer, mut f: halokit.Frame, b: contextmenu.Box) {
+    f.targets.push(halokit.Target { id: "total", role: "progress", label: "Downlink", number: t.amount, busy: t.state == "busy",
+        value: "${t.status()}, ${halokit.percent(t.amount)}", box: b })
+}
+
+priv fn Transfer.heading(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    let l = t.layout
+    let p = l.panel
+    let x = p.x + l.pad
+    let w = p.w - 2.0 * l.pad - if l.mini { 101.0 } else { 54.0 }
+    let two = l.header >= 57.0 && w >= 126.0
+    let title = std.num.min(23.0f32 * l.scale, std.num.min(w * 0.192, l.header * (if two { 0.366 } else { 0.53 })))
+    let sub = std.num.min(14.0f32 * l.scale, l.header * 0.254)
+    let gap = if two { (sub + 4.0) * 0.5 } else { 0.0f32 }
+    let mid = p.y + l.header * 0.5
+    f.label(if two { "Downlink" } else { t.status() }, rect(x, mid - gap - title * 0.68, w, title * 1.36), title, 680u32)
+    let live = t.state == "active" || t.state == "busy"
+    if two {
+        let inset = if live { sub + 7.0 } else { 0.0f32 }
+        let y = mid + title * 0.62 + 2.0
+        if live {
+            let spinner = s
+            spinner.width = 3.5
+            t.signal.paint(mut f, "signal", rect(x, y - sub * 0.56, sub * 1.12, sub * 1.12), spinner, p, false)
+        }
+        let status = t.status()
+        let gb = (t.amount * 300.0).round().to_u32()
+        let full = "${status}  ·  ${gb / 100u32}.${gb / 10u32 % 10u32}${gb % 10u32} / 3 GB"
+        let text = if w - inset > sub * 11.7 { full.clone() } else { status.clone() }
+        f.label(text, rect(x + inset, y - sub * 0.75, w - inset, sub * 1.5), sub, 490u32, "left", if s.light { 1.0 } else { 0.86 })
+    }
+    if l.header >= 60.0 { t.storage(mut f, rect(x, p.y + l.header - 3.0, p.w - l.pad * 2.0, 5.0), s) }
+    t.total(mut f, rect(x, p.y, w, l.header))
+}
+
+priv fn Transfer.channels(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    let l = t.layout
+    let p = l.panel
+    let x = p.x + l.pad
+    let w = p.w - l.pad * 2.0
+    let h = (p.h - l.header - l.footer) / 3.0
+    let font = std.num.min(16.0f32 * l.scale, std.num.min(w * 0.074, (h - 14.0) * 0.53))
+    let title = font * 1.38
+    let thickness = std.num.min(h - title - 10.0, s.track)
+    let gap = std.num.min(10.0f32, (h - title - thickness) * 0.45)
+    for n in 0u32..3u32 {
+        let y = p.y + l.header + n.to_f32() * h
+        let top = y + (h - title - thickness - gap) * 0.5
+        let symbol = match n { 0u32 => "mountain.2", 1u32 => "cloud", _ => "sun.max" }
+        let color = pigment(n, s)
+        let st = s
+        st.accent = color
+        let end = font * 3.25
+        let left = font * 1.83
+        f.icon(symbol, x + font * 0.67, top + title * 0.5, font * 1.07, 1.0, if s.light { 0x102442u32 } else { color })
+        f.label(channel(n), rect(x + left, top, w - left - end, title), font, 550u32)
+        let bar = t.bars[n.to_u64()]
+        f.label(halokit.percent(bar.displayed()), rect(x + w - end, top, end, title), font, 580u32, "right")
+        bar.paint(mut f, "channel${n}", rect(x, top + title + gap, w, thickness), st, rect(x, y, w, h))
+    }
+}
+
+priv fn Transfer.button_ink(t: Transfer, mut f: halokit.Frame, a: halokit.Target) {
+    let primary = a.id == "main"
+    let glow = if a.disabled { 0.0f32 } else { t.glow(a.id) }
+    let b = halokit.inset(a.box, if a.id == t.pushed { 1.5 * t.push.value } else { 0.0 })
+    let c = center(b)
+    let alpha = if a.disabled { 0.42f32 } else { 1.0f32 }
+    let symbol = match a.id {
+        "style" => "slider.horizontal.3", "finish" => "forward.end.fill", "reset" => "arrow.counterclockwise",
+        "details" => if t.detail { "xmark" } else { "circle.dotted" },
+        "loss" => "wifi.slash",
+        _ => if t.state == "active" || t.state == "busy" { "pause.fill" } else { "play.fill" },
+    }
+    if primary {
+        f.fill(b, b.h * 0.5, 0xF3F9FFu32, 0.94)
+        f.fill(b, b.h * 0.5, 0x0A1929u32, glow * 0.9)
+        let font = 16.0f32 * t.layout.scale
+        let name = t.primary()
+        let left = if name == "Resume" { 2.04f32 } else if name == "Replay" { 1.81f32 } else { 1.56f32 }
+        let label = b.w >= font * (left * 2.0 + 1.86)
+        let shift = if label { left * font } else { 0.0f32 }
+        let dark = 0x0A1929u32
+        f.icon(symbol, c.x - shift, c.y, font * 0.94, 1.0, dark)
+        if label { f.label(name, rect(b.x + font * 1.3, b.y, b.w - font * 1.3, b.h), font, 640u32, "center", 1.0, dark) }
+    } else {
+        if a.id != "details" || !t.detail {
+            f.plate(a.id, b, b.h * 0.5, true)
+        }
+        f.fill(b, b.h * 0.5, t.shade(), glow)
+        let size = (if a.id == "finish" { 16.0f32 } else { 19.0f32 }) * std.num.max(1.0f32, t.layout.scale)
+        f.icon(symbol, c.x, c.y, size, alpha)
+    }
+}
+
+pub fn Transfer.frame(mut t: Transfer, v: contextmenu.View, elapsed_ms: f32, reduced: bool) -> halokit.Frame {
+    t.viewport(v)
+    let l = t.layout
+    let f = halokit.Frame { focus: t.focus.clone() }
+    if l.panel.w <= 0.0 { return f }
+    let s = t.style.resolved()
+    let ms = halokit.limit(elapsed_ms, 0.0, 60000.0)
+    t.run(ms)
+    f.focus = t.focus.clone()
+    f.moving = t.state == "active" || t.state == "busy"
+    let show = !l.mini || t.detail
+    if t.step(ms, s, reduced) { f.moving = true }
+    let _ = t.signal.tick(ms, s, reduced)
+    if l.large {
+        t.large(mut f, s)
+        for a in t.targets.view_of() { f.targets.push(a.clone()) }
+        t.ring(mut f, s)
+        contrast(mut f, s)
+        return f
+    }
+    if show {
+        if l.mini { t.total(mut f, l.dial) }
+        t.dial(mut f, s)
+        t.selector(mut f, s)
+    }
+    if !l.mini || !t.detail {
+        f.plate("panel", l.panel, 36.0)
+        t.heading(mut f, s)
+        t.channels(mut f, s)
+    }
+    for a in t.targets.view_of() {
+        f.targets.push(a.clone())
+        if a.role == "button" { t.button_ink(mut f, a) }
+    }
+    t.ring(mut f, s)
+    contrast(mut f, s)
+    t.name(mut f, ms, reduced || s.response == 0.0)
+    // Below the default size only the text gets smaller, so controls stay easy to hit.
+    let small = halokit.limit(v.scale, 0.5, 1.0, 1.0)
+    if small < 1.0 { for i in 0u64..f.ink.len() { if f.ink[i].kind == "text" { f.ink[i].size *= small } } }
+    f
+}
+
+priv fn Transfer.ring(t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    for a in t.targets.view_of() {
+        if a.id == t.focus {
+            f.ink.push(halokit.Ink { kind: "focus", box: halokit.inset(a.box, 1.0), size: std.num.min(a.box.h * 0.5, 30.0f32),
+                color: if s.light { 0x0A4A9Cu32 } else { 0x96D5FFu32 } })
+        }
+    }
+}
+
+/// Light glass takes dark text and symbols.
+priv fn contrast(mut f: halokit.Frame, s: halokit.Style) {
+    if !s.light { return }
+    for k in 0..f.ink.len() {
+        if f.ink[k].color == 0xFFFFFFu32 && (f.ink[k].kind == "text" || f.ink[k].kind == "icon") { f.ink[k].color = 0x091D35u32 }
+    }
+}

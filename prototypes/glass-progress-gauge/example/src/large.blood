@@ -1,0 +1,438 @@
+namespace downlink
+
+// Dynamic Type. Up to the largest standard size the dashboard reflows with its text. At the accessibility sizes, or where
+// that has no room, the gauge gets a card of its own with its value and caption beside or beneath it. A second card holds
+// everything else in full size, one page at a time.
+
+/// The size of a text that is `size` at the default setting. As in UIKit, titles grow less than running text.
+fn grow(size: f32, scale: f32) -> f32 {
+    if scale <= 1.0 || size <= 17.0 { return size * scale }
+    size * (1.0 + (scale - 1.0) * std.num.max(0.36f32, 1.0 - (size - 17.0) * 0.0377))
+}
+
+/// Does every text of the normal dashboard reach its size in this layout?
+fn Layout.roomy(l: Layout, s: f32) -> bool {
+    if l.panel.w <= 0.0 || l.mini { return false }
+    // The number in the ring.
+    if l.dial.w * 0.172 < grow(l.plain * 0.13, s) * 0.98 { return false }
+    let w = l.panel.w - 2.0 * l.pad
+    let h = (l.panel.h - l.header - l.footer) / 3.0
+    let tab = (l.modes.w - 8.0) / 3.0 - 6.0
+    std.num.min(w * 0.074, (h - 14.0) * 0.53) >= 16.0 * s && l.header * 0.366 >= grow(23.0, s)
+        && (w - 54.0) * 0.192 >= grow(23.0, s) && l.header * 0.254 >= 14.0 * s && tab * 0.28 >= 14.0 * s
+}
+
+fn arrange(v: contextmenu.View) -> Layout {
+    let l = layout(v)
+    let s = halokit.limit(v.scale, 0.5, 3.2, 1.0)
+    if s <= 1.0 { return l }
+    let plain = v
+    plain.scale = 1.0
+    l.plain = layout(plain).dial.w
+    if s <= 1.36 && l.roomy(s) { return l }
+    spread(v, s)
+}
+
+/// Two cards: on either side of a hinge, side by side, or above one another. Without room for two, the gauge joins the pages.
+fn spread(v: contextmenu.View, s: f32) -> Layout {
+    let front = v.lane(contextmenu.Point {})
+    let back = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    if front.w < 140.0 || front.h < 200.0 { front = back }
+    if back.w < 140.0 || back.h < 200.0 { back = front }
+    if back.w < 140.0 || back.h < 200.0 { return Layout {} }
+    let pad = if back.w < 260.0 { 12.0f32 } else { 18.0f32 }
+    let l = Layout { scale: s, pad, large: true }
+    if front != back {
+        // Half a small window gives each side less than a control needs.
+        if front.w >= 210.0 && front.h >= 260.0 && back.h >= 260.0 { l.dial = card(front, s, pad); l.panel = back; return l }
+        l.panel = if front.w * front.h > back.w * back.h { front } else { back }
+        return l
+    }
+    if back.w >= 500.0 && back.w > back.h * 0.9 && back.h >= 250.0 {
+        let w = std.num.clamp(back.w * 0.36, 224.0f32, 340.0f32)
+        l.dial = card(rect(back.x, back.y, w, back.h), s, pad)
+        l.panel = rect(back.x + w + 12.0, back.y, back.w - w - 12.0, back.h)
+        return l
+    }
+    let text = reading(s, back.w - 2.0 * pad)
+    let h = if beside(s, back.w - 2.0 * pad) {
+        2.0 * pad + std.num.max(text.0 * 1.2 + text.1 * LINE, std.num.min(back.h * 0.24, std.num.min(300.0f32, back.w - 2.0 * pad - 16.0 - text.0 * 2.8)))
+    } else { 2.0 * pad + 110.0 + text.0 * 1.2 + text.1 * LINE }
+    // A narrow window breaks the names of its controls into more lines.
+    let least = if back.w < 260.0 { std.num.max(300.0f32, 135.0 * s) } else { 300.0f32 }
+    if back.h - h - 12.0 < least { l.panel = back; return l }
+    l.dial = rect(back.x, back.y, back.w, h)
+    l.panel = rect(back.x, back.y + h + 12.0, back.w, back.h - h - 12.0)
+    l
+}
+
+/// The sizes of the value and of its caption.
+fn reading(s: f32, room: f32) -> (f32, f32) { (std.num.min(grow(38.0, s), room / 2.8), std.num.min(14.0 * s, room / 3.0)) }
+
+/// Is there room for the text beside a ring that is still easy to read?
+fn beside(s: f32, width: f32) -> bool { width - 16.0 - reading(s, width).0 * 2.8 >= 88.0 }
+
+/// A card no higher than the gauge and its text need.
+fn card(lane: contextmenu.Box, s: f32, pad: f32) -> contextmenu.Box {
+    let text = reading(s, lane.w - 2.0 * pad)
+    let words = text.0 * 1.2 + text.1 * LINE
+    let d = std.num.min(std.num.min(330.0f32, lane.w - 2.0 * pad), lane.h - 2.0 * pad - words - 10.0)
+    let h = d + words + 10.0 + 2.0 * pad
+    rect(lane.x, lane.y + (lane.h - h) * 0.5, lane.w, h)
+}
+
+/// A part of the pages: a line of text, a channel, or a control.
+struct Piece {
+    kind: str
+    id: str = ""
+    lines: Vec<str> = Vec.new()
+    size: f32 = 0.0
+    symbol: str = ""
+    /// The value of a channel, and whether it stands beside the name.
+    value: str = ""
+    beside: bool = false
+    index: u32 = 0u32
+    box: contextmenu.Box = contextmenu.Box {}
+    page: u64 = 0u64
+    /// Parts with the same number stay on one page if a page can hold them.
+    group: u32 = 0u32
+}
+
+struct Pages {
+    parts: Vec<Piece> = Vec.new()
+    count: u64 = 0u64
+    at: u64 = 0u64
+    plate: contextmenu.Box = contextmenu.Box {}
+    back: contextmenu.Box = contextmenu.Box {}
+    more: contextmenu.Box = contextmenu.Box {}
+    size: f32 = 1.0
+}
+
+fn has(set: str, c: u32) -> bool {
+    for x in set.chars() { if x == c { return true } }
+    false
+}
+
+/// A little more than San Francisco needs, so a line that fits here fits on the screen.
+fn advance(text: str, size: f32) -> f32 {
+    let w = 0.0f32
+    for c in text.chars() {
+        w += if c > 0x2E7Fu32 { 1.04f32 } else if c == 0xA0u32 { 0.3 } else if c > 127u32 { 0.68 }
+            else if has("iljI.,:;'|! ", c) { 0.3 } else if has("ftr()-/", c) { 0.4 }
+            else if has("mwMW%@", c) { 0.93 } else if c >= 65u32 && c <= 90u32 { 0.74 } else { 0.61 }
+    }
+    w * size
+}
+
+fn wrap(text: str, size: f32, width: f32) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let line = ""
+    for word in text.split(" ") {
+        let next = if line == "" { word.clone() } else { "$line $word" }
+        if line != "" && advance(next, size) > width { lines.push(move line); line = word.clone() } else { line = move next }
+        // A word that is wider than the line goes on below.
+        while advance(line, size) > width && line.len() > 1u64 {
+            let end = line.len()
+            while end > 1u64 && advance(line[0u64..end], size) > width { end = line.floor_char_boundary(end - 1u64) }
+            if end == 0u64 { break }
+            lines.push(line[0u64..end].clone())
+            line = line[end..line.len()].clone()
+        }
+    }
+    if line != "" { lines.push(move line) }
+    lines
+}
+
+const LINE: f32 = 1.24
+const FOOT: f32 = 60.0
+
+/// How much of a row's width its symbol takes, or 0 where the words need it.
+fn symbol_room(size: f32, width: f32) -> f32 { if width - size * 1.45 < size * 5.0 { 0.0 } else { size * 1.45 } }
+
+fn Transfer.gigabytes(t: Transfer) -> str {
+    let gb = (t.amount * 300.0).round().to_u32()
+    "${gb / 100u32}.${gb / 10u32 % 10u32}${gb % 10u32}\u{A0}/ 3\u{A0}GB"
+}
+
+fn Transfer.parts(t: Transfer, s: f32, width: f32, room: f32) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.new()
+    if t.layout.dial.w <= 0.0 {
+        let text = reading(s, width)
+        let words = text.0 * 1.2 + text.1 * LINE
+        let rest = width - 16.0 - text.0 * 2.8
+        let h = if beside(s, width) { std.num.max(std.num.min(std.num.min(150.0f32, rest), room), words) }
+            else { std.num.max(std.num.min(150.0f32, std.num.min(width, room - words)), 44.0f32) + words }
+        out.push(Piece { kind: "gauge", id: "total", size: text.0, box: rect(0.0, 0.0, width, h) })
+    }
+    let title = grow(23.0, s)
+    out.push(Piece { kind: "title", size: title, lines: wrap("Downlink", title, width) })
+    let status = t.status()
+    out.push(Piece { kind: "status", size: 14.0 * s, lines: wrap(status, 14.0 * s, width) })
+    out.push(Piece { kind: "bytes", size: 14.0 * s, lines: wrap(t.gigabytes(), 14.0 * s, width) })
+    for i in 0u64..out.len() {
+        out[i].box.w = width
+        out[i].box.h = std.num.max(out[i].box.h, out[i].size * LINE * out[i].lines.len().to_f32())
+    }
+    out.push(Piece { kind: "storage", box: rect(0.0, 0.0, width, 28.0) })
+    let size = 16.0 * s
+    let icon = symbol_room(size, width - 24.0)
+    let main = wrap(t.primary(), size, width - 24.0 - icon)
+    out.push(Piece { kind: "button", id: "main", size, lines: main.clone(),
+        box: rect(0.0, 0.0, width, std.num.max(50.0f32, size * LINE * main.len().to_f32() + 16.0)) })
+    for n in 0u32..3u32 {
+        let value = halokit.percent(t.bars[n.to_u64()].displayed())
+        let beside = size * 1.45 + advance(channel(n), size) + size * 3.4 <= width
+        let lines = wrap(channel(n), size, width - symbol_room(size, width))
+        let h = size * LINE * lines.len().to_f32() + if beside { 24.0 + 14.0 } else { size * LINE + 14.0 }
+        out.push(Piece { kind: "channel", id: "channel${n}", index: n, size, value: move value, beside, lines: move lines,
+            box: rect(0.0, 0.0, width, h) })
+    }
+    let small = 15.0 * s
+    for n in 0u32..3u32 {
+        // The check mark of the chosen view has room beside each name.
+        let lines = wrap(mode(n), small, width - 30.0 - small)
+        out.push(Piece { kind: "mode", id: mode_id(n), index: n, size: small, group: 1u32,
+            box: rect(0.0, 0.0, width, std.num.max(48.0f32, small * LINE * lines.len().to_f32() + 12.0)), lines: move lines })
+    }
+    for (id, name, symbol) in [("loss", "Simulate signal loss", "wifi.slash"), ("finish", "Complete transfer", "forward.end.fill"),
+        ("reset", "Reset transfer", "arrow.counterclockwise"), ("style", "Customize glass", "slider.horizontal.3")] {
+        let lines = wrap(name, small, width - 28.0 - symbol_room(small, width - 28.0))
+        out.push(Piece { kind: "button", id: id.clone(), symbol: symbol.clone(), size: small,
+            box: rect(0.0, 0.0, width, std.num.max(48.0f32, small * LINE * lines.len().to_f32() + 14.0)), lines: move lines })
+    }
+    out
+}
+
+/// The space above a part that is not the first of its page.
+fn space(before: Piece, next: Piece) -> f32 {
+    if next.kind == "button" { 10.0 } else if next.kind == "mode" && before.kind == "mode" { 0.0 }
+    else if next.kind == "channel" || next.kind == "mode" || next.kind == "title" { 12.0 } else { 0.0 }
+}
+
+/// Breaks the parts into pages and places them in the card.
+fn Transfer.pages(t: Transfer) -> Pages {
+    let l = t.layout
+    let p = l.panel
+    let width = p.w - 2.0 * l.pad
+    let out = Pages { size: l.scale }
+    let room = p.h - 2.0 * l.pad
+    let all = t.parts(out.size, width, room - FOOT - 8.0)
+    // Only a window too small for a single control gets smaller text.
+    for _ in 0u32..12u32 {
+        let most = 0.0f32
+        for a in all.view_of() { most = std.num.max(most, a.box.h) }
+        if most <= room - FOOT - 8.0 { break }
+        out.size *= 0.9
+        all = t.parts(out.size, width, room - FOOT - 8.0)
+    }
+    let tallest = 0.0f32
+    for round in 0u32..2u32 {
+        let limit = if round == 0u32 { room } else { room - FOOT - 8.0 }
+        let page = 0u64
+        let y = 0.0f32
+        tallest = 0.0
+        for i in 0u64..all.len() {
+            let gap = if y == 0.0 { 0.0f32 } else { space(all[i - 1u64], all[i]) }
+            let need = all[i].box.h
+            // The first of a group looks ahead.
+            if all[i].group > 0u32 && all[i - 1u64].group != all[i].group {
+                let sum = 0.0f32
+                for k in i..all.len() {
+                    if all[k].group != all[i].group { break }
+                    sum += all[k].box.h + if k > i { space(all[k - 1u64], all[k]) } else { 0.0 }
+                }
+                if sum <= limit { need = sum }
+            }
+            if y > 0.0 && y + gap + need > limit { page += 1u64; y = 0.0; gap = 0.0 }
+            all[i].page = page
+            all[i].box.y = y + gap
+            y += gap + all[i].box.h
+            tallest = std.num.max(tallest, y)
+        }
+        out.count = page + 1u64
+        if out.count == 1u64 { break }
+    }
+    let foot = if out.count > 1u64 { FOOT + 8.0 } else { 0.0f32 }
+    let h = tallest + foot + 2.0 * l.pad
+    // Beside the gauge the card is centered. Beneath it, they meet.
+    let top = if l.dial.w > 0.0 && l.dial.bottom() <= p.y { p.y } else { p.y + (p.h - h) * 0.5 }
+    out.plate = rect(p.x, top, p.w, h)
+    out.at = std.num.min(t.page, out.count - 1u64)
+    for i in 0u64..all.len() { all[i].box.x = p.x + l.pad; all[i].box.y += top + l.pad }
+    if foot > 0.0 {
+        let half = (width - 10.0) * 0.5
+        out.back = rect(p.x + l.pad, top + h - l.pad - FOOT, half, FOOT)
+        out.more = rect(out.back.right() + 10.0, out.back.y, half, FOOT)
+    }
+    out.parts = move all
+    out
+}
+
+fn Transfer.turn(mut t: Transfer, next: bool) {
+    let p = t.pages()
+    t.page = if next { std.num.min(p.at + 1u64, p.count - 1u64) } else if p.at > 0u64 { p.at - 1u64 } else { 0u64 }
+    t.instant = true
+    t.rebuild()
+}
+
+/// The controls of the page in view, for the pointer, the keyboard and VoiceOver.
+fn Transfer.reach(mut t: Transfer) {
+    let p = t.pages()
+    for a in p.parts.view_of() {
+        if a.page != p.at { continue }
+        if a.kind == "mode" {
+            t.targets.push(halokit.Target { id: a.id.clone(), label: mode(a.index), value: "Indicator", role: "radio",
+                selected: a.index == t.mode, box: a.box })
+        } else if a.kind == "button" {
+            let off = (a.id == "loss" && (t.state == "complete" || t.state == "error")) || (a.id == "finish" && t.state == "complete")
+            let name = match a.id {
+                "main" => "${t.primary()} transfer", "loss" => "Simulate signal loss", "finish" => "Complete transfer",
+                "reset" => "Reset transfer", _ => "Customize glass",
+            }
+            t.button(a.id, a.box, name, off)
+        }
+    }
+    if p.count > 1u64 {
+        t.button(":back", p.back, "Previous page", p.at == 0u64)
+        t.button(":more", p.more, "Next page", p.at + 1u64 >= p.count)
+    }
+    if t.focus != "" && t.target(t.focus) is .None { t.focus = if p.count > 1u64 && p.at > 0u64 { ":back" } else if p.count > 1u64 { ":more" } else { "main" } }
+    if t.held != "" && t.target(t.held) is .None { t.cancel() }
+}
+
+/// The gauge with its value and caption. The middle of the ring has room for a symbol only.
+fn Transfer.gauge(t: Transfer, mut f: halokit.Frame, s: halokit.Style, b: contextmenu.Box, scale: f32) {
+    let text = reading(scale, b.w)
+    let words = text.0 * 1.2 + text.1 * LINE
+    let beside = beside(scale, b.w) && b.h < b.w * 0.9
+    let d = if beside { std.num.min(b.h, b.w - 16.0 - text.0 * 2.8) } else { std.num.min(b.w, b.h - words) }
+    // Ring and words stay together in the middle of a wide card.
+    let gap = halokit.limit(b.w * 0.06, 16.0, 40.0)
+    let all = if beside { d + gap + text.0 * 2.8 } else { d }
+    if all > b.w { gap -= all - b.w; all = b.w }
+    let left = b.x + (b.w - all) * 0.5
+    let ring = if beside { rect(left, b.y + (b.h - d) * 0.5, d, d) } else { rect(left, b.y, d, d) }
+    t.charted(mut f, s, ring)
+    let n = (t.charts[t.mode.to_u64()].displayed() * 100.0).round().to_u32()
+    let value = "${n}%"
+    let top = if beside { b.y + (b.h - words) * 0.5 } else { b.bottom() - words }
+    let x = if beside { ring.right() + gap } else { b.x }
+    let w = if beside { b.right() - x } else { b.w }
+    let align = if beside { "left" } else { "center" }
+    f.label(value, rect(x, top, w, text.0 * 1.2), text.0, 680u32, align)
+    f.label("Total", rect(x, top + text.0 * 1.2, w, text.1 * LINE), text.1, 550u32, align, if s.light { 1.0 } else { 0.86 })
+    t.total(mut f, b)
+}
+
+fn Transfer.large(mut t: Transfer, mut f: halokit.Frame, s: halokit.Style) {
+    let l = t.layout
+    let p = t.pages()
+    if l.dial.w > 0.0 {
+        f.plate("hero", l.dial, 36.0)
+        t.gauge(mut f, s, halokit.inset(l.dial, l.pad), l.scale)
+    }
+    f.plate("panel", p.plate, 36.0)
+    let soft = if s.light { 1.0f32 } else { 0.86f32 }
+    let live = t.state == "active" || t.state == "busy"
+    for a in p.parts.view_of() {
+        if a.page != p.at { continue }
+        let b = a.box
+        let line = a.size * LINE
+        if a.kind == "gauge" { t.gauge(mut f, s, b, p.size); continue }
+        if a.kind == "storage" { t.storage(mut f, rect(b.x, b.y + 12.0, b.w, 7.0), s); continue }
+        if a.kind == "channel" { t.stream(mut f, s, a); continue }
+        if a.kind == "button" { t.wide(mut f, a); continue }
+        if a.kind == "mode" {
+            let on = a.index == t.mode
+            if on {
+                f.plate("selection", b, 18.0, true)
+                f.fill(b, 18.0, 0xFFFFFFu32, if s.light { 0.115 } else { 0.05 })
+                f.icon("checkmark", b.right() - 14.0 - a.size * 0.5, b.y + b.h * 0.5, a.size * 0.8)
+            }
+            f.fill(b, 18.0, t.shade(), t.glow(a.id))
+        }
+        let inset = if a.kind == "mode" { 14.0f32 } else { 0.0f32 }
+        let top = b.y + (b.h - line * a.lines.len().to_f32()) * 0.5
+        for i in 0u64..a.lines.len() {
+            f.label(a.lines[i], rect(b.x + inset, top + line * i.to_f32(), b.w - inset - if a.kind == "mode" { 14.0 + a.size } else { 0.0 }, line), a.size,
+                if a.kind == "title" { 680u32 } else if a.kind == "mode" { 600u32 } else { 490u32 }, "left",
+                if a.kind == "title" || a.kind == "mode" { 1.0 } else { soft })
+        }
+        if a.kind == "status" && live {
+            let end = advance(a.lines[a.lines.len() - 1u64], a.size) + a.size * 0.4
+            let side = a.size * 0.9
+            if end + side <= b.w {
+                let spinner = s
+                spinner.width = 3.5 * p.size
+                t.signal.paint(mut f, "signal", rect(b.x + end, b.bottom() - (line + side) * 0.5, side, side), spinner, b, false)
+            }
+        }
+    }
+    for (id, symbol, b) in [(":back", "chevron.up", p.back), (":more", "chevron.down", p.more)] {
+        if b.w <= 0.0 { continue }
+        let off = (id == ":back" && p.at == 0u64) || (id == ":more" && p.at + 1u64 >= p.count)
+        let spot = halokit.inset(b, if id == t.pushed { 1.5 * t.push.value } else { 0.0 })
+        f.fill(spot, spot.h * 0.5, t.shade(), if off { 0.05 } else { 0.13 + t.glow(id) })
+        f.icon(symbol, spot.x + spot.w * 0.5, spot.y + spot.h * 0.5, std.num.min(30.0f32, 15.0 * p.size), if off { 0.56 } else { 1.0 })
+    }
+}
+
+fn Transfer.stream(t: Transfer, mut f: halokit.Frame, s: halokit.Style, a: Piece) {
+    let b = a.box
+    let line = a.size * LINE
+    let color = pigment(a.index, s)
+    let st = s
+    st.accent = color
+    st.track = std.num.min(s.track * std.num.min(t.layout.scale, 1.4f32), 22.0)
+    let left = if symbol_room(a.size, b.w) > 0.0 { a.size * 1.45 } else { 0.0f32 }
+    let symbol = match a.index { 0u32 => "mountain.2", 1u32 => "cloud", _ => "sun.max" }
+    if left > 0.0 { f.icon(symbol, b.x + a.size * 0.6, b.y + line * 0.5, a.size, 1.0, if s.light { 0x102442u32 } else { color }) }
+    let end = a.size * 3.0
+    for i in 0u64..a.lines.len() {
+        f.label(a.lines[i], rect(b.x + left, b.y + line * i.to_f32(), b.w - left - if a.beside { end } else { 0.0 }, line), a.size, 550u32)
+    }
+    let under = b.y + line * a.lines.len().to_f32()
+    let bar = t.bars[a.index.to_u64()]
+    if a.beside {
+        f.label(a.value, rect(b.right() - end, b.y, end, line), a.size, 580u32, "right")
+        bar.paint(mut f, a.id, rect(b.x, under + 2.0, b.w, 24.0), st, b)
+    } else {
+        f.label(a.value, rect(b.right() - end, under, end, line), a.size, 580u32, "right")
+        bar.paint(mut f, a.id, rect(b.x, under, std.num.max(b.w - end - 8.0, 20.0f32), line), st, b)
+    }
+}
+
+/// A button across the card, with its symbol and its name in full.
+fn Transfer.wide(t: Transfer, mut f: halokit.Frame, a: Piece) {
+    let primary = a.id == "main"
+    let off = (a.id == "loss" && (t.state == "complete" || t.state == "error")) || (a.id == "finish" && t.state == "complete")
+    let b = halokit.inset(a.box, if a.id == t.pushed { 1.5 * t.push.value } else { 0.0 })
+    let glow = if off { 0.0f32 } else { t.glow(a.id) }
+    let radius = std.num.min(b.h * 0.5, 30.0f32)
+    let dark = 0x0A1929u32
+    let line = a.size * LINE
+    let top = b.y + (b.h - line * a.lines.len().to_f32()) * 0.5
+    if primary {
+        f.fill(b, radius, 0xF3F9FFu32, 0.94)
+        f.fill(b, radius, dark, glow * 0.9)
+        let icon = symbol_room(a.size, a.box.w - 24.0)
+        let wide = 0.0f32
+        for text in a.lines.view_of() { wide = std.num.max(wide, advance(text, a.size)) }
+        let left = a.box.x + (a.box.w - icon - wide) * 0.5
+        let symbol = if t.state == "active" || t.state == "busy" { "pause.fill" } else { "play.fill" }
+        if icon > 0.0 { f.icon(symbol, left + a.size * 0.5, top + line * 0.5, a.size * 0.94, 1.0, dark) }
+        for i in 0u64..a.lines.len() {
+            if icon > 0.0 { f.label(a.lines[i], rect(left + icon, top + line * i.to_f32(), wide, line), a.size, 640u32, "left", 1.0, dark) }
+            else { f.label(a.lines[i], rect(a.box.x + 12.0, top + line * i.to_f32(), a.box.w - 24.0, line), a.size, 640u32, "center", 1.0, dark) }
+        }
+        return
+    }
+    let alpha = if off { 0.56f32 } else { 1.0f32 }
+    f.plate(a.id, b, radius, true)
+    f.fill(b, radius, t.shade(), glow)
+    let icon = symbol_room(a.size, a.box.w - 28.0)
+    if icon > 0.0 { f.icon(a.symbol, a.box.x + 14.0 + a.size * 0.5, top + line * 0.5, a.size, alpha) }
+    for i in 0u64..a.lines.len() {
+        f.label(a.lines[i], rect(a.box.x + 14.0 + icon, top + line * i.to_f32(), a.box.w - 28.0 - icon, line), a.size, 600u32, "left", alpha)
+    }
+}

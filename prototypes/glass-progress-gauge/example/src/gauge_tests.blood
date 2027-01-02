@@ -1,0 +1,256 @@
+namespace downlink
+
+fn lens(f: halokit.Frame, id: str) -> halokit.Lens {
+    for l in f.lenses.view_of() { if l.id == id { return l.clone() } }
+    halokit.Lens { id: "", kind: "", box: contextmenu.Box {} }
+}
+
+priv fn wide() -> contextmenu.View { contextmenu.View { width: 880.0, height: 620.0 } }
+
+priv fn over(t: Transfer, id: str) -> contextmenu.Point {
+    for a in t.targets.view_of() { if a.id == id { return center(a.box) } }
+    contextmenu.Point { x: -1.0, y: -1.0 }
+}
+
+priv fn lit(f: halokit.Frame, alpha: f32) -> u64 {
+    let n = 0u64
+    for i in f.ink.view_of() { if i.kind == "fill" && (i.alpha - alpha).abs() < 0.0001 { n += 1u64 } }
+    n
+}
+
+test "charts cross-fade and turn around from where they are" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let p = over(t, "view:1")
+    let _ = t.handle(.Pointer(.Down, p, 0.0))
+    let _ = t.handle(.Pointer(.Up, p, 0.1))
+    let a = t.frame(wide(), 60.0, false)
+    assert(a.moving && lens(a, "dial:0").opacity > 0.1 && lens(a, "arc:0").opacity > 0.1)
+    assert((lens(a, "dial:0").opacity + lens(a, "arc:0").opacity - 1.0).abs() < 0.001)
+    let b = t.frame(wide(), 20.0, false)
+    assert(lens(b, "selection").box.x > lens(a, "selection").box.x)
+    let _ = t.handle(.Activate("view:0"))
+    let c = t.frame(wide(), 0.0, false)
+    assert(lens(c, "arc:0").opacity == lens(b, "arc:0").opacity && lens(c, "window").box == lens(b, "window").box)
+    for _ in 0u32..40u32 { let _ = t.frame(wide(), 16.0, false) }
+    let d = t.frame(wide(), 16.0, false)
+    assert(!d.moving && lens(d, "arc:0").id == "" && lens(d, "dial:0").opacity == 1.0)
+}
+
+test "keyboard changes land on the next frame" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let _ = t.handle(.Focus("view:0"))
+    let _ = t.handle(.Key("right"))
+    let a = t.frame(wide(), 16.0, false)
+    assert(!a.moving && lens(a, "arc:0").opacity == 1.0 && lens(a, "dial:0").id == "")
+    let _ = t.handle(.Focus("reset"))
+    let _ = t.handle(.Key("enter"))
+    let b = t.frame(wide(), 16.0, false)
+    assert(!b.moving && lens(b, "channel0").id == "" && lens(b, "channel0:0").amount == 0.0)
+    t.seek(0.5)
+    t.jump()
+    assert(!t.frame(wide(), 16.0, false).moving)
+}
+
+test "a bar glides into the connecting sweep and back out" {
+    let t = Transfer.new()
+    let last = lens(t.frame(wide(), 0.0, false), "channel0:0")
+    let _ = t.handle(.Activate("main"))
+    for n in 0u32..140u32 {
+        if n == 110u32 { let _ = t.handle(.Activate("main")) }
+        let l = lens(t.frame(wide(), 16.0, false), "channel0:0")
+        assert((l.amount - last.amount).abs() < 0.12 && (l.start - last.start).abs() < 0.12)
+        last = move l
+    }
+    assert(last.start == 0.0)
+}
+
+test "a press shows at once, lets go when it slides off and then does nothing" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let p = over(t, "reset")
+    let out = contextmenu.Point { x: 2.0, y: 2.0 }
+    let _ = t.handle(.Pointer(.Hover, p, 0.0))
+    assert(lit(t.frame(wide(), 16.0, false), 0.08) == 1u64)
+    let _ = t.handle(.Pointer(.Down, p, 0.0))
+    assert(lit(t.frame(wide(), 16.0, false), 0.18) == 1u64)
+    let _ = t.handle(.Pointer(.Move, out, 0.1))
+    let f = t.frame(wide(), 16.0, false)
+    assert(lit(f, 0.18) == 0u64 && lit(f, 0.08) == 0u64)
+    let _ = t.handle(.Pointer(.Move, p, 0.2))
+    assert(lit(t.frame(wide(), 16.0, false), 0.18) == 1u64)
+    let _ = t.handle(.Pointer(.Move, out, 0.3))
+    assert(t.handle(.Pointer(.Up, out, 0.4)) == "" && t.amount == 0.68)
+}
+
+test "names wait once and then follow the pointer" {
+    let t = Transfer.new()
+    let _ = t.frame(wide(), 0.0, false)
+    let _ = t.handle(.Pointer(.Hover, over(t, "loss"), 0.0))
+    for _ in 0u32..30u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "")
+    for _ in 0u32..3u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "loss")
+    let _ = t.handle(.Pointer(.Hover, over(t, "finish"), 0.0))
+    let _ = t.frame(wide(), 16.0, false)
+    assert(t.tip == "finish")
+    let _ = t.handle(.Pointer(.Hover, over(t, "main"), 0.0))
+    for _ in 0u32..30u32 { let _ = t.frame(wide(), 16.0, false) }
+    assert(t.tip == "" && !t.frame(wide(), 16.0, false).moving)
+    let _ = t.handle(.Focus("style"))
+    let _ = t.frame(wide(), 16.0, false)
+    assert(t.tip == "style")
+}
+
+test "the dial sweeps three quarters and keeps the readout aligned" {
+    let t = Transfer.new()
+    let v = contextmenu.View { width: 880.0, height: 620.0 }
+    t.viewport(v)
+    let _ = t.handle(.Activate("view:1"))
+    t.seek(0.5)
+    let f = t.frame(v, 0.0, true)
+    assert(f.lenses[1].start == 0.625 && f.lenses[1].amount == 0.375)
+    assert(f.lenses[2].id == "monitor")
+    assert(f.targets[0].number == 0.5)
+}
+
+test "light and dark choose matching ink and preserve the material settings" {
+    let a = halokit.Style { light: true }.finish(false)
+    let b = halokit.Style {}.finish(false)
+    assert(a.plate.dark_ink && !b.plate.dark_ink)
+    assert(a.plate.red > b.plate.red && a.plate.blur == b.plate.blur)
+}
+
+fn sized(width: f32, height: f32, scale: f32, hinge: contextmenu.Box = contextmenu.Box {}) -> contextmenu.View {
+    contextmenu.View { width, height, scale, touch: true, hinge }
+}
+
+fn devices(scale: f32) -> Vec<contextmenu.View> {
+    [sized(402.0, 740.0, scale), sized(750.0, 350.0, scale), sized(466.0, 620.0, scale), sized(620.0, 430.0, scale),
+        sized(669.0, 900.0, scale, contextmenu.Box { y: 438.0, w: 669.0, h: 12.0 }),
+        sized(900.0, 620.0, scale, contextmenu.Box { x: 438.0, w: 24.0, h: 620.0 }), sized(199.0, 640.0, scale)]
+}
+
+fn off_hinge(b: contextmenu.Box, v: contextmenu.View) -> bool {
+    b.right() <= v.hinge.x + 0.01 || b.x >= v.hinge.right() - 0.01 || b.bottom() <= v.hinge.y + 0.01 || b.y >= v.hinge.bottom() - 0.01
+}
+
+/// Every text and control of a large page: whole, apart, inside, clear of the hinge and easy to hit.
+fn reads(f: halokit.Frame, v: contextmenu.View, scale: f32) {
+    for m in f.ink.view_of() {
+        let b = m.box
+        assert(b.x >= -0.01 && b.y >= -0.01 && b.right() <= v.width + 0.01 && b.bottom() <= v.height + 0.01 && off_hinge(b, v))
+        if m.kind == "text" { assert(advance(m.text, m.size) <= b.w + 0.01 && m.size <= b.h && m.size >= 13.0 * scale - 0.01) }
+    }
+    for l in f.lenses.view_of() {
+        assert(off_hinge(l.box, v))
+        if l.id == "dial:0" { assert(l.box.w >= 56.0) }
+    }
+    let all = f.targets.view_of()
+    for i in 0u64..all.len() {
+        assert(all[i].box.w >= 44.0 && all[i].box.h >= 44.0)
+        for j in i + 1u64..all.len() {
+            let (a, b) = (all[i].box, all[j].box)
+            assert(a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01)
+        }
+    }
+    let texts: Vec<contextmenu.Box> = Vec.new()
+    for m in f.ink.view_of() { if m.kind == "text" { texts.push(m.box) } }
+    for i in 0u64..texts.len() {
+        for j in i + 1u64..texts.len() {
+            let (a, b) = (texts[i], texts[j])
+            assert(a.right() <= b.x + 0.01 || b.right() <= a.x + 0.01 || a.bottom() <= b.y + 0.01 || b.bottom() <= a.y + 0.01)
+        }
+    }
+}
+
+test "default text size leaves the layout as it was" {
+    for v in devices(1.0).view_of() {
+        let l = layout(v)
+        assert(arrange(v) == l && !l.large)
+        let t = Transfer.new()
+        let f = t.frame(v, 0.0, true)
+        for m in f.ink.view_of() { if m.text == "Downlink" && m.kind == "text" && !l.mini && l.header >= 63.0 { assert(m.size == std.num.min(23.0f32, l.header * 0.366)) } }
+    }
+    let t = Transfer.new()
+    let u = Transfer.new()
+    let f = t.frame(sized(402.0, 740.0, 1.0), 0.0, true)
+    let g = u.frame(sized(402.0, 740.0, 0.82), 0.0, true)
+    assert(f.targets == g.targets && f.lenses == g.lenses && f.ink.len() == g.ink.len())
+    for i in 0u64..f.ink.len() {
+        assert(g.ink[i].size == if f.ink[i].kind == "text" { f.ink[i].size * 0.82 } else { f.ink[i].size })
+    }
+}
+
+test "larger standard sizes grow every text, the number in the ring too" {
+    for scale in [1.12f32, 1.24, 1.353] {
+        for v in devices(scale).view_of() {
+            let plain = v
+            plain.scale = 1.0
+            let t = Transfer.new()
+            let u = Transfer.new()
+            let f = t.frame(v, 0.0, true)
+            let g = u.frame(plain, 0.0, true)
+            if t.layout.large { reads(f, v, scale); continue }
+            assert(f.ink.len() == g.ink.len())
+            for i in 0u64..f.ink.len() {
+                let a = f.ink[i]
+                let b = g.ink[i]
+                if a.kind == "text" { assert(a.size >= b.size * (1.0 + (scale - 1.0) * 0.3)) }
+            }
+        }
+    }
+    // The dashboard itself holds the largest standard size on a phone.
+    assert(!arrange(sized(402.0, 740.0, 1.353)).large)
+}
+
+test "accessibility sizes keep the gauge in view and page through every control" {
+    for scale in [1.65f32, 2.35, 3.15] {
+        for v in devices(scale).view_of() {
+            for state in ["", "main", "loss", "finish", "reset", "view:1", "view:2"] {
+                let t = Transfer.new()
+                let _ = t.frame(v, 0.0, true)
+                if state.starts_with("view:") { t.mode = if state == "view:1" { 1u32 } else { 2u32 }; t.refresh(); t.rebuild() }
+                else if state != "" { let _ = t.action(state) }
+                let seen: Set<str> = Set.new()
+                let texts = ""
+                let pages = t.pages().count
+                for n in 0u64..pages {
+                    let f = t.frame(v, 0.0, true)
+                    reads(f, v, scale)
+                    assert(t.pages().at == n)
+                    if t.layout.dial.w > 0.0 { assert(f.targets[0].id == "total" && f.lenses[0].id == "hero") }
+                    for a in f.targets.view_of() { let _ = seen.insert(a.id.clone()) }
+                    for m in f.ink.view_of() { if m.kind == "text" { texts = "${texts}${m.text.replace("\u{A0}", " ").replace(" ", "")}" } }
+                    if n + 1u64 < pages { assert(t.handle(.Activate(":more")) == ":more") }
+                }
+                for id in ["total", "main", "loss", "finish", "reset", "style", "channel0", "channel1", "channel2", "view:0", "view:1", "view:2"] {
+                    assert(seen.contains(id))
+                }
+                for name in ["Downlink", "GB", "Terrain", "Weather", "Infrared", "Rings", "Orbit", "Simulatesignalloss",
+                    "Completetransfer", "Resettransfer", "Customizeglass", "Total"] { assert(texts.contains(name)) }
+                assert(texts.contains(t.status().replace(" ", "")))
+            }
+        }
+    }
+}
+
+test "pages turn by button and swipe, and a press acts on the page in view" {
+    let t = Transfer.new()
+    let v = sized(402.0, 740.0, 3.12)
+    let _ = t.frame(v, 0.0, true)
+    assert(t.handle(.Activate(":back")) == "" && t.page == 0u64)
+    let _ = t.handle(.Pointer(.Down, contextmenu.Point { x: 200.0, y: 600.0 }, 0.0))
+    assert(t.handle(.Pointer(.Up, contextmenu.Point { x: 200.0, y: 500.0 }, 0.1)) == "" && t.page == 1u64)
+    let _ = t.handle(.Pointer(.Down, contextmenu.Point { x: 200.0, y: 500.0 }, 0.2))
+    let _ = t.handle(.Pointer(.Up, contextmenu.Point { x: 200.0, y: 600.0 }, 0.3))
+    assert(t.page == 0u64 && t.state == "paused")
+    while t.target("view:1") is .None { assert(t.handle(.Activate(":more")) == ":more") }
+    let p = over(t, "view:1")
+    let _ = t.handle(.Pointer(.Down, p, 0.4))
+    assert(t.handle(.Pointer(.Up, p, 0.5)) == "view:1" && t.mode == 1u32)
+    // Another size starts from a page that exists.
+    let _ = t.frame(sized(402.0, 740.0, 1.0), 0.0, true)
+    assert(t.target("main") is .Some(_) && t.target(":more") is .None)
+}
