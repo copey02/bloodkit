@@ -1,0 +1,228 @@
+namespace chordkit
+
+struct Item {
+    name: str
+    group: str
+    tag: str
+    detail: str
+    symbol: str
+    photo: str
+}
+
+fn Launcher.matches(l: Launcher) -> Vec<Item> {
+    let items: Vec<Item> = Vec.new()
+    let q = l.query.trim().lower()
+    for i in 0u64..13u64 {
+        let a = match i {
+            0u64 => Item { name: "Water lilies", group: "Files", tag: "Photos", detail: "Kyoto • Pond.jpg", symbol: "photo", photo: "Pond" },
+            1u64 => Item { name: "North coast", group: "Files", tag: "Photos", detail: "Pacific • Coast.jpg", symbol: "photo", photo: "Coast" },
+            2u64 => Item { name: "Last lift", group: "Files", tag: "Photos", detail: "Alps • Lift.jpg", symbol: "photo", photo: "Lift" },
+            3u64 => Item { name: "Field journal", group: "Files", tag: "Notes", detail: "Meet at the pond before sunrise.", symbol: "note.text", photo: "" },
+            4u64 => Item { name: "Contact sheets", group: "Files", tag: "Folders", detail: "3 photographs • On my device", symbol: "folder", photo: "" },
+            5u64 => Item { name: "Photos", group: "Apps", tag: "", detail: "Library • 3 photographs", symbol: "photo", photo: "" },
+            6u64 => Item { name: "Notes", group: "Apps", tag: "", detail: "1 note • Field journal", symbol: "note.text", photo: "" },
+            7u64 => Item { name: "Finder", group: "Apps", tag: "", detail: "Browse local folders", symbol: "folder", photo: "" },
+            8u64 => Item { name: "Focus", group: "Actions", tag: "Shortcuts", detail: if l.focus { "Turn off Do Not Disturb" } else { "Turn on Do Not Disturb" }, symbol: "moon", photo: "" },
+            9u64 => Item { name: "Appearance", group: "Actions", tag: "Shortcuts", detail: "Switch Light and Dark", symbol: "sun.max", photo: "" },
+            10u64 => Item { name: "Reset filters", group: "Actions", tag: "Shortcuts", detail: "Show the whole collection", symbol: "magnifyingglass", photo: "" },
+            11u64 => Item { name: "Studio address", group: "Clipboard", tag: "", detail: "12 Lake Street, Madison", symbol: "doc.on.doc", photo: "" },
+            _ => Item { name: "Color swatch", group: "Clipboard", tag: "", detail: "#1460CC", symbol: "doc.on.doc", photo: "" },
+        }
+        if (l.mode == "" || a.group == l.mode) && (l.tag == "" || a.tag == l.tag)
+            && "${a.name} ${a.tag} ${a.detail} ${a.group}".lower().contains(q) { items.push(move a) }
+    }
+    items
+}
+
+pub struct Launcher {
+    pub query: str = ""
+    pub mode: str = ""
+    pub tag: str = ""
+    pub active: u64 = 0u64
+    pub notice: str = ""
+    pub light: bool = false
+    pub clarity: u64 = 1u64
+    pub focus: bool = false
+    pub photo: str = ""
+    pub image: contextmenu.Box = contextmenu.Box {}
+    pub card: contextmenu.Box = contextmenu.Box {}
+    detail: bool = false
+    compact: bool = false
+    collapsed: bool = false
+    first: u64 = 0u64
+    drag_y: f32 = 0.0
+    pub hand: Hand = Hand {}
+    /// The keys are on a button instead of in the search field.
+    roving: bool = false
+    /// On small screens the results and the preview trade places.
+    turn: Spring = Spring {}
+    told: Spring = Spring {}
+    said: str = ""
+    /// How visible the preview photo is.
+    pub shade: f32 = 0.0
+    cap: u64 = 1u64
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn Launcher.reset(mut l: Launcher) {
+    l.first = 0u64
+    l.active = 0u64
+    l.detail = false
+    l.collapsed = false
+    l.notice = ""
+}
+
+fn Launcher.press(mut l: Launcher, k: str) {
+    if k == "theme" { l.light = !l.light; return }
+    if k == "clarity" { l.clarity = (l.clarity + 1u64) % 3u64; return }
+    if k == "escape" || k == "back" {
+        if l.detail { l.detail = false; return }
+        if l.notice != "" { l.notice = ""; return }
+        if l.query == "" && l.mode == "" && l.tag == "" { l.collapsed = !l.collapsed; return }
+        l.query = ""; l.mode = ""; l.tag = ""; l.reset(); return
+    }
+    let mode = match k { "⌘1" => "Apps", "⌘2" => "Files", "⌘3" => "Actions", "⌘4" => "Clipboard", _ => k.clone() }
+    if mode == "Apps" || mode == "Files" || mode == "Actions" || mode == "Clipboard" {
+        l.mode = if l.mode == mode { "" } else { mode.clone() }
+        l.tag = ""; l.reset(); return
+    }
+    if k == "Photos" || k == "Notes" || k == "Folders" || k == "Shortcuts" {
+        l.tag = if l.tag == k { "" } else { k.clone() }
+        l.reset(); return
+    }
+    let items = l.matches()
+    let n = items.len()
+    if n == 0u64 { return }
+    if k == "up" || k == "down" || k == "tab" || k == "backtab" {
+        let prev = items[l.active].group.clone()
+        let step = if k == "up" || k == "backtab" { n - 1u64 } else { 1u64 }
+        l.active = (l.active + step) % n
+        if (k == "tab" || k == "backtab") && items[0u64].group != items[n - 1u64].group {
+            while items[l.active].group == prev { l.active = (l.active + step) % n }
+        }
+        l.collapsed = false; l.notice = ""; return
+    }
+    for i in 0u64..n {
+        if k == "row${i}" { l.active = i; l.detail = l.compact; l.notice = ""; return }
+    }
+    if k != "enter" && k != "run" { return }
+    if l.collapsed { l.collapsed = false; return }
+    if l.compact && !l.detail { l.detail = true; return }
+    let item = items[l.active]
+    match item.name {
+        "Focus" => {
+            l.focus = !l.focus
+            l.reset()
+            l.notice = if l.focus { "Focus enabled" } else { "Focus disabled" }
+        },
+        "Appearance" => { l.light = !l.light; l.notice = "Appearance changed" },
+        "Reset filters" => { l.query = ""; l.mode = ""; l.tag = ""; l.reset() },
+        _ => {
+            l.notice = if item.group == "Clipboard" { "Selected • ${item.detail}" } else { "Opened • ${item.name}" }
+        },
+    }
+}
+
+/// The pointer moved onto `id`.
+pub fn Launcher.point(mut l: Launcher, id: str) { l.hand.point(id); l.roving = false }
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Launcher.push(mut l: Launcher, id: str) { l.hand.push(id); l.roving = false }
+
+/// Keyboard changes land at once.
+pub fn Launcher.strike(mut l: Launcher, id: str) { l.press(id); l.hand.instant = true }
+
+/// What the pointer or the keyboard is on.
+pub fn Launcher.focus(l: Launcher) -> str { l.hand.hot.clone() }
+
+fn Launcher.leave(mut l: Launcher) { l.roving = false; l.hand.hot = ""; l.hand.keyed = false }
+
+/// Move between the buttons around the results. Going past either end returns to the search field.
+fn Launcher.rove(mut l: Launcher, k: str) {
+    let buttons: Vec<glasscontrols.Target> = Vec.new()
+    for t in l.targets.view_of() { if t.role != "textbox" && !t.id.starts_with("row") { buttons.push(t.clone()) } }
+    let n = buttons.len()
+    if n == 0u64 { return }
+    if !l.roving { l.hand.hot = "" }
+    let end = if k == "backtab" { 0u64 } else { n - 1u64 }
+    if l.roving && (k == "tab" || k == "backtab") && buttons[end].id == l.hand.hot { l.leave(); return }
+    l.roving = l.hand.walk(buttons.view_of(), k)
+}
+
+fn Launcher.key(mut l: Launcher, k: str) {
+    l.hand.instant = true
+    match k {
+        "tab" | "backtab" => {
+            let items = l.matches()
+            // After the last group, Tab goes on to the buttons.
+            let more = k == "backtab" || (items.len() > 0u64 && items[l.active].group != items[items.len() - 1u64].group)
+            if l.roving || !more { l.rove(k) } else { l.strike(k) }
+        },
+        "left" | "right" => if l.roving { l.rove(k) },
+        "enter" => {
+            if l.roving { let id = l.hand.hot.clone(); l.strike(id) } else { l.strike(k) }
+        },
+        "space" => if l.roving { let id = l.hand.hot.clone(); l.strike(id) },
+        "escape" => if l.roving { l.leave() } else { l.strike(k) },
+        "up" | "down" => { if l.roving { l.leave() }; l.strike(k) },
+        "pageup" | "pagedown" => {
+            let n = l.matches().len()
+            if l.roving { l.leave() }
+            if n > 0u64 {
+                l.active = if k == "pageup" { if l.active > l.cap { l.active - l.cap } else { 0u64 } } else { std.num.min(n - 1u64, l.active + l.cap) }
+                l.collapsed = false; l.notice = ""
+            }
+        },
+        _ => if k.starts_with("⌘") { l.strike(k) },
+    }
+}
+
+pub fn Launcher.handle(mut l: Launcher, e: Event) {
+    match e {
+        .Activate(k) => l.press(k),
+        .Key(k) => l.key(k),
+        .Focus(id) => { l.hand.hot = id.clone(); l.roving = id != "" },
+        // Results keep up with typing. The native field stays active while the keys are on a button, so a lone space
+        // there presses it, and anything else goes back to searching.
+        .Filter(q) => {
+            if l.roving && q == "${l.query} " { l.key("space"); return }
+            if l.roving { l.leave() }
+            l.query = q.clone(); l.reset(); l.hand.instant = true
+        },
+        .Scroll(next) => l.press(if next { "down" } else { "up" }),
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in l.targets.view_of() {
+                if t.box.contains(p) && !t.disabled && t.role != "textbox" { id = t.id.clone(); break }
+            }
+            if phase is .Hold || phase is .Down { l.drag_y = p.y }
+            if phase is .Hover || phase is .Down || phase is .Hold { l.roving = false }
+            // Dragging a result moves through the list and no longer opens what it began on.
+            if phase is .Move && l.hand.down.starts_with("row") && std.f32.abs(p.y - l.drag_y) > 34.0 {
+                l.press(if p.y < l.drag_y { "down" } else { "up" })
+                l.drag_y = p.y
+                l.hand.drop(); l.hand.down = "row-drag"
+            }
+            if l.hand.down == "row-drag" { if phase is .Up || phase is .Cancel { l.hand.drop() }; return }
+            if l.hand.pointer(phase, id) { l.press(id) }
+        },
+        .Suspend | .Cancel => { l.hand.drop(); l.roving = false; l.hand.time = -1.0 },
+        _ => {},
+    }
+}
+
+pub fn Launcher.style(l: Launcher) -> glasscontrols.Style {
+    glasscontrols.Style { light: l.light, blur: if l.clarity == 0u64 { 1.5 } else { 6.0 },
+        tint: match l.clarity { 0u64 => 0.14, 1u64 => 0.32, _ => 0.8 } }
+}
+
+/// Set up a named state for captures, such as `light-clear`, `empty` or `detail-light`.
+pub fn Launcher.scene(mut l: Launcher, name: str) {
+    l.light = name.contains("light")
+    l.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    if name.contains("empty") { l.query = "unknown" }
+    if name.contains("typing") { l.query = "coast" }
+    if name.contains("folder") { l.query = "contact" }
+    if name.contains("actions") { l.press("⌘3"); l.press("run") }
+    l.detail = name.contains("detail")
+}
