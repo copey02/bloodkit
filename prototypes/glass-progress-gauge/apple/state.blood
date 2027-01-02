@@ -1,0 +1,109 @@
+namespace halo
+
+pub struct Data { pub media: str = "" }
+
+pub fn init_data() -> Data needs { std.sys.Process } {
+    let bin = std.path.parent(std.sys.Process.self_path() ?? "") ?? "."
+    let root = if bin.ends_with("/MacOS") { std.path.join(bin, "../Resources") } else { bin }
+    Data { media: std.path.join(root, "media") }
+}
+
+pub struct Win {
+    pub transfer: downlink.Transfer = downlink.Transfer.new()
+    pub fraction: f32 = 0.68
+    pub settings: bool = false
+    pub saved: halokit.Style = halokit.Style {}
+    pub color: bloodkit.Color = bloodkit.Color.hex(0x4DD7FFu32, 1.0)
+    pub time: f64 = -1.0
+    pub moving: bool = false
+    pub scene: str = ""
+}
+
+pub enum Msg { Input(halokit.Event), Events(Vec<halokit.Event>, bool), Close, Discard, Reset, Copy, Speak }
+
+pub fn init_win() -> Win needs { std.sys.Env } {
+    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    Win { settings: scene == "settings", scene: move scene }
+}
+
+fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> halokit.Frame {
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
+        w.transfer.viewport(v)
+        let id = match w.scene {
+            "liquid" => "view:1", "orbit" => "view:2", "error" => "loss", "complete" => "finish", "connecting" => "main",
+            _ => "",
+        }
+        if id != "" { let _ = w.transfer.handle(.Activate(id)) }
+        w.scene = ""
+    }
+    let dt = if w.time < 0.0 || w.settings { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
+    // The first frame after idle must not consume time spent asleep.
+    if !w.moving { dt = std.num.min(dt, 16.7) }
+    w.time = now
+    let f = w.transfer.frame(v, dt, reduced)
+    if w.settings { f.moving = false }
+    w.moving = f.moving
+    f
+}
+
+priv fn Win.speak(mut w: Win, mut fx: bloodkit.Effects<Msg>) {
+    let message = w.transfer.take_announcement()
+    if message != "" { fx.announce(message) }
+}
+
+priv fn Win.receive(mut win: Win, event: halokit.Event, mut fx: bloodkit.Effects<Msg>) {
+    if win.settings { return }
+    if event is .Suspend { win.moving = false }
+    let action = win.transfer.handle(event)
+    if action == "style" {
+        win.fraction = win.transfer.amount
+        win.saved = win.transfer.style
+        win.settings = true
+    } else if action != "" {
+        win.speak(mut fx)
+        fx.haptic(bloodkit.HAPTIC_ALIGNMENT)
+    }
+}
+
+pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<Msg>) {
+    let _ = data
+    match msg {
+        .Input(event) => win.receive(event, mut fx),
+        .Events(events, resized) => {
+            for event in events.view_of() {
+                if resized && event is .Pointer(_, _, _) { continue }
+                win.receive(event, mut fx)
+            }
+        },
+        .Speak => win.speak(mut fx),
+        .Close => {
+            if win.fraction != win.transfer.amount { win.transfer.seek(win.fraction) }
+            win.settings = false
+        },
+        .Discard => {
+            win.transfer.style = win.saved
+            win.color = bloodkit.Color.hex(win.saved.accent, 1.0)
+            win.settings = false
+        },
+        .Reset => {
+            win.transfer.style = halokit.Style {}
+            win.color = bloodkit.Color.hex(win.transfer.style.accent, 1.0)
+        },
+        .Copy => { fx.copy_text(win.transfer.style.literal()); fx.announce("Blood style copied") },
+    }
+}
+
+test "native progress adjustments commit on Done and cancel without seeking" {
+    let data = Data {}
+    let w = Win {}
+    let fx = bloodkit.Effects.new<Msg>()
+    let _ = w.present(contextmenu.View { width: 390.0, height: 844.0 }, 0.0, true)
+    on(mut data, mut w, .Input(.Activate("style")), mut fx)
+    w.fraction = 0.28
+    on(mut data, mut w, .Discard, mut fx)
+    assert(w.transfer.amount == 0.68)
+    on(mut data, mut w, .Input(.Activate("style")), mut fx)
+    w.fraction = 0.41
+    on(mut data, mut w, .Close, mut fx)
+    assert(w.transfer.amount == 0.41 && w.transfer.state == "paused")
+}
