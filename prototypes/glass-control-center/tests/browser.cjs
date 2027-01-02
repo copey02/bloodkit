@@ -101,7 +101,7 @@ async function check(browser,backend,scheme){
   await button("choose").press("Enter");await drawn();assert.equal(await p.evaluate(()=>app.state.frame.moving),false);
   await p.keyboard.press("Escape");await drawn();assert.equal(await p.evaluate(()=>document.activeElement.dataset.id),"choose");
   await hit("play");await hit("next");
-  assert.equal((await value("play")).label,"Pause");
+  assert.equal((await value("play")).label,"Pause, Lagoon by Inlet");
   assert(await p.evaluate(()=>app.state.frame.ink.some(m=>m.text==="Lagoon")));
   await shot("playing");await hit("previous");await hit("play");
   await hit("choose");await shot("picker");
