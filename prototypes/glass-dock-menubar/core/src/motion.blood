@@ -1,0 +1,132 @@
+namespace chordkit
+
+/// Critically damped, so it settles without bounce and turns around from where it is.
+@derive(Copy)
+struct Spring { at: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Returns whether it is still on its way. `snap` lands at once.
+fn Spring.run(mut s: Spring, goal: f32, step: f32, snap: bool) -> bool {
+    if snap { s.at = goal; s.speed = 0.0; return false }
+    let h = step * 0.25
+    for _ in 0u64..4u64 {
+        s.speed += (440.0 * (goal - s.at) - 42.0 * s.speed) * h
+        s.at += s.speed * h
+    }
+    if std.f32.abs(goal - s.at) < 0.004 && std.f32.abs(s.speed) < 0.08 { s.at = goal; s.speed = 0.0; return false }
+    true
+}
+
+fn unit(v: f32) -> f32 { std.num.clamp(v, 0.0f32, 1.0f32) }
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+fn blend(a: contextmenu.Box, b: contextmenu.Box, t: f32) -> contextmenu.Box {
+    box(mix(a.x, b.x, t), mix(a.y, b.y, t), mix(a.w, b.w, t), mix(a.h, b.h, t))
+}
+
+/// What the pointer or the keyboard is on, and the clock the springs share.
+pub struct Hand {
+    hot: str = ""
+    down: str = ""
+    /// The keyboard put the highlight here, so the native host draws a focus ring.
+    pub keyed: bool = false
+    touch: bool = false
+    reduced: bool = false
+    instant: bool = false
+    snap: bool = true
+    busy: bool = false
+    time: f64 = -1.0
+}
+
+/// Advance the clock and return the step for the springs.
+fn Hand.beat(mut h: Hand, now: f64, reduced: bool) -> f32 {
+    let first = h.time < 0.0
+    let dt = if first { 0.0f32 } else { std.num.max(0.0f32, (now - h.time).to_f32()) }
+    // The first step after standing still is one frame, however long that was.
+    let step = std.num.min(dt, if h.busy { 0.08f32 } else { 0.0167f32 })
+    h.time = now; h.reduced = reduced
+    h.snap = first || reduced || h.instant
+    h.instant = false; h.busy = false
+    step
+}
+
+fn Hand.run(mut h: Hand, mut s: Spring, goal: f32, step: f32) {
+    if s.run(goal, step, h.snap) { h.busy = true }
+}
+
+/// The pointer moved onto `id`. Sliding off a held control lets go of it, and sliding back takes it again.
+fn Hand.point(mut h: Hand, id: str) {
+    h.keyed = false
+    h.hot = if h.down == "" || id == h.down { id.clone() } else { "" }
+}
+
+/// Show a press the moment it lands.
+fn Hand.push(mut h: Hand, id: str) {
+    h.down = id.clone(); h.keyed = false
+    if id != "" { h.hot = id.clone() }
+}
+
+fn Hand.drop(mut h: Hand) { h.down = ""; h.hot = ""; h.keyed = false }
+
+/// Returns whether a control was released where it was pressed.
+fn Hand.pointer(mut h: Hand, phase: contextmenu.Phase, id: str) -> bool {
+    match phase {
+        .Down | .Hold => h.push(id),
+        .Hover | .Move => h.point(id),
+        .Up => {
+            let hit = id != "" && h.down == id
+            h.down = ""
+            if h.touch { h.hot = "" }
+            return hit
+        },
+        .Cancel => h.down = "",
+        _ => {},
+    }
+    false
+}
+
+/// Tab walks in order. Arrows go to the nearest control that way. Returns whether the key was one of them.
+fn Hand.walk(mut h: Hand, targets: [glasscontrols.Target], k: str) -> bool {
+    let along = k == "left" || k == "right"
+    if k != "tab" && k != "backtab" && k != "up" && k != "down" && !along { return false }
+    let list: Vec<u64> = Vec.new()
+    let at = std.u64.MAX
+    for i in 0u64..targets.len() {
+        if targets[i].disabled || targets[i].role == "textbox" { continue }
+        if targets[i].id == h.hot { at = list.len() }
+        list.push(i)
+    }
+    let n = list.len()
+    if n == 0u64 { return true }
+    let back = k == "backtab" || k == "up" || k == "left"
+    let next = if at == std.u64.MAX { if k == "backtab" { n - 1u64 } else { 0u64 } }
+        else if k == "tab" { (at + 1u64) % n } else if back { (at + n - 1u64) % n } else { at }
+    if at != std.u64.MAX && k != "tab" && k != "backtab" {
+        next = at
+        let from = targets[list[at]].box
+        let best = 1000000.0f32
+        for j in 0u64..n {
+            let b = targets[list[j]].box
+            let dx = b.x + b.w * 0.5 - from.x - from.w * 0.5
+            let dy = b.y + b.h * 0.5 - from.y - from.h * 0.5
+            let ahead = (if along { dx } else { dy }) * (if back { -1.0f32 } else { 1.0f32 })
+            let cost = ahead + std.f32.abs(if along { dy } else { dx }) * 2.0
+            if j != at && ahead > 8.0 && cost < best { best = cost; next = j }
+        }
+    }
+    h.hot = targets[list[next]].id.clone(); h.keyed = true
+    true
+}
+
+/// How strongly to light a control: pressed, hovered or at rest.
+fn Scene.glow(s: Scene, id: str, rest: f32) -> f32 {
+    if s.hot != id { rest } else if s.down == id { rest + 0.18 } else { rest + 0.08 }
+}
+
+/// Ring the control the keyboard is on.
+fn Scene.ring(mut s: Scene, h: Hand) {
+    if !h.keyed { return }
+    let found = contextmenu.Box {}
+    for t in s.frame.targets.view_of() { if t.id == h.hot { found = t.box } }
+    if found.w <= 0.0 { return }
+    let b = inset(found, 2.0, 2.0)
+    s.frame.ink.push(glasscontrols.Ink { kind: "focus", box: b, size: std.num.min(20.0f32, b.h * 0.5) })
+}
