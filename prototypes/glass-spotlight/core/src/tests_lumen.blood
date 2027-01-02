@@ -1,0 +1,78 @@
+namespace chordkit
+
+test "browse, quick actions and escape" {
+    let l = Launcher {}
+    l.handle(.Key("⌘3"))
+    assert(l.matches().len() == 3u64)
+    l.handle(.Key("enter"))
+    assert(l.focus)
+    l.handle(.Key("escape"))
+    l.handle(.Key("escape"))
+    assert(l.mode == "")
+    l.handle(.Filter("LILIES"))
+    assert(l.matches().len() == 1u64)
+    l.handle(.Filter("zzz"))
+    l.handle(.Key("enter"))
+    assert(l.matches().len() == 0u64)
+}
+
+test "selection wraps and tab changes group" {
+    let l = Launcher {}
+    l.handle(.Key("up"))
+    assert(l.active == 12u64)
+    l.handle(.Key("down"))
+    assert(l.active == 0u64)
+    l.handle(.Key("tab"))
+    assert(l.active == 5u64)
+    l.handle(.Key("backtab"))
+    assert(l.active == 4u64)
+}
+
+fn phone() -> contextmenu.View { contextmenu.View { width: 390.0, height: 844.0 } }
+
+fn Launcher.pass(mut l: Launcher, from: u64, n: u64) {
+    for i in from..from + n { let _ = l.frame(phone(), 1.0 + i.to_f64() * 0.0166, false) }
+}
+
+fn Launcher.middle(l: Launcher, id: str) -> contextmenu.Point {
+    for t in l.targets.view_of() { if t.id == id { return contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + 20.0 } } }
+    contextmenu.Point {}
+}
+
+test "a tap turns to the preview and can turn back midway" {
+    let l = Launcher {}
+    l.pass(0u64, 2u64)
+    let p = l.middle("row1")
+    l.handle(.Pointer(.Hold, p)); l.handle(.Pointer(.Up, p)); l.pass(2u64, 5u64)
+    let part = l.turn.at
+    assert(l.active == 1u64 && part > 0.0 && part < 1.0)
+    l.press("back"); l.pass(7u64, 1u64); assert(l.turn.at > part * 0.6)
+    l.pass(8u64, 90u64); assert(l.turn.at == 0.0 && !l.hand.busy)
+    l.handle(.Key("enter")); l.pass(98u64, 1u64); assert(l.turn.at == 1.0 && l.shade == 1.0)
+}
+
+test "sliding off cancels" {
+    let l = Launcher {}
+    l.pass(0u64, 1u64)
+    let p = l.middle("Files")
+    let away = contextmenu.Point { x: 2.0, y: 2.0 }
+    l.handle(.Pointer(.Down, p)); assert(l.hand.hot == "Files" && l.hand.down == "Files")
+    l.handle(.Pointer(.Move, away)); assert(l.hand.hot == "")
+    l.handle(.Pointer(.Up, away)); assert(l.mode == "")
+    l.handle(.Pointer(.Down, p)); l.handle(.Pointer(.Up, p)); assert(l.mode == "Files")
+}
+
+test "tab goes on to the buttons and comes back" {
+    let l = Launcher {}
+    l.pass(0u64, 1u64)
+    l.handle(.Key("up")); l.handle(.Key("tab"))
+    assert(l.roving && l.hand.hot == "Apps")
+    l.handle(.Key("right")); l.handle(.Key("enter")); assert(l.mode == "Files" && l.hand.hot == "Files")
+    l.handle(.Key("home")); assert(l.hand.hot == "Files")
+    l.handle(.Filter(" ")); assert(l.mode == "" && l.query == "" && l.roving)
+    l.handle(.Filter("c")); assert(l.query == "c" && !l.roving)
+    l.handle(.Filter("")); l.press("Files")
+    l.handle(.Key("down")); assert(!l.roving && l.active == 1u64)
+    l.handle(.Key("pagedown")); assert(l.active == 4u64)
+    l.handle(.Key("tab")); l.handle(.Key("backtab")); assert(!l.roving && l.hand.hot == "")
+}

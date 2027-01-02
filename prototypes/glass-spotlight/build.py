@@ -46,6 +46,7 @@ def native():
     src = a.NATIVE / "vendor/bloodkit/src"
     replace(src / "panel_input.blood", "pub struct GlintPanel {", """pub struct GlintPanel {
     pub preview: str
+    pub fade: f32 = 1.0
     pub image: contextmenu.Box""")
     surface = src / "panel_surface.blood"
     marker = "    chord_field(mut rt, mut ctx, win, cr, part)"

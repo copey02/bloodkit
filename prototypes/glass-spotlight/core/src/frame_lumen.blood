@@ -1,7 +1,18 @@
 namespace chordkit
 
+/// Light glass takes on the photo behind it, so it gets a wash that keeps dark text legible. Dark glass gets
+/// one over the bright sky.
+fn Launcher.wash(l: Launcher, mut s: Scene, b: contextmenu.Box, radius: f32) {
+    if l.light { s.fill(b, radius, 0xF9FBFFu32, if l.clarity == 0u64 { 0.46 } else { 0.34 }) }
+    else if l.clarity != 2u64 { s.fill(b, radius, 0x0B1526u32, 0.26) }
+}
+
 fn Scene.pill(mut s: Scene, b: contextmenu.Box, text: str, id: str, on: bool, ink: u32) {
-    s.fill(inset(b, 2.0, 5.0), 18.0, if on { 0x075BCBu32 } else { ink }, if on { 1.0 } else { 0.10 })
+    let face = inset(b, 2.0, 5.0)
+    if on {
+        s.fill(face, 17.0, 0x075BCBu32, 1.0)
+        s.fill(face, 17.0, 0x000000u32, s.glow(id, 0.0))
+    } else { s.fill(face, 17.0, ink, s.glow(id, 0.10)) }
     s.label(text, inset(b, 4.0, 0.0), 13.0, 610u32, "center", if on { 0xFFFFFFu32 } else { ink })
     s.hit(id, text, b, "button", Status { selected: on })
 }
@@ -38,12 +49,15 @@ fn Scene.filters(mut s: Scene, l: Launcher, b: contextmenu.Box, ink: u32) {
 
 fn Launcher.list(mut l: Launcher, mut s: Scene, b: contextmenu.Box, items: Vec<Item>, ink: u32) {
     if items.len() == 0u64 {
-        s.label("No results", b, 18.0, 620u32, "center", ink)
+        let mid = b.y + b.h * 0.5
+        s.label("No results", box(b.x, mid - 24.0, b.w, 26.0), 18.0, 640u32, "center", ink)
+        if b.h >= 60.0 { s.label("Try another word or clear the filters", box(b.x, mid + 4.0, b.w, 20.0), 13.0, 510u32, "center", ink, 0.88) }
         return
     }
     let row = if b.h >= 300.0 { 57.0f32 } else { 45.0f32 }
     let cap = (b.h / row).to_u64()
     if cap == 0u64 { return }
+    l.cap = cap
     if l.active < l.first { l.first = l.active }
     if l.active >= l.first + cap { l.first = l.active + 1u64 - cap }
     for i in l.first..std.num.min(items.len(), l.first + cap) {
@@ -51,7 +65,10 @@ fn Launcher.list(mut l: Launcher, mut s: Scene, b: contextmenu.Box, items: Vec<I
         let r = box(b.x, b.y + (i - l.first).to_f32() * row, b.w, row)
         let selected = i == l.active
         let color = if selected { 0xFFFFFFu32 } else { ink }
-        if selected { s.fill(inset(r, 0.0, 1.0), 14.0, 0x075BCBu32, 1.0) }
+        // The selection follows the keys at once. Under the pointer a row only brightens.
+        let face = inset(r, 0.0, 1.0)
+        if selected { s.fill(face, 14.0, 0x075BCBu32, 1.0) }
+        s.fill(face, 14.0, if selected { 0x000000u32 } else { ink }, s.glow("row${i}", 0.0))
         s.icon(a.symbol, r.x + 24.0, r.y + row * 0.5, 21.0, color)
         s.label(a.name, box(r.x + 46.0, r.y + row * 0.5 - 18.0, r.w - 56.0, 20.0), 15.0, 630u32, "left", color)
         let category = if a.tag == "" { a.group.clone() } else { "${a.group}  /  ${a.tag}" }
@@ -64,18 +81,21 @@ fn Launcher.list(mut l: Launcher, mut s: Scene, b: contextmenu.Box, items: Vec<I
     }
 }
 
-fn Launcher.preview(mut l: Launcher, mut s: Scene, b: contextmenu.Box, a: Item, ink: u32) {
+fn Launcher.preview(mut l: Launcher, mut s: Scene, b: contextmenu.Box, a: Item, show: f32, ink: u32) {
     let h = b.h - 112.0
     if h >= 52.0 {
         let photo = box(b.x + 8.0, b.y + 6.0, b.w - 16.0, h - 8.0)
         s.fill(photo, 16.0, ink, 0.09)
-        if a.photo == "" { s.icon(a.symbol, photo.x + photo.w * 0.5, photo.y + photo.h * 0.5, std.num.min(58.0f32, h - 20.0), ink) }
-        if a.photo != "" { l.image = photo; l.photo = a.photo.clone() }
+        // Native glass gives a symbol 44 points, and a folder is wider than its size.
+        if a.photo == "" { s.icon(a.symbol, photo.x + photo.w * 0.5, photo.y + photo.h * 0.5, std.num.min(30.0f32, h - 20.0), ink) }
+        if a.photo != "" { l.image = photo; l.photo = a.photo.clone(); l.shade = show }
     }
     let bottom = b.bottom()
-    let feedback = if l.notice == "" { a.detail.clone() } else { l.notice.clone() }
     if b.h >= 94.0 { s.label(a.name, box(b.x, bottom - 95.0, b.w, 24.0), 19.0, 680u32, "center", ink) }
-    s.label(feedback, box(b.x, bottom - 70.0, b.w, 21.0), 13.0, 520u32, "center", ink)
+    // What just happened takes the place of the details.
+    let told = l.told.at >= 0.5
+    s.label(if told { l.said.clone() } else { a.detail.clone() }, box(b.x, bottom - 70.0, b.w, 21.0),
+        13.0, 520u32, "center", ink, trade(l.told.at, told))
     let action = if a.group == "Actions" { "Run shortcut" } else if a.group == "Clipboard" { "Select" } else { "Open" }
     let w = std.num.min(184.0f32, if l.compact { b.w - 90.0 } else { b.w })
     let x = if l.compact { b.right() - w } else { b.x + (b.w - w) * 0.5 }
@@ -83,8 +103,14 @@ fn Launcher.preview(mut l: Launcher, mut s: Scene, b: contextmenu.Box, a: Item, 
     s.pill(box(x, bottom - 44.0, w, 44.0), action, "run", true, ink)
 }
 
-pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Frame {
-    let s = Scene { style: Style {} }
+pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
+    l.hand.touch = v.touch
+    let step = l.hand.beat(now, reduced)
+    if l.notice != "" { l.said = l.notice.clone() }
+    l.hand.run(mut l.turn, if l.detail { 1.0 } else { 0.0 }, step)
+    l.hand.run(mut l.told, if l.notice == "" { 0.0 } else { 1.0 }, step)
+    let s = Scene { style: Style {}, hot: l.hand.hot.clone(), down: l.hand.down.clone() }
+    s.frame.moving = l.hand.busy
     let ink = if l.light { 0x081529u32 } else { 0xFFFFFFu32 }
     let a = v.lane(contextmenu.Point {})
     let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
@@ -94,7 +120,7 @@ pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Fra
     let x = a.x + (a.w - w) * 0.5
     let wide = w >= 620.0
     l.compact = !wide && !book
-    l.image = contextmenu.Box {}; l.card = contextmenu.Box {}; l.photo = ""
+    l.image = contextmenu.Box {}; l.card = contextmenu.Box {}; l.photo = ""; l.shade = 0.0
     let narrow = w < 288.0
     let toolbar = if wide { 60.0f32 } else if narrow { 148.0f32 } else { 104.0f32 }
     let host = a.h > 620.0 || (table && a.h > toolbar + 148.0)
@@ -103,6 +129,7 @@ pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Fra
     let y = a.y + std.num.max(0.0f32, (a.h - toolbar - pad - (if table { 0.0f32 } else { height + 12.0 })) * 0.43)
     let bar = box(x, y, w, toolbar)
     s.plate("search", bar, 30.0)
+    l.wash(mut s, bar, 30.0)
     s.icon("magnifyingglass", x + 29.0, y + 30.0, 24.0, ink)
     let modes = if wide { 360.0f32 } else { w - 16.0 }
     let field = box(x + 51.0, y + 8.0, w - 68.0 - (if wide { modes } else { 0.0f32 }), 44.0)
@@ -118,6 +145,7 @@ pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Fra
     let panel = box(x, if table { z.y } else { bar.bottom() + 12.0 }, w, height)
     if !l.collapsed && height >= 154.0 {
         s.plate("results", panel, 26.0)
+        l.wash(mut s, panel, 26.0)
         let inner = inset(panel, 10.0, 8.0)
         let stacked = !wide && height >= (if narrow { 258.0f32 } else { 212.0f32 })
         if wide || stacked {
@@ -132,20 +160,31 @@ pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Fra
         let items = l.matches()
         let split = wide && !book && items.len() > 0u64
         let left = if split { b.w * 0.43 } else { b.w }
-        if !l.compact || !l.detail || items.len() == 0u64 { l.list(mut s, box(b.x, b.y, left, b.h), items, ink) }
-        if items.len() > 0u64 && (!l.compact || l.detail) {
+        let found = items.len() > 0u64
+        let list = if l.compact && found { trade(l.turn.at, false) } else { 1.0 }
+        let m = s.mark()
+        if list > 0.0 || !l.detail { l.list(mut s, box(b.x, b.y, left, b.h), items, ink) }
+        s.dim(m, list)
+        if l.compact && found && l.detail { s.inert(m) }
+        let show = if l.compact { trade(l.turn.at, true) } else { 1.0 }
+        if found && (show > 0.0 || l.detail) {
+            let m = s.mark()
             let p = b
             if book {
                 let pane = box(z.x, panel.y, z.w, height)
                 s.plate("preview", pane, 26.0)
+                l.wash(mut s, pane, 26.0)
                 p = inset(pane, 12.0, 14.0)
             } else if split {
                 s.fill(box(b.x + left + 10.0, b.y, 1.0, b.h), 0.5, ink, 0.18)
                 p = box(b.x + left + 20.0, b.y, b.w - left - 20.0, b.h)
             }
-            l.preview(mut s, p, items[l.active], ink)
+            l.preview(mut s, p, items[l.active], show, ink)
+            s.dim(m, show)
+            if l.compact && !l.detail { s.inert(m) }
         }
     }
+    if l.roving { s.ring(l.hand) }
     l.targets = s.frame.targets.clone()
     s.frame.layout.body = panel
     s.frame

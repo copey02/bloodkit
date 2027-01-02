@@ -15,10 +15,18 @@ Nothing reads personal files, writes the clipboard or changes system settings.
 | --- | --- |
 | ⌘1 through ⌘4 | Toggle Apps, Files, Actions or Clipboard |
 | Up, Down, wheel, drag | Move selection and scroll the visible window |
-| Tab in search | Advance to the next category |
+| Page Up, Page Down | Move the selection by a screenful |
+| Tab, Shift-Tab in search | Move to the next or previous category. After the last one, Tab goes on to the buttons |
+| Arrows, Return and Space on a button | Move between buttons and press them. Up and Down return to the list |
 | Return | Show compact preview or invoke the selected item |
 | Escape | Leave preview, clear feedback or filters, then collapse or restore results |
 | Appearance and clarity buttons | Switch Light/Dark and cycle Regular, Fully Tinted and Ultra Clear |
+
+Search, selection and every key land at once, as befits something opened all
+day. Buttons and results light up as the pointer goes down and act on release.
+Slide off to cancel. On small screens a tap turns from the results to the
+preview on a critically damped spring that can turn around midway. Reduce
+Motion removes it. Pressing a button leaves the caret in the search field.
 
 The [Blood model](core/src/launcher.blood) drives the [layout and hit map](core/src/frame_lumen.blood).
 Small screens switch from results to preview. A book fold puts preview on
@@ -66,19 +74,24 @@ Wasm build and a geometry sweep. The Chrome test needs local Chrome,
 Playwright and pngjs. It runs offline and rewrites the [captures](captures).
 For each renderer and appearance it compares the entire opaque host card
 pixel for pixel across three clarity stops, and checks that the glass
-samples differ. The comparison covers web rendering only.
+samples differ. It also measures the search bar, where a wash keeps text at
+4.5:1 or better over the sky. The comparison covers web rendering only.
 
 ```sh
 tools=$(mktemp -d)
 npm install --prefix "$tools" playwright pngjs
 NODE_PATH="$tools/node_modules" node prototypes/glass-spotlight/tests/browser.cjs
+# Add WebGPU or Canvas to run one renderer.
 python3 -B prototypes/glass-spotlight/build.py apple
 cd build/glass-spotlight/native
 ./bin/bk check
 ./bin/bk lint
 ./bin/bk test
-./bin/bk audit --engine native --no-cache --notes
-./bin/bk audit --engine native --no-cache --stress --notes
+for scene in default clear tinted light light-clear light-tinted typing \
+    empty empty-light actions actions-light detail detail-light folder; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --stress --notes
+done
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/media"
 ```
