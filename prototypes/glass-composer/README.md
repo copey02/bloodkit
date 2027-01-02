@@ -2,6 +2,8 @@
 
 A floating message composer for BloodKit. Start with **Composer.html** and type `@` or `/`. Move with the arrow keys, accept with Return or dismiss with Escape. Shift+Return adds a line. Return sends a message when completion is closed. The send arrow changes to Stop during a local reply.
 
+With a mouse, press a menu, drag and release to pick, or click twice. Touch and the keyboard open it on release. In a menu use the arrows, Home and End, or type the first letters. Tab and Escape close it and return to its button. Buttons act on release and cancel when you slide off. A control without a caption shows its name after half a second, then at once for its neighbors. Changes made with a key land at once. The others run on springs that can turn around midway.
+
 Use **+** to add a photo or file. The browser also accepts paste and drop. Try the waveform twice to insert sample dictation. Neither demo records audio, uploads files or calls a messaging service. Commands insert text and never execute it.
 
 ![Quill with slash suggestions](captures/webgpu-light-commands.png)
@@ -11,14 +13,12 @@ Use **+** to add a photo or file. The browser also accepts paste and drop. Try t
 From this directory with Blood 0.0.25, Python 3 and Node on PATH, run
 
 ```sh
-blood check --all-errors
-blood lint
 python3 -B build.py test
 open ../../build/glass-composer/Composer.html
 open ../../build/glass-composer/Inline.html
 ```
 
-The build runs the core tests and exercises 48 Wasm layout combinations, Unicode drafts, hit targets, queue ownership and instance isolation. Both pages include their assets and import-free Wasm. Append `?canvas` to force software rendering. The main page includes the appearance and motion controls and **Copy Blood initializer**. Inline demonstrates a composer inside another document.
+The build checks and lints the workspace, runs the core tests and exercises 48 Wasm layout combinations, Unicode drafts, hit targets, queue ownership and instance isolation. Both pages include their assets and import-free Wasm. Append `?canvas` to force software rendering. The main page includes the appearance and motion controls and **Copy Blood initializer**. Inline demonstrates a composer inside another document.
 
 ## Embed
 
@@ -64,9 +64,10 @@ npm install --prefix ../../build/glass-composer/tools playwright pngjs
 export NODE_PATH="$PWD/../../build/glass-composer/tools/node_modules"
 node tests/browser.cjs
 node tests/proof.cjs
+# Add WebGPU or Canvas to run one renderer.
 ```
 
-The offline Chrome tests exercise both renderers, the module lifecycle, simulated IME composition events, shortcuts, mirrored controls, simulated viewport segments and increased contrast. The proof regenerates [32 captures](captures/). It compares the unobstructed opaque photo byte for byte across clarity presets and separately checks the visible exterior outside the shadow. It also checks that the surface changes with clarity and that Regular differs between appearances.
+The offline Chrome tests exercise both renderers, the module lifecycle, simulated IME composition events, shortcuts, mirrored controls, simulated viewport segments and increased contrast. The browser suite also covers press, drag and release, slide-off, names, mid-flight reversal, menu keys and the single suggestion highlight. The proof measures text contrast on real pixels, 4.5:1 or better at all three clarity stops in Light and Dark, and regenerates [40 captures](captures/). It compares the unobstructed opaque photo byte for byte across clarity presets and separately checks the visible exterior outside the shadow. It also checks that the surface changes with clarity and that Regular differs between appearances.
 
 The builder reads the shared #122 optics from the toast prototype and stages the Metal hook only in a generated app. WebGPU and Canvas sample the opaque photo. The scrolling HTML conversation uses browser backdrop filtering. The browser pixel assertions cover the photo path. Native Metal pixels still need visual and pixel verification.
 
@@ -78,10 +79,17 @@ Run from this directory on a Mac with the BloodKit toolchain and Xcode. Staging 
 python3 -B build.py apple
 cd ../../build/glass-composer/native
 ./bin/bk check
+./bin/bk lint
+./bin/bk test
 ./bin/bk build mac
 ./bin/bk build ios --framework QuickLook --resource "$PWD/Headlands.jpg"
-./bin/bk audit
-./bin/bk audit --stress
+for scene in default default-clear default-tinted desk desk-clear desk-tinted \
+    suggest voice stack stack-clear stack-tinted files chat settings; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --stress --no-cache --notes
+done
 ```
+
+The audit does not judge text over a picture, and the stress run reports no text on a canvas, so the browser proof carries the contrast check for the photo.
 
 The native editor displays the current completion and moves voice into the Add menu on narrow panes. The Apple adapter estimates the fold at the midpoint on an unfolded Duo. Web hosts can expose two viewport segments. The audits and simulated browser geometry do not verify physical fold behavior. Mac visual inspection, simulator rotation and fold checks, and VoiceOver remain pending on an unlocked desktop.

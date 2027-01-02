@@ -10,6 +10,8 @@ pub struct ComposerSurface {
     pub style: quillkit.Style = quillkit.Style.standard()
     pub artwork: str = ""
     pub queue_count: u64 = 0u64
+    /// Raise it to land the next change at once, as for a keyboard shortcut.
+    pub turn: u64 = 0u64
 }
 
 pub fn ChatComposer.surface<Msg>(mut b: ChatComposer<Msg>, move surface: ComposerSurface) {
@@ -28,10 +30,18 @@ priv fn composer_rect(origin: Rect, box: quillkit.Box) -> Rect {
     Rect.new(origin.x + box.x, origin.y + box.y, box.w, box.h)
 }
 
+/// Each tool keeps to its own box, so a long label at a large text size never runs into its neighbor.
+priv fn composer_tool(mut ctx: RenderContext, k: UiChatLook, b: UiChatButton, r: Rect) needs { BkHost } {
+    ctx_push_clip(mut ctx, r)
+    ui_chat_button(mut ctx, LAYER_GLASS_CHROME, k, b, r, UI_CHAT_PLAIN, false)
+    ctx_pop_clip(mut ctx)
+}
+
 priv fn composer_paint(mut ctx: RenderContext, r: Rect, radius: f32, s: quillkit.Style) {
     let light = ctx.is_light_mode
     let flat = ctx.prefs.reduce_transparency != 0u32 || ctx.prefs.increase_contrast != 0u32
-    let tint = if light { Color.white(s.tint) } else { Color.hex(0x16191Fu32, s.tint) }
+    let cover = s.density(light)
+    let tint = if light { Color.white(cover) } else { Color.hex(0x16191Fu32, cover) }
     if !flat {
         ctx.needs_blur_pyramid = true
         let sigma = s.blur * ctx.scale
@@ -114,7 +124,7 @@ priv fn composer_queue(mut ctx: RenderContext, k: UiChatLook, b: UiChatComposerP
         if count > 1u64 { btn.title = "${count}"; btn.symbol = "" }
         btn.disabled = count <= 1u64
         if btn.disabled { btn.label = "Queued message" }
-        ui_chat_button(mut ctx, layer, k, btn, composer_rect(card, f.next), UI_CHAT_PLAIN, false)
+        composer_tool(mut ctx, k, btn, composer_rect(card, f.next))
     }
     for button in q.buttons {
         let btn = button.clone()
@@ -127,8 +137,9 @@ priv fn composer_queue(mut ctx: RenderContext, k: UiChatLook, b: UiChatComposerP
             ctx_add_hit(mut ctx, hr)
         } else {
             let now = btn.id == chat_part_id(q.id, "send")
-            if now { btn.symbol = "arrow.up.circle" }
-            ui_chat_button(mut ctx, layer, k, btn, composer_rect(card, if now { f.now } else { f.remove }), UI_CHAT_PLAIN, false)
+            if now && f.now.w <= 0.0 { continue }
+            if now { btn.symbol = "arrow.up.circle"; btn.title = "" }
+            composer_tool(mut ctx, k, btn, composer_rect(card, if now { f.now } else { f.remove }))
         }
     }
     ctx_pop_clip(mut ctx)
@@ -186,9 +197,12 @@ priv fn composer_dock(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64,
     let inset: f32 = if k.touch { 12.0 } else { 0.0 }
     let (_, measured) = ui_chat_field_h(mut ctx, look, c, quillkit.text_width(i) + pad * 2.0, s.max_lines.to_u64())
     let lines = ((measured - inset) / k.line).round().to_u32()
-    let dt = fmin_f32(32.0, ((rt.last_now_s - rt.chats[si].composer_time) * 1000.0).to_f32())
+    // The first frame after a rest must not spend the time asleep.
+    let dt = fmin_f32(if rt.chats[si].composer_moving { 32.0 } else { 16.7 }, ((rt.last_now_s - rt.chats[si].composer_time) * 1000.0).to_f32())
     rt.chats[si].composer_time = rt.last_now_s
-    let f = quillkit.frame(mut rt.chats[si].composer_motion, i, lines, dt, ctx_reduce_motion(ctx) || win == 0u64)
+    let land = opts.turn != rt.chats[si].composer_turn
+    rt.chats[si].composer_turn = opts.turn
+    let f = quillkit.frame(mut rt.chats[si].composer_motion, i, lines, dt, land || ctx_reduce_motion(ctx) || win == 0u64)
     rt.chats[si].composer_moving = f.moving
     if f.moving { rt.motion.moves = true }
     let card = Rect.new(x, bottom - f.surface.h, w, f.surface.h)
@@ -227,10 +241,14 @@ priv fn composer_dock(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64,
         c.placeholder = ""
     }
     ui_chat_draw_field(mut rt, mut ctx, win, look, c, editor, k.hint)
+    let top = card.y
     for t in b.tools {
         let name = ui_key_id(t.button.id)
         if name == "suggest" {
-            ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, t, Rect.new(card.x, card.y - 48.0, 166.0, 44.0))
+            // The conversation ends above the suggestion, so neither covers the other.
+            top = card.y - 48.0
+            let sw = fmin_f32(card.w, fmax_f32(120.0, ui_chat_button_w(mut ctx, k, t.button, false)))
+            ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, t, Rect.new(card.x, top, sw, 44.0))
             continue
         }
         let box = if name == "voice" { f.voice } else if name == "add" { f.add } else if name == "agent" { f.agent }
@@ -240,9 +258,11 @@ priv fn composer_dock(mut rt: UiWindowRuntime, mut ctx: RenderContext, win: u64,
         let tool = t.clone()
         if name == "agent" && box.w >= i.agent_width { tool.button.symbol = "asterisk" }
         if name == "add" && i.files > 0u32 && f.visible == 0u32 { tool.button.symbol = "paperclip" }
+        ctx_push_clip(mut ctx, composer_rect(card, box))
         ui_chat_tool(mut rt, mut ctx, win, layer, k, b, fields, tool, composer_rect(card, box))
+        ctx_pop_clip(mut ctx)
         if name != "voice" && name != "add" { ui_ink_fade(mut ctx, layer, mark, f.opacity) }
     }
     composer_send(mut rt, mut ctx, k, b, card, f, s)
-    card.y
+    top
 }

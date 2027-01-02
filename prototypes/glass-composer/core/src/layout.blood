@@ -29,6 +29,12 @@ pub fn Style.resolved(s: Style) -> Style {
     }
 }
 
+/// How much of the glass its colour covers, from 0 to 1. Even Ultra Clear keeps enough for the text on it.
+pub fn Style.density(s: Style, light: bool) -> f32 {
+    let base: f32 = if light { 0.36 } else { 0.3 }
+    base + (1.0 - base) * s.resolved().tint
+}
+
 @derive(Copy, Eq, std.Json)
 pub struct Box {
     pub x: f32 = 0.0
@@ -121,11 +127,10 @@ priv fn Spring.step(mut s: Spring, goal: f32, dt: f32, duration: f32) -> f32 {
     goal
 }
 
-/// Per instance, never global. Keep it across frames, reset it when switching examples.
+/// Per instance, never global. Keep it across frames. Another layout carries on from the one on screen.
 @derive(Copy)
 pub struct Motion {
     ready: bool = false
-    mode: Layout = .Desk
     body: Spring = Spring {}
     tray: Spring = Spring {}
     strip: Spring = Spring {}
@@ -142,9 +147,8 @@ pub fn frame(mut m: Motion, i: Input, lines: u32, elapsed_ms: f32, reduced: bool
     let dt = std.num.clamp(elapsed_ms, 0.0, 1000.0)
     // A fold or a keyboard can shrink the safe area in one frame. Never animate through it.
     let outside = m.body.value + m.strip.value + m.tray.value > i.room
-    let ms = if reduced || outside || !m.ready || m.mode != i.layout { 0.0f32 } else { s.duration }
+    let ms = if reduced || outside || !m.ready { 0.0f32 } else { s.duration }
     m.ready = true
-    m.mode = i.layout
     let wide = row(i)
     let w = i.width
     let hit = target(i)
@@ -209,13 +213,16 @@ pub fn frame(mut m: Motion, i: Input, lines: u32, elapsed_ms: f32, reduced: bool
     let tile_w = std.num.min(std.num.clamp(line * 6.5, 204.0, 380.0), ((w - 16.0 - spare) / std.num.max(1u32, visible).to_f32()).floor() - 8.0)
     let tile = box(12.0, tray + strip - hit - 6.0, tile_w, hit + 2.0)
     let more = if overflow && visible > 0u32 { box(w - 10.0 - hit, tile.y, hit, hit) } else { Box {} }
+    // A narrow pane gives Send now's place to the message. The add menu still has it.
+    let slim = w - 3.0 * hit - 12.0 < hit
+    let ends = if slim { 2.0 * hit } else { 3.0 * hit }
     Frame {
         files: box(0.0, tray, w, strip), tile, visible, more,
         surface: box(0.0, 0.0, w, h), radius, editor, visible_lines: n, add, voice, agent, effort, queue, send, face, face_radius,
         top: box(0.0, 0.0, w, tray),
         next: box(6.0, tray - hit - 2.0, hit, hit),
-        edit: box(hit + 6.0, tray - hit - 2.0, std.num.max(0.0, w - 3.0 * hit - 12.0), hit),
-        now: box(w - hit * 2.0 - 6.0, tray - hit - 2.0, hit, hit),
+        edit: box(hit + 6.0, tray - hit - 2.0, std.num.max(0.0, w - ends - 12.0), hit),
+        now: if slim { Box {} } else { box(w - hit * 2.0 - 6.0, tray - hit - 2.0, hit, hit) },
         remove: box(w - hit - 6.0, tray - hit - 2.0, hit, hit),
         // The tools become legible only once the rising text clears their baseline.
         opacity: std.num.clamp((t - 0.55) / 0.45, 0.0, 1.0), moving,

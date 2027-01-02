@@ -11,12 +11,13 @@ pub struct Win {
     pub effort: bool = true
     pub queue: bool = true
     pub chat: bool = false
+    pub turn: u64 = 0u64
     pub settings: bool = false
     pub files: bool = false
 }
 
 pub enum Msg {
-    Tick(u64, u64), Copy, Assist(str), Change(quillkit.Layout), Scene, Settings, Accent(u32), Limit(u32), Reset, Close, Focus,
+    Tick(u64, u64), Copy, Assist(str), Change(quillkit.Layout), Jump(quillkit.Layout), Scene, Settings, Accent(u32), Limit(u32), Reset, Close, Focus,
     Agent(str), Effort(str), Action(quillkit.Action), Example,
     Choose, Photo, Attach(str), Detach(str), Preview(str), Files,
 }
@@ -37,15 +38,23 @@ fn new_window() -> Win {
 /// Deterministic examples for bk look and the simulator. A normal launch always starts empty.
 pub fn init_win() -> Win needs { std.sys.Env, std.sys.Process } {
     let win = new_window()
-    let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
-    if scene == "pill" { win.layout = .Pill }
+    let name = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
+    // A scene can end in -clear or -tinted.
+    if name.ends_with("-clear") { win.style.tint = 0.0; win.style.blur = 1.0 }
+    if name.ends_with("-tinted") { win.style.tint = 1.0; win.style.blur = 12.0 }
+    let scene = name.replace("-clear", "").replace("-tinted", "")
+    if scene == "desk" { win.layout = .Desk }
     if scene == "chat" { win.chat = true }
-    if scene == "stack" {
+    if scene == "settings" { win.settings = true }
+    if scene == "suggest" { win.state.draft.text = "/" }
+    if scene == "voice" { win.state.control("voice") }
+    if scene == "stack" || scene == "files" {
         win.layout = .Adaptive
         win.state.draft.text = "Try a square crop for the album cover."
         let _ = win.state.act(.Enqueue)
         win.state.draft.text = "Can we give the sky a little more room?"
         win.state.attach(attachment(init_data().print))
+        win.files = scene == "files"
     }
     win
 }
@@ -80,6 +89,7 @@ pub fn on(mut data: Data, mut win: Win, move msg: Msg, mut fx: bloodkit.Effects<
             fx.announce("Initializer copied")
         },
         .Change(mode) => win.layout = mode,
+        .Jump(mode) => { win.layout = mode; win.turn += 1u64 },
         .Scene => win.chat = !win.chat,
         .Settings => win.settings = true,
         .Accent(color) => win.style.accent = color,

@@ -40,6 +40,7 @@ function createComposer(binary) {
       if (!(w > 0)) throw new Error("Invalid composer settings.");
       return w;
     },
+    density(tint, light) { return api.cp_density(tint, light); },
     frame(lines, elapsed, reduced) {
       api.cp_frame(handle, lines, elapsed, reduced);
       return read();

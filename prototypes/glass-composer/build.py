@@ -118,6 +118,7 @@ def apple(bundle_id="dev.bloodkit.quill"):
     replace(runtime, "priv struct UiChatRt {", """priv struct UiChatRt {
     composer_motion: quillkit.Motion = quillkit.Motion.new()
     composer_time: f64 = 0.0
+    composer_turn: u64 = 0u64
     composer_moving: bool = false""")
     call = "ui_chat_dock(mut rt, mut ctx, win, k, chat, fields, dock_x, dock_w, dock_bottom, dock_bottom - view_top)"
     replace(runtime, call, call.replace("ui_chat_dock", "composer_dock")[:-1] + ", si)")
@@ -158,6 +159,8 @@ def main():
     if target == "web":
         web()
     elif target == "test":
+        run("blood", "check", "--all-errors")
+        run("blood", "lint")
         run("blood", "test", "core")
         web()
         run("node", "tests/wasm.cjs")

@@ -19,6 +19,11 @@ let state = engine.act("", draft);
 let dark = matchMedia("(prefers-color-scheme: dark)").matches;
 let mode = 0, gpu, frame, owner, replayTimer, raf, last, serial = 0;
 let rehearsing = false;
+// What the last input was. A change made with a key lands at once.
+let keys = false;
+const input=byKey=>{keys=byKey;demo.toggleAttribute("data-keys",byKey)};
+addEventListener("keydown",()=>input(true),true);
+addEventListener("pointerdown",()=>input(false),true);
 let shouldMeasure = true, lines = 1, previewURL, lastTiles, follow = true;
 const paths = {
   plus:"M12 4v16M4 12h16", close:"M6 6l12 12M6 18 18 6",
@@ -56,7 +61,6 @@ function node(name, text, className) {
 }
 function label(el, value) {
   el.setAttribute("aria-label",value);
-  el.title = value;
 }
 function button(title, action, className) {
   const el = node("button", undefined, className);
@@ -68,7 +72,6 @@ function button(title, action, className) {
 for (const el of document.querySelectorAll("[data-icon]")) {
   const id=el.dataset.icon;
   el.replaceChildren(icon(id,id==="plus" ? 21 : 18,id==="arrow" ? 2.6 : 1.8));
-  if (el.hasAttribute("aria-label")) el.title=el.getAttribute("aria-label");
 }
 // Keep a stable File identity when multiple controls refer to the bundled print.
 let sampleFile;
@@ -115,14 +118,15 @@ function paint(t) {
   raf=0;
   if (shouldMeasure) measurements();
   const still = reduce.matches || !last;
-  const dt = last ? Math.min(40,Math.max(t-last,0)) : 0;
+  // The first frame after a rest must not spend the time asleep.
+  const dt = last ? Math.min(frame.moving?40:16.7,Math.max(t-last,0)) : 0;
   frame=engine.frame(lines,dt*Number($("speed").value),still);
   last=t;
   const f=frame;
   form.style.height=f.surface.h+"px";
   form.style.setProperty("--curve", f.radius+"px");
   const solid = opaque.matches || contrast.matches;
-  const alpha = solid ? 1 : style.tint;
+  const alpha = solid ? 1 : engine.density(style.tint,!dark);
   form.style.setProperty("--alpha",alpha);
   form.style.setProperty("--blur",style.blur+"px");
   form.style.setProperty("--sat",style.saturation);
@@ -235,7 +239,7 @@ function action(kind="", added=[], removed="") {
   const keep=new Set([...state.retained,...state.draft.files.map(f=>f.key)]);
   for (const key of files.keys()) if (!keep.has(key) && !sentKeys.has(key)) files.delete(key);
   if (kind==="edit") editor.focus({preventScroll:true});
-  assist();renderSelectors();requestPaint();
+  assist();renderSelectors();requestPaint(true,keys && kind!=="" && kind!=="input");
 }
 
 function readableSize(file) {
@@ -264,7 +268,7 @@ function previewClean() {
 function openDialog(name) {
   previewClean();
   $("filename").textContent=name;
-  $("filename").title=name;
+  $("preview").toggleAttribute("data-still",keys);
   demo.style.setProperty("--viewer", Math.max(120,demo.clientHeight*.78-68)+"px");
   if (!$("preview").open) $("preview").showModal();
 }
@@ -348,6 +352,7 @@ function layoutAttachments(f) {
   if ($("more")) box($("more"),f.more,0,f.files.y);
 }
 function hideMenu(focus=false) {
+  menu.toggleAttribute("data-still",keys);
   menu.hidden=true;
   owner?.setAttribute("aria-expanded","false");
   if (focus) owner?.focus({preventScroll:true});
@@ -366,16 +371,72 @@ function openMenu(id,build) {
   hideMenu();hideTuner();
   if (same) return;
   owner=el;el.setAttribute("aria-expanded","true");
+  typed="";
   menu.replaceChildren();
-  function option(title,symbol,fn,check=false) {
+  function option(title,symbol,fn,check) {
     const entry=button(title,()=>{hideMenu(true);fn()});
+    entry.tabIndex=-1;
+    entry.setAttribute("role",check===undefined?"menuitem":"menuitemradio");
+    if (check!==undefined) entry.setAttribute("aria-checked",String(check));
     entry.append(icon(symbol,16),node("span",title));
     if (check) entry.append(icon("check",15,2.3));
     menu.append(entry);
   }
   build(option);
   menu.hidden=false;positionMenu();
-  menu.querySelector("button")?.focus({preventScroll:true});
+  // A pointer highlights what it is over. A key starts at the current choice.
+  (keys && (menu.querySelector("[aria-checked=true]") || menu.querySelector("button")) || menu).focus({preventScroll:true});
+}
+// With a mouse a menu opens on press, so press, drag and release picks in one motion. Touch and keys open it on click.
+let held=null, typed="";
+function opens(id,open) {
+  const el=$(id);
+  el.setAttribute("aria-haspopup","menu");
+  el.addEventListener("pointerdown",e=>{
+    if (e.pointerType!=="mouse" || e.button || e.ctrlKey) return;
+    held={x:e.clientX,y:e.clientY,at:e.timeStamp};
+    open();
+  });
+  el.addEventListener("mousedown",e=>e.preventDefault());
+  el.addEventListener("click",()=>{if (!held) open()});
+}
+document.addEventListener("pointerup",e=>{
+  if (!held || e.pointerType!=="mouse") return;
+  const meant=Math.hypot(e.clientX-held.x,e.clientY-held.y)>6 || e.timeStamp-held.at>300;
+  setTimeout(()=>{held=null});
+  if (!meant || menu.hidden || owner?.contains(e.target)) return;
+  const entry=menu.contains(e.target) && e.target.closest("button");
+  if (entry) entry.click(); else if (!menu.contains(e.target)) hideMenu();
+});
+addEventListener("pointercancel",()=>{held=null});
+menu.addEventListener("pointermove",e=>{
+  const entry=e.pointerType==="mouse" && e.target.closest("button");
+  if (entry && entry!==document.activeElement) entry.focus({preventScroll:true});
+});
+menu.addEventListener("pointerleave",()=>{if (!menu.hidden) menu.focus({preventScroll:true})});
+// Letters typed together find an item. The same letter again moves to the next one that starts with it.
+let typedAt=0;
+function menuKey(e) {
+  const options=[...menu.querySelectorAll("button")], at=options.indexOf(document.activeElement), n=options.length;
+  let to=-1;
+  if (e.key==="ArrowDown") to=(at+1)%n;
+  else if (e.key==="ArrowUp") to=at<0 ? n-1 : (at+n-1)%n;
+  else if (e.key==="Home") to=0;
+  else if (e.key==="End") to=n-1;
+  else if (e.key==="Tab") { e.preventDefault();hideMenu(true);return; }
+  else if (e.key.length===1 && e.key!==" " && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const key=e.key.toLowerCase();
+    typed=e.timeStamp-typedAt<1000 ? typed+key : key;
+    typedAt=e.timeStamp;
+    const same=[...typed].every(c=>c===key), find=same?key:typed;
+    for (let k=same?1:0;k<=n && to<0;k++) {
+      const i=(Math.max(at,same?-1:0)+k)%n;
+      if (options[i].textContent.toLowerCase().startsWith(find)) to=i;
+    }
+  } else return;
+  e.preventDefault();
+  options[to]?.focus({preventScroll:true});
+  options[to]?.scrollIntoView({block:"nearest"});
 }
 function choose(id,choices) {
   openMenu(id==="agent"||id==="effort" ? ($(id).hidden?"add":id):id, option=>{
@@ -402,6 +463,7 @@ function openAdd() {
     if (editor.value.trim() || state.draft.files.length) option("Queue draft","clockPlus",()=>action("enqueue"));
     if (!editor.value.trim()) option("Try a longer draft","edit",()=>{editor.value=example;editor.focus({preventScroll:true});requestPaint()});
     if (!state.draft.files.length) option("Queue an example","clock",addExample);
+    if (state.count && $("now").hidden && !$("top").hidden) option("Send queued message","sendNow",()=>action("now"));
     if (state.count && $("top").hidden) {
       option("Edit queued message","edit",()=>action("edit"));
       option("Send queued message","sendNow",()=>action("now"));
@@ -414,13 +476,14 @@ function openAdd() {
   });
 }
 $("files").onchange=e=>{attach(e.target.files);e.target.value=""};
-$("add").onclick=openAdd;
-$("agent").onclick=()=>choose("agent",models);
-$("effort").onclick=()=>choose("effort",efforts);
+opens("add",openAdd);
+opens("agent",()=>choose("agent",models));
+opens("effort",()=>choose("effort",efforts));
 $("queue").onclick=enqueue;
 for (const id of ["next","edit","now","remove"]) $(id).onclick=()=>action(id);
 $("close").onclick=()=>$("preview").close();
-$("preview").onclose=previewClean;
+// The contents stay while the card fades.
+$("preview").onclose=()=>setTimeout(()=>{if (!$("preview").open) previewClean()},140);
 $("preview").onclick=e=>{if (e.target===$("preview")) $("preview").close()};
 function isFile(e) {return e.dataTransfer?.types.includes("Files")}
 demo.addEventListener("dragover",e=>{
@@ -464,21 +527,27 @@ function assist(){
   label($("send"),a.streaming?"Stop response":"Send message");
   $("counter").textContent=a.listening?"Voice preview":a.characters+(a.characters===1?" character":" characters")+" · ~"+a.tokens+(a.tokens===1?" token":" tokens");
   $("counter").hidden=!a.listening&&!a.characters;
-  popup.replaceChildren();
   popup.hidden=composing||!a.choices.length||editor.selectionEnd!==editor.value.length;
   editor.setAttribute("aria-expanded",String(!popup.hidden));
   editor.removeAttribute("aria-activedescendant");
-  if(popup.hidden)return;
-  a.choices.forEach((choice,i)=>{
-    const item=button(choice,()=>{
-      for(let n=0;n<a.choices.length&&state.assist.index!==i;n++)state=engine.act("down",draft);
-      action("accept");editor.focus();
-    },"suggestion");
-    item.textContent=choice;item.id="choice"+i;item.setAttribute("role","option");
-    item.setAttribute("aria-selected",String(i===a.index));
-    item.onmousedown=e=>e.preventDefault();popup.append(item);
-  });
+  if(popup.hidden){popup.replaceChildren();return}
+  // Keep the rows while the list is the same, so a press can end on the one it started on.
+  if(a.choices.join()!==[...popup.children].map(el=>el.textContent).join()){
+    popup.replaceChildren(...a.choices.map((choice,i)=>{
+      const item=button(choice,()=>{pick(i);action("accept");editor.focus()},"suggestion");
+      item.textContent=choice;item.id="choice"+i;item.tabIndex=-1;item.setAttribute("role","option");
+      item.onmousedown=e=>e.preventDefault();
+      item.onpointermove=e=>{if(e.pointerType==="mouse"&&state.assist.index!==i){pick(i);assist()}};
+      return item;
+    }));
+  }
+  [...popup.children].forEach((el,i)=>el.setAttribute("aria-selected",String(i===a.index)));
+  popup.children[a.index].scrollIntoView({block:"nearest"});
   editor.setAttribute("aria-activedescendant","choice"+a.index);
+}
+// The pointer and the arrow keys move one selection.
+function pick(i){
+  for(let n=0;n<state.assist.choices.length&&state.assist.index!==i;n++)state=engine.act("down",draft);
 }
 voice.onclick=()=>{
   if(state.assist.listening)editor.setRangeText("Keep the warm light.",editor.selectionStart,editor.selectionEnd,"end");
@@ -506,7 +575,7 @@ function paintGlass(f,solid){
   const rect=form.getBoundingClientRect(),b=art.getBoundingClientRect();
   const p={x:rect.left-b.left+rect.width/2,y:rect.top-b.top+rect.height/2,w:rect.width,h:rect.height,
     radius:f.radius,tension:0,br:0,bx:0,by:0,opacity:1};
-  const glass=[.9,style.saturation,style.blur,+!dark,...(dark?[.08,.09,.12]:[1,1,1]),solid?1:style.tint];
+  const glass=[.9,style.saturation,style.blur,+!dark,...(dark?[.08,.09,.12]:[1,1,1]),solid?1:engine.density(style.tint,!dark)];
   const canvas=gpu?$("metal"):$("software");
   try{(gpu||cpu).draw(canvas,p,{width:b.width,height:b.height,image:art},glass,devicePixelRatio,solid)}
   catch(error){if(!gpu)throw error;fallback()}
@@ -522,11 +591,13 @@ const controls=[
   ["duration","Growth",0,480,10," ms"],["max_lines","Line limit",1,12,1,""]
 ];
 function hideTuner() {
+  tuner.toggleAttribute("data-still",keys);
   tuner.hidden=true;
   $("settings").setAttribute("aria-expanded","false");
 }
 $("settings").onclick=()=>{
   hideMenu();
+  tuner.toggleAttribute("data-still",keys);
   tuner.hidden=!tuner.hidden;
   $("settings").setAttribute("aria-expanded",String(!tuner.hidden));
 };
@@ -567,7 +638,8 @@ $("copy").onclick=async()=>{
     $("source").hidden=false; $("source").value=code; $("source").select();
   }
 };
-function moveHighlight() {
+function moveHighlight(still=true) {
+  picker.toggleAttribute("data-still",still);
   const el=items[mode];
   highlight.style.width=el.offsetWidth+"px";
   highlight.style.transform="translateX("+el.offsetLeft+"px)";
@@ -581,13 +653,13 @@ function setActive(i) {
     el.toggleAttribute("data-active",j===i);
     if (i===j) el.setAttribute("aria-current","true"); else el.removeAttribute("aria-current");
   });
-  moveHighlight();
+  moveHighlight(keys);
   try {
     const url=new URL(location);
     url.searchParams.set("v",i+1);
     history.replaceState(null,"",url);
   } catch { /* An embedded frame may disallow URL changes. */ }
-  requestPaint(true,true);
+  requestPaint(true,keys);
 }
 // Rehearse with inert text. A replay never modifies a draft, its selection or its undo history.
 function stopReplay() {
@@ -622,14 +694,7 @@ document.addEventListener("keydown",e=>{
     else editor.blur();
     return;
   }
-  if (!menu.hidden) {
-    if (["ArrowUp","ArrowDown"].includes(e.key)) {
-      e.preventDefault();
-      const options=[...menu.querySelectorAll("button")];
-      options[(options.indexOf(document.activeElement)+(e.key==="ArrowDown"?1:-1)+options.length)%options.length].focus();
-    }
-    return;
-  }
+  if (!menu.hidden) { menuKey(e); return; }
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase()==="u") {
     e.preventDefault(); $("files").click(); return;
   }
@@ -645,7 +710,48 @@ document.addEventListener("focusin",e=>{
   if (e.target===editor) stopReplay();
   if (owner && !menu.contains(e.target) && !owner.contains(e.target)) hideMenu();
 });
+// Controls without a caption show their name. The first waits 500 ms, its neighbors follow at once for 300 ms,
+// and a key shows it at once. A press takes it away.
+const tip=$("tip");
+let tipOwner=null, tipTimer, tipEnd=-1e9;
+function caption(el) {
+  if (!el || el.closest("#menu,#choices,dialog") || el.getAttribute("aria-expanded")==="true") return "";
+  const text=el.textContent.trim(), cut=[...el.querySelectorAll("span,strong")].some(s=>s.scrollWidth>s.clientWidth+1);
+  return !text || /^[\d+↻]+$/.test(text) || cut ? el.getAttribute("aria-label")||"" : "";
+}
+function hideTip() {
+  clearTimeout(tipTimer);
+  if (!tip.hidden) tipEnd=performance.now();
+  tip.hidden=true;
+}
+function showTip(still) {
+  const text=caption(tipOwner), host=demo.getBoundingClientRect(), r=tipOwner?.getBoundingClientRect();
+  if (!text || !r.width) return;
+  tip.textContent=text;
+  tip.toggleAttribute("data-still",still);
+  tip.hidden=false;
+  const x=Math.max(8,Math.min(r.left-host.left+(r.width-tip.offsetWidth)/2,host.width-tip.offsetWidth-8));
+  const above=r.top-host.top-tip.offsetHeight-6;
+  tip.toggleAttribute("data-below",above<8);
+  tip.style.left=x+"px";
+  tip.style.top=(above<8 ? r.bottom-host.top+6 : above)+"px";
+}
+function aimTip(el,still) {
+  if (el===tipOwner) return;
+  hideTip();
+  tipOwner=el;
+  if (!caption(el)) return;
+  if (still || performance.now()-tipEnd<300) showTip(true);
+  else tipTimer=setTimeout(()=>showTip(false),500);
+}
+demo.addEventListener("pointermove",e=>{if (e.pointerType==="mouse" && !e.buttons) aimTip(e.target.closest("button"),false)});
+demo.addEventListener("pointerleave",()=>aimTip(null,false));
+demo.addEventListener("focusin",e=>{if (keys) aimTip(e.target.closest("button"),true)});
+demo.addEventListener("focusout",()=>{if (keys) aimTip(null,true)});
+addEventListener("pointerdown",hideTip,true);
+addEventListener("keydown",e=>{if (e.key==="Escape" || e.key==="Enter" || e.key===" ") hideTip()},true);
 function resize() {
+  hideTip();
   if (!embedded) {
     demo.setAttribute("data-full","");
     demo.style.height=Math.floor(window.visualViewport?.height || innerHeight)+"px";

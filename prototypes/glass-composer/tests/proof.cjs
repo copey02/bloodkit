@@ -7,6 +7,17 @@ const {PNG}=require("pngjs");
 const out=resolve(__dirname,"../../../build/glass-composer");
 const folder=resolve(__dirname,"../captures");
 mkdirSync(folder,{recursive:true});
+const channel=v=>(v/=255)<=.03928?v/12.92:((v+.055)/1.055)**2.4;
+const lum=c=>.05+.2126*channel(c[0])+.7152*channel(c[1])+.0722*channel(c[2]);
+// The lowest contrast of an ink over any pixel of an empty area.
+function contrast(png,x,y,w,h,ink){
+  let low=21;
+  for(let j=Math.ceil(y);j<y+h;j++)for(let i=Math.ceil(x);i<x+w;i++){
+    const k=(j*png.width+i)*4,a=lum([png.data[k],png.data[k+1],png.data[k+2]]),b=lum(ink);
+    low=Math.min(low,Math.max(a,b)/Math.min(a,b));
+  }
+  return low;
+}
 async function check(browser,backend,scheme){
   const p=await browser.newPage({offline:true,colorScheme:scheme,viewport:{width:860,height:560},reducedMotion:"reduce"});
   p.setDefaultTimeout(6000);
@@ -33,6 +44,20 @@ async function check(browser,backend,scheme){
     const card=await shot(name);
     const box=await p.locator("#composer").boundingBox();
     assert.equal(box.height,48);
+    const inks=await p.evaluate(()=>{
+      const c=document.createElement("canvas").getContext("2d",{willReadFrequently:true});
+      return Object.fromEntries(["--ink","--hint"].map(name=>{
+        c.fillStyle=getComputedStyle(demo).getPropertyValue(name);c.fillRect(0,0,1,1);
+        return [name,[...c.getImageData(0,0,1,1).data].slice(0,3)];
+      }));
+    });
+    // Right of the placeholder, which spans the photo's darkest and brightest water, and above and below it.
+    for(const [what,x,y,w,h] of [["middle",box.x+176,box.y+8,box.width-280,32],["edge",box.x+54,box.y+6,90,6]])
+      for(const [ink,rgb] of Object.entries(inks)){
+        const low=contrast(card,x,y,w,h,rgb);
+        if(process.env.PROBE)console.log(backend,scheme,name,what,ink,low.toFixed(2));
+        else assert(low>=4.5,[scheme,name,what,ink,"contrast",low].join(" "));
+      }
     const row=Math.floor(box.y+24)*card.width;
     const face=card.data.subarray((row+420)*4,(row+480)*4);
     if(previous)assert(!face.equals(previous));
@@ -58,12 +83,17 @@ async function check(browser,backend,scheme){
   await input.fill("Keep the lighthouse in focus.\nLeave more space above the birds.\nTry a warmer sunset.");
   await shot("multiline");
   assert((await p.locator("#composer").boundingBox()).height>80);
-  await p.locator("#add").click();await p.getByRole("button",{name:"Attach this print"}).click();
+  await p.locator("#add").click();await p.getByRole("menuitem",{name:"Attach this print"}).hover();
+  await p.waitForFunction(()=>!menu.getAnimations().length);await shot("menu");
+  await p.getByRole("menuitem",{name:"Attach this print"}).click();
   await shot("attachment");
   await input.fill("/");await input.press("ArrowDown");await shot("commands");
   await input.press("Escape");assert(await p.locator("#choices").isHidden());
   await input.fill("/su");await input.press("Enter");assert.equal(await input.inputValue(),"/summarize ");
-  await p.locator("#voice").click();await shot("voice");await p.locator("#voice").click();
+  await p.mouse.move(430,200);await p.locator("#night").hover();await p.waitForSelector("#tip:not([hidden])");await shot("name");
+  await p.locator("#voice").click();
+  assert.equal(await p.locator("#voice").evaluate(el=>getComputedStyle(el).color),scheme==="light"?"rgb(168, 15, 53)":"rgb(255, 138, 159)");
+  await shot("voice");await p.locator("#voice").click();
   await input.press("Enter");await p.waitForSelector("#send[data-stop]");
   await p.waitForFunction(()=>document.querySelector(".reply")?.textContent.length>8);
   await shot("stream");await send.click();await idle();
@@ -110,9 +140,9 @@ async function embed(browser){
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try{
     await embed(browser);
-    for(const backend of ["webgpu","canvas"]){
-      const light=await check(browser,backend,"light"),dark=await check(browser,backend,"dark");
+    await Promise.all((process.argv[2]?[process.argv[2].toLowerCase()]:["webgpu","canvas"]).map(async backend=>{
+      const [light,dark]=await Promise.all(["light","dark"].map(scheme=>check(browser,backend,scheme)));
       assert(!light.equals(dark));
-    }
+    }));
   }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
