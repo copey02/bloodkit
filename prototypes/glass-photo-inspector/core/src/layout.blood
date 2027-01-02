@@ -1,18 +1,19 @@
 namespace chordkit
 
-fn Studio.stage(mut d: Studio, mut s: Scene, v: contextmenu.View, photo: Photo) {
+fn Studio.stage(mut d: Studio, mut s: Scene, v: contextmenu.View, photo: Photo) -> bool {
     let w = v.width
     let h = v.height
     let ratio = match d.aspect { 1u64 => 1.0f32, 2u64 => 4.0f32 / 3.0, 3u64 => 16.0f32 / 9.0, _ => w / h }
     let cw = std.num.min(w,h * ratio)
     let ch = std.num.min(h,w / ratio)
-    d.crop = box((w - cw) * 0.5,(h - ch) * 0.5,cw,ch)
+    if d.size.x != w || d.size.y != h { d.size = contextmenu.Point { x: w, y: h }; d.glide = false }
     let pw = if d.turn % 2u64 == 0u64 { photo.w } else { photo.h }
     let ph = if d.turn % 2u64 == 0u64 { photo.h } else { photo.w }
     let fill = std.num.max(cw / pw,ch / ph)
     let scale = if d.fit { std.num.min(cw / pw,ch / ph) } else { fill * d.zoom.to_f32() / 100.0 }
     if d.fit { d.zoom = (scale / fill * 100.0 + 0.5).to_u64() }
-    d.image = box((w - pw * scale) * 0.5,(h - ph * scale) * 0.5,pw * scale,ph * scale)
+    let moving = d.settle(box((w - pw * scale) * 0.5,(h - ph * scale) * 0.5,pw * scale,ph * scale),
+        box((w - cw) * 0.5,(h - ch) * 0.5,cw,ch))
     for dab in d.marks.view_of() {
         let q = spin(dab.p,d.turn)
         let x = d.image.x + q.x * d.image.w
@@ -24,51 +25,74 @@ fn Studio.stage(mut d: Studio, mut s: Scene, v: contextmenu.View, photo: Photo) 
             s.fill(r,size,if dab.high { 0xFFDF3Bu32 } else { 0xFF5C43u32 },if dab.high { 0.13 } else { 1.0 })
         }
     }
+    moving
 }
 
-fn Studio.control(d: Studio, mut s: Scene, id: str, name: str, text: str, b: contextmenu.Box, on: bool = false) {
-    if on || d.hot == id { s.fill(inset(b,1.0,3.0),19.0,if on { 0x0064C9u32 } else { d.fg() },if on { 1.0 } else { 0.14 }) }
-    s.label(text,inset(b,1.0,0.0),if text.len() <= 3u64 && id != "fit" && id != "pen" { 20.0 } else { 13.0 },
-        610u32,"center",if on { 0xFFFFFFu32 } else { d.fg() })
+/// A pill, its symbol or else its text, and the target.
+fn Studio.control(d: Studio, mut s: Scene, id: str, name: str, text: str, b: contextmenu.Box, on: bool = false, symbol: str = "") {
+    let hot = d.hot == id
+    let down = hot && d.down == id
+    if on || hot {
+        s.fill(inset(b,3.0,3.0),19.0,if on { if down { 0x004F9Fu32 } else if hot { 0x005BB8u32 } else { 0x0064C9u32 } } else { d.fg() },
+            if on { 1.0 } else if down { 0.24 } else { 0.13 })
+    }
+    let ink = if on { 0xFFFFFFu32 } else { d.fg() }
+    if symbol != "" { s.icon(symbol,b.x + b.w * 0.5,b.y + b.h * 0.5,17.0,ink) }
+    else { s.label(text,inset(b,1.0,0.0),13.0,610u32,"center",ink) }
     s.hit(id,name,b,"button",Status { selected: on })
+}
+
+/// Each digit keeps its own column, so the sign and the digits stand still while zooming.
+fn Studio.percent(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    d.control(mut s,"reset","Reset zoom, ${d.zoom} percent","",b)
+    let digits = "${d.zoom}"
+    let cell = 8.4f32
+    let n = digits.len()
+    let x = b.x + (b.w - cell * n.to_f32() - 12.0) * 0.5
+    for i in 0u64..n {
+        s.label(digits[i..i + 1u64].clone(),box(x + cell * i.to_f32() - 3.0,b.y,cell + 6.0,b.h),13.0,610u32,"center",d.fg())
+    }
+    s.label("%",box(x + cell * n.to_f32(),b.y,14.0,b.h),13.0,610u32,"left",d.fg())
 }
 
 fn Studio.bar(d: Studio, mut s: Scene, b: contextmenu.Box) {
     s.plate("viewer",b,26.0)
-    s.fill(b,26.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },0.36)
+    s.fill(b,26.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },d.scrim())
     let cols = if b.h > 60.0 { 4u64 } else { 8u64 }
     let pad = std.num.min(4.0f32,(b.w - 44.0 * cols.to_f32()) * 0.5)
     let w = (b.w - pad * 2.0) / cols.to_f32()
     let small = w < 68.0
     for i in 0u64..8u64 {
         let r = box(b.x + pad + (i % cols).to_f32() * w,b.y + 4.0 + (i / cols).to_f32() * 44.0,w,44.0)
-        let percent = d.zoom
         match i {
-            0u64 => d.control(mut s,"minus","Zoom out","−",r),
-            1u64 => d.control(mut s,"reset","Reset zoom","${percent}%",r),
-            2u64 => d.control(mut s,"plus","Zoom in","+",r),
+            0u64 => d.control(mut s,"minus","Zoom out","",r,false,"minus"),
+            1u64 => d.percent(mut s,r),
+            2u64 => d.control(mut s,"plus","Zoom in","",r,false,"plus"),
             3u64 => d.control(mut s,"fit","Fit photo","Fit",r,d.fit),
-            4u64 => d.control(mut s,"rotate","Rotate clockwise",if small { "↻" } else { "Rotate" },r),
-            5u64 => d.control(mut s,"compare","Compare",if small { "◧" } else { "Compare" },r,d.compare),
-            6u64 => d.control(mut s,"markup","Markup",if small { "✎" } else { "Markup" },r,d.markup),
-            _ => d.control(mut s,"inspector","Image Inspector","ⓘ",r,d.inspect),
+            4u64 => d.control(mut s,"rotate","Rotate clockwise","Rotate",r,false,if small { "arrow.clockwise" } else { "" }),
+            5u64 => d.control(mut s,"compare","Compare","Compare",r,d.compare,if small { "rectangle.lefthalf.inset.filled" } else { "" }),
+            6u64 => d.control(mut s,"markup","Markup","Markup",r,d.markup,if small { "pencil" } else { "" }),
+            _ => d.control(mut s,"inspector","Image Inspector","",r,d.inspect,"info.circle"),
         }
     }
 }
 
-pub fn Studio.frame(mut d: Studio, v: contextmenu.View) -> glasscontrols.Frame {
+pub fn Studio.frame(mut d: Studio, v: contextmenu.View, now: f64, reduced: bool) -> glasscontrols.Frame {
     let s = Scene { style: Style {} }
+    d.touch = v.touch
+    s.frame.moving = d.animate(now,reduced)
     let a = v.lane(contextmenu.Point {})
     let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
     let split = a != z
     let p = photograph(d.index)
-    d.stage(mut s,v,p)
+    if d.stage(mut s,v,p) { s.frame.moving = true }
+    d.busy = s.frame.moving
     let tw = std.num.min(a.w,366.0)
     let top = box(a.x + (a.w - tw) * 0.5,a.y,tw,52.0)
     s.plate("settings",top,26.0)
-    s.fill(top,26.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },0.36)
+    s.fill(top,26.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },d.scrim())
     let step = (tw - 8.0) / 3.0
-    d.control(mut s,"photo","Next photograph",if tw >= 310.0 { "${p.key}  ›" } else { "Next" },box(top.x + 4.0,top.y + 4.0,step,44.0))
+    d.control(mut s,"photo","Next photograph",if tw >= 310.0 { "${title(d.index)}  ›" } else { "Next" },box(top.x + 4.0,top.y + 4.0,step,44.0))
     d.control(mut s,"theme","Change appearance",if d.light { "Light" } else { "Dark" },box(top.x + 4.0 + step,top.y + 4.0,step,44.0))
     let clarity = match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" }
     d.control(mut s,"clarity",clarity,clarity,box(top.x + 4.0 + step * 2.0,top.y + 4.0,step,44.0))
@@ -77,30 +101,39 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View) -> glasscontrols.Frame {
     let bar = box(z.x + (z.w - bw) * 0.5,z.bottom() - bh,bw,bh)
     d.bar(mut s,bar)
     let bottom = bar.y - 9.0
-    if d.markup {
+    if d.tray.at > 0.0 {
+        let ink = s.frame.ink.len()
+        let lens = s.frame.lenses.len()
+        let hits = s.frame.targets.len()
         let mw = std.num.min(z.w,370.0)
         let tools = box(z.x + (z.w - mw) * 0.5,bottom - 50.0,mw,50.0)
-        s.plate("markup",tools,25.0)
-        s.fill(tools,25.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },0.36)
+        s.plate("markup",tools,25.0,d.tray.at)
+        s.fill(tools,25.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },d.scrim())
         let w = mw / 4.0
         for i in 0u64..4u64 {
             let r = box(tools.x + i.to_f32() * w,tools.y + 3.0,w,44.0)
             match i {
                 0u64 => d.control(mut s,"pen","Pen","Pen",r,!d.high),
-                1u64 => d.control(mut s,"highlight","Highlighter",if w < 78.0 { "High" } else { "Highlight" },r,d.high),
+                1u64 => d.control(mut s,"highlight","Highlighter",if w < 78.0 { "Marker" } else { "Highlight" },r,d.high),
                 2u64 => d.control(mut s,"crop","Crop ratio",match d.aspect { 1u64 => "1:1", 2u64 => "4:3", 3u64 => "16:9", _ => "Crop" },r),
                 _ => d.control(mut s,"undo","Undo stroke","Undo",r),
             }
         }
-        bottom = tools.y - 8.0
+        s.arrive(ink,lens,d.tray.at)
+        if d.markup { bottom = tools.y - 9.0 }
+        else { while s.frame.targets.len() > hits { let _ = s.frame.targets.pop() ?? break } }
     }
     let start = top.bottom() + 9.0
     let end = if split { a.bottom() } else { bottom }
     d.lane = box(a.x,start,a.w,end - start)
     d.divider = 0.0
-    if d.compare {
-        let x = std.num.clamp(a.x + a.w * d.ratio,a.x + 22.0,a.right() - 22.0)
-        d.divider = x
+    if d.wipe.at > 0.0 {
+        // Comparing wipes the monochrome side in from the leading edge.
+        let rest = std.num.clamp(a.x + a.w * d.ratio + d.pull.at,a.x + 22.0,a.right() - 22.0)
+        d.divider = rest * d.wipe.at
+    }
+    if d.compare && d.divider >= a.x + 22.0 {
+        let x = d.divider
         let mid = (start + end) * 0.5
         s.fill(box(x - 1.0,start,2.0,(end - start) * 0.5 - 22.0),1.0,0xFFFFFFu32,0.92)
         s.fill(box(x - 1.0,mid + 22.0,2.0,(end - start) * 0.5 - 22.0),1.0,0xFFFFFFu32,0.92)
@@ -113,24 +146,29 @@ pub fn Studio.frame(mut d: Studio, v: contextmenu.View) -> glasscontrols.Frame {
         }
         let hit = box(x - 22.0,mid - 22.0,44.0,44.0)
         s.plate("handle",hit,22.0)
-        s.fill(hit,22.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },0.36)
-        s.label("‹ ›",hit,21.0,650u32,"center",d.fg())
+        s.fill(hit,22.0,if d.light { 0xF5F8FFu32 } else { 0x101B2Au32 },d.scrim())
+        if d.hot == "split" { s.fill(inset(hit,3.0,3.0),19.0,d.fg(),if d.down == "split" { 0.24 } else { 0.13 }) }
+        s.icon("chevron.backward",hit.x + 15.0,mid,12.0,d.fg())
+        s.icon("chevron.forward",hit.x + 29.0,mid,12.0,d.fg())
         s.hit("split","Before and after divider",hit)
     }
     d.card = contextmenu.Box {}
     if a.w >= 620.0 && end - start >= 250.0 && !d.compare {
-        d.card = box(a.x + 14.0,end - 72.0,225.0,60.0)
+        // Wide windows have room beside the markup tools, so the caption stays put.
+        d.card = box(a.x,(if a.w >= 860.0 && !split { bar.y - 9.0 } else { end }) - 60.0,225.0,60.0)
         s.fill(d.card,15.0,0x142333u32,1.0)
-        s.label("APERTURE    /    0${d.index + 1u64}   OF   04",box(d.card.x + 16.0,d.card.y + 7.0,196.0,20.0),11.0,660u32,"left",0xA7D9FFu32)
-        s.label(match d.index { 0u64 => "Last Light", 1u64 => "Water Lilies", 2u64 => "Trail Study", _ => "Rising Tide" },
-            box(d.card.x + 16.0,d.card.y + 26.0,196.0,26.0),17.0,640u32)
+        s.label(title(d.index),box(d.card.x + 16.0,d.card.y + 8.0,196.0,24.0),16.0,640u32)
+        s.label("Aperture  /  ${d.index + 1u64} of 4",box(d.card.x + 16.0,d.card.y + 32.0,196.0,18.0),12.0,560u32,"left",0xA7D9FFu32)
     }
-    if d.inspect {
+    if d.open.at > 0.0 {
+        let ink = s.frame.ink.len()
+        let lens = s.frame.lenses.len()
         let area = if split { box(z.x,z.y,z.w,bottom - z.y) } else { d.lane }
         let w = std.num.min(322.0,area.w)
-        let h = std.num.min(432.0,area.h)
+        let h = std.num.min(392.0,area.h)
         let r = box(area.right() - w,area.y + (area.h - h) * 0.5,w,h)
         d.inspector(mut s,r,p)
+        s.arrive(ink,lens,d.open.at)
     }
     s.frame.layout.body = d.lane
     d.targets = s.frame.targets.clone()

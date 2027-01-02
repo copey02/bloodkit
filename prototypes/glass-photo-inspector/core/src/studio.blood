@@ -38,12 +38,30 @@ pub struct Studio {
     down: str = ""
     hot: str = ""
     targets: Vec<glasscontrols.Target> = Vec.new()
+    touch: bool = false
+    time: f64 = -1.0
+    step: f32 = 0.0
+    busy: bool = false
+    snap: bool = false
+    instant: bool = false
+    glide: bool = false
+    size: contextmenu.Point = contextmenu.Point {}
+    grab: f32 = 0.0
+    open: Spring = Spring {}
+    tray: Spring = Spring {}
+    wipe: Spring = Spring {}
+    pull: Spring = Spring {}
+    place: [Spring; 8] = [Spring {}, Spring {}, Spring {}, Spring {}, Spring {}, Spring {}, Spring {}, Spring {}]
+}
+
+fn title(i: u64) -> str {
+    match i { 0u64 => "Last Light", 1u64 => "Water Lilies", 2u64 => "Trail Study", _ => "Rising Tide" }
 }
 
 pub fn Studio.asset(d: Studio) -> str { "${photograph(d.index).key}${d.turn}" }
 pub fn Studio.description(d: Studio) -> str {
     let p = photograph(d.index)
-    let title = "Aperture, ${p.key}, ${d.zoom} percent"
+    let title = "Aperture, ${title(d.index)}, ${d.zoom} percent"
     if !d.inspect { return title }
     "${title}. RGB histogram, 8-bit sRGB. Lossless SLIDE archive, ${p.archive}, saving ${p.savings}."
 }
@@ -54,11 +72,12 @@ pub fn Studio.style(d: Studio) -> glasscontrols.Style {
 
 fn Studio.press(mut d: Studio, id: str) {
     d.notice = ""
+    if id == "plus" || id == "minus" || id == "reset" || id == "fit" || id == "crop" { d.glide = true }
     match id {
         "photo" | "next" | "prev" => {
             d.index = (d.index + (if id == "prev" { 3u64 } else { 1u64 })) % 4u64
             d.turn = 0u64; d.aspect = 0u64; d.zoom = 100u64; d.fit = false
-            d.marks = Vec.new(); d.notice = d.description()
+            d.glide = false; d.marks = Vec.new(); d.notice = d.description()
         },
         "theme" => d.light = !d.light,
         "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
@@ -66,7 +85,7 @@ fn Studio.press(mut d: Studio, id: str) {
         "minus" => { d.zoom = if d.zoom <= 50u64 { 25u64 } else { d.zoom - 25u64 }; d.fit = false },
         "reset" => { d.zoom = 100u64; d.fit = false },
         "fit" => { d.fit = !d.fit; d.zoom = 100u64 },
-        "rotate" => d.turn = (d.turn + 1u64) % 4u64,
+        "rotate" => { d.turn = (d.turn + 1u64) % 4u64; d.glide = false },
         "compare" => { d.compare = !d.compare; if d.compare { d.inspect = false } },
         "inspector" => { d.inspect = !d.inspect; if d.inspect { d.compare = false; d.markup = false } },
         "markup" => { d.markup = !d.markup; if d.markup { d.inspect = false } },
@@ -88,6 +107,23 @@ fn Studio.press(mut d: Studio, id: str) {
     }
 }
 
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Studio.push(mut d: Studio, id: str) {
+    d.down = id.clone()
+    if id != "" { d.hot = id.clone() }
+}
+
+/// Keyboard changes land at once.
+pub fn Studio.strike(mut d: Studio, id: str) { d.press(id); d.instant = true }
+
+/// Set up a named state for captures, such as `light-tinted` or `compare`.
+pub fn Studio.scene(mut d: Studio, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    if name.contains("markup") { d.press("markup") }
+    if name.contains("compare") { d.press("compare") }
+}
+
 fn spin(p: contextmenu.Point, turns: u64) -> contextmenu.Point {
     let q = p
     for _ in 0u64..turns { q = contextmenu.Point { x: 1.0 - q.y, y: q.x } }
@@ -106,13 +142,22 @@ pub fn Studio.pointer(mut d: Studio, phase: contextmenu.Phase, p: contextmenu.Po
     for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
     match phase {
         .Down | .Hold => {
-            d.down = id.clone()
+            d.push(id)
+            if id == "split" { d.grab = p.x - d.divider; d.pull = Spring {} }
             if id == "" && d.markup && d.crop.contains(p) && d.image.contains(p) {
                 d.down = ":ink"; d.stroke += 1u64; d.last = p; d.dab(p)
             }
         },
         .Move => {
-            if d.down == "split" { d.ratio = std.num.clamp((p.x - d.lane.x) / d.lane.w,0.1f32,0.9f32) }
+            if d.down == "split" {
+                let x = p.x - d.grab - d.lane.x
+                let near = std.num.clamp(x,d.lane.w * 0.1,d.lane.w * 0.9)
+                d.ratio = near / d.lane.w
+                d.pull = Spring { at: stretch(x - near,d.lane.w * 0.1 - 22.0) }
+            } else if d.down != "" && d.down != ":ink" {
+                // Sliding off lets go of the press, and sliding back takes it again.
+                d.hot = if id == d.down { id.clone() } else { "" }
+            }
             if d.down == ":ink" {
                 let dx = p.x - d.last.x
                 let dy = p.y - d.last.y
@@ -124,7 +169,11 @@ pub fn Studio.pointer(mut d: Studio, phase: contextmenu.Phase, p: contextmenu.Po
                 d.last = p
             }
         },
-        .Up => { if d.down == id && id != "" { d.press(id) }; d.down = "" },
+        .Up => {
+            if d.down == id && id != "" { d.press(id) }
+            d.down = ""
+            if d.touch { d.hot = "" }
+        },
         .Hover => d.hot = id.clone(),
         _ => d.down = "",
     }
@@ -132,11 +181,22 @@ pub fn Studio.pointer(mut d: Studio, phase: contextmenu.Phase, p: contextmenu.Po
 
 pub fn Studio.handle(mut d: Studio, e: Event) {
     match e {
-        .Activate(id) | .Key(id) => d.press(id),
+        .Activate(id) => d.press(id),
+        .Key(k) => {
+            let n = d.targets.len()
+            if k == "escape" { d.strike(k); return }
+            if k == "enter" || k == "space" { let id = d.hot.clone(); d.strike(id); return }
+            if d.hot == "split" && (k == "left" || k == "right") { d.strike(k); return }
+            if n == 0u64 { return }
+            let back = k == "up" || k == "left" || k == "shift-tab"
+            let at = if back { 0u64 } else { n - 1u64 }
+            for i in 0u64..n { if d.targets[i].id == d.hot { at = i; break } }
+            d.hot = d.targets[if back { (at + n - 1u64) % n } else { (at + 1u64) % n }].id.clone()
+        },
         .Focus(id) => d.hot = id.clone(),
         .Scroll(next) => d.press(if next { "minus" } else { "plus" }),
         .Pointer(phase,p) => d.pointer(phase,p),
-        .Cancel | .Suspend => { d.down = ""; d.hot = "" },
+        .Cancel | .Suspend => { d.down = ""; d.hot = ""; d.time = -1.0 },
         _ => {},
     }
 }

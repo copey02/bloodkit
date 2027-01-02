@@ -5,12 +5,17 @@ function mountChord(host,{images,renderer,fold}={}){
   root.className="glint aperture";stage.className="glint-photo";canvas.className="glint-ink";
   controls.className="glint-inputs";seam.className="fold";seam.hidden=true;
   root.append(stage,canvas,controls,seam,live);host.append(root);
-  const ink=sidebarInk(canvas,{});
+  const ink=sidebarInk(canvas,{
+    minus:"M4 12H20",plus:"M4 12H20M12 4V20",
+    "arrow.clockwise":"M20 12A8 8 0 1 1 16.5 5.4M17.5 1.5V6.3H12.7",
+    "rectangle.lefthalf.inset.filled":"M2 5H22V19H2ZM12 5V19M4 8H10M4 10H10M4 12H10M4 14H10M4 16H10",
+    pencil:"M3 16L17 2L22 7L8 21L2 22ZM14 5L19 10M3 16L8 21"
+  });
   const contrast=matchMedia("(prefers-contrast:more), (prefers-reduced-transparency:reduce)");
   const source=["BlueHour","Pond","Trails","Tide"].map(key=>{
     const photo=new Image();photo.src=images[key];return photo;
   });
-  let ready=false,closed=false,raf=0,frame,result,cache="",pointer;
+  let ready=false,closed=false,raf=0,frame,result,cache="",pointer,keyed="";
   function schedule(){if(!closed&&!raf)raf=requestAnimationFrame(()=>{raf=0;paint()})}
   const surface=controlSurface(root,schedule,name=>root.dataset.renderer=name,renderer!=="canvas");
   function place(node,b){
@@ -48,9 +53,9 @@ function mountChord(host,{images,renderer,fold}={}){
     const hinge=fold==="book"?{x:width/2-12,y:0,w:24,h:height}:
       fold==="tabletop"?{x:0,y:height/2-12,w:width,h:24}:null;
     seam.hidden=!hinge;if(hinge)place(seam,hinge);
-    const view={width,height,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:stage}};
-    result=core.step(view,kind,text,px,py);
-    frame=result.frame;
+    const view={width,height,hinge:hinge||{},touch:matchMedia("(pointer: coarse)").matches,opaque:contrast.matches,crop:{x:0,y:0,width,height,image:stage}};
+    result=core.step(view,kind,text,px,py,performance.now()/1000,matchMedia("(prefers-reduced-motion:reduce)").matches);
+    frame=result.frame;if(frame.moving)schedule();
     root.setAttribute("aria-label",result.description);
     const scale=Math.min(3,devicePixelRatio);
     renderStage(width,height,scale);
@@ -62,7 +67,15 @@ function mountChord(host,{images,renderer,fold}={}){
       let node=buttons.get(t.id);
       if(!node){
         node=document.createElement("button");node.type="button";node.dataset.id=t.id;
-        if(t.id!=="split")node.onclick=()=>paint(2,t.id);
+        if(t.id!=="split"){
+          // Keyboard clicks carry no detail, and their changes land at once.
+          node.onclick=e=>paint(e.detail?2:8,t.id);
+          node.onpointerdown=e=>{if(!e.button)paint(7,t.id)};
+          node.onpointerup=node.onpointercancel=e=>{paint(7,"");if(e.pointerType==="touch")paint(1,"")};
+        }
+        node.onfocus=()=>{if(node.matches(":focus-visible")){keyed=t.id;paint(1,t.id)}};
+        // A press blurs the last control; only a keyboard highlight leaves with it.
+        node.onblur=()=>{if(keyed===t.id){keyed="";if(node.isConnected)paint(1,"")}};
         node.onpointerenter=e=>{if(e.pointerType!=="touch"&&!pointer)paint(1,t.id)};
         node.onpointerleave=()=>{if(node.isConnected&&!pointer)paint(1,"")};
         controls.append(node);buttons.set(t.id,node);
@@ -89,12 +102,13 @@ function mountChord(host,{images,renderer,fold}={}){
   };
   root.onpointermove=e=>{if(pointer===e.pointerId)event(4,e)};
   root.onpointerup=root.onpointercancel=e=>{
+    if(pointer===undefined&&!e.target.dataset.id)paint(7,"");
     if(pointer===e.pointerId){pointer=undefined;event(e.type==="pointerup"?5:6,e)}
   };
   root.onkeydown=e=>{
-    if(e.key==="Escape")paint(2,"escape");
+    if(e.key==="Escape")paint(8,"escape");
     if(e.target.dataset.id==="split"&&["ArrowLeft","ArrowRight"].includes(e.key)){
-      e.preventDefault();paint(2,e.key==="ArrowLeft"?"left":"right");
+      e.preventDefault();paint(8,e.key==="ArrowLeft"?"left":"right");
     }
   };
   const observer=new ResizeObserver(schedule);observer.observe(host);

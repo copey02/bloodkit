@@ -15,10 +15,10 @@ test "fit, crop and rotation preserve the image aspect" {
     let d = Studio {}
     let v = contextmenu.View { width: 900.0, height: 600.0 }
     d.press("rotate"); d.press("fit")
-    let _ = d.frame(v)
+    let _ = d.frame(v,0.0,true)
     assert(d.image.h == 600.0 && d.image.w == 400.0)
     d.press("crop"); d.press("reset")
-    let _ = d.frame(v)
+    let _ = d.frame(v,0.0,true)
     assert(d.crop.w == 600.0 && d.image.h == 900.0)
     for _ in 0u64..15u64 { d.press("minus") }
     assert(d.zoom == 25u64)
@@ -27,7 +27,7 @@ test "fit, crop and rotation preserve the image aspect" {
 test "markup gestures group into reversible strokes" {
     let d = Studio {}
     d.press("markup")
-    let _ = d.frame(contextmenu.View { width: 390.0, height: 844.0 })
+    let _ = d.frame(contextmenu.View { width: 390.0, height: 844.0 },0.0,true)
     let p = contextmenu.Point { x: 88.0, y: 280.0 }
     d.pointer(.Down,p); d.pointer(.Move,contextmenu.Point { x: 142.0,y: 312.0 }); d.pointer(.Up,p)
     let n = d.marks.len()
@@ -42,11 +42,63 @@ test "split drag stays inside the first fold pane" {
     let d = Studio {}
     d.press("compare")
     let v = contextmenu.View { width: 820.0,height: 780.0,hinge: box(398.0,0.0,24.0,780.0) }
-    let f = d.frame(v)
+    let f = d.frame(v,0.0,true)
     for t in f.targets.view_of() {
         if t.id == "split" { d.pointer(.Down,contextmenu.Point { x: t.box.x + 10.0,y: t.box.y + 10.0 }) }
     }
     d.pointer(.Move,contextmenu.Point { x: 800.0,y: 490.0 })
-    let _ = d.frame(v)
+    let _ = d.frame(v,0.0,true)
     assert(d.divider > 300.0 && d.divider < 398.0)
+}
+
+test "the divider keeps its grip, resists past its limit and comes back" {
+    let d = Studio {}
+    d.press("compare")
+    let v = contextmenu.View { width: 1000.0, height: 700.0 }
+    let _ = d.frame(v,0.0,true)
+    let x = d.divider
+    let y = d.lane.y + d.lane.h * 0.5
+    d.pointer(.Down,contextmenu.Point { x: x + 15.0, y })
+    d.pointer(.Move,contextmenu.Point { x: x + 25.0, y })
+    let _ = d.frame(v,0.016,false)
+    assert(std.f32.abs(d.divider - x - 10.0) < 0.1)
+    d.pointer(.Move,contextmenu.Point { x: 1400.0, y })
+    let _ = d.frame(v,0.032,false)
+    let limit = d.lane.x + d.lane.w * 0.9
+    assert(d.divider > limit + 5.0 && d.divider <= d.lane.right() - 22.0)
+    d.pointer(.Up,contextmenu.Point { x: 1400.0, y })
+    for i in 3u64..60u64 { let _ = d.frame(v,i.to_f64() * 0.016,false) }
+    assert(std.f32.abs(d.divider - limit) < 0.2)
+}
+
+test "zoom glides and turns around without a jump" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 900.0, height: 600.0 }
+    let _ = d.frame(v,0.0,false)
+    let w = d.image.w
+    d.press("plus")
+    let f = d.frame(v,0.016,false)
+    assert(f.moving && d.image.w > w && d.image.w < w * 1.1)
+    for i in 2u64..8u64 { let _ = d.frame(v,i.to_f64() * 0.016,false) }
+    let partway = d.image.w
+    d.press("reset")
+    let _ = d.frame(v,0.128,false)
+    assert(std.f32.abs(d.image.w - partway) < w * 0.05)
+    d.strike("fit")
+    let _ = d.frame(v,0.144,false)
+    assert(d.image.h == 600.0)
+}
+
+test "a press slides off, and arrows then Return reach every control" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 900.0, height: 600.0 }
+    let _ = d.frame(v,0.0,true)
+    let b = d.targets[1].box
+    let p = contextmenu.Point { x: b.x + 10.0, y: b.y + 10.0 }
+    d.pointer(.Down,p); assert(d.hot == "theme" && d.down == "theme")
+    d.pointer(.Move,contextmenu.Point { x: 20.0, y: 300.0 }); assert(d.hot == "")
+    d.pointer(.Up,contextmenu.Point { x: 20.0, y: 300.0 }); assert(!d.light)
+    d.hot = ""
+    d.handle(.Key("down")); d.handle(.Key("down")); d.handle(.Key("enter"))
+    assert(d.light)
 }
