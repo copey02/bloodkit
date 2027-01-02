@@ -1,0 +1,259 @@
+namespace marinerkit
+
+priv fn routes() -> Model {
+    let m = Model { title: "Files" }
+    m.destinations.push(Destination { id: "home", label: "Home" })
+    m.destinations.push(Destination { id: "desk", label: "Desktop" })
+    m.destinations.push(Destination { id: "work", label: "Work", heading: "Locations" })
+    m
+}
+
+priv fn desktop() -> contextmenu.View { contextmenu.View { width: 1040.0, height: 764.0 } }
+priv fn phone() -> contextmenu.View { contextmenu.View { width: 390.0, height: 750.0, touch: true } }
+priv fn mac() -> Appearance { Appearance { lights: true } }
+
+priv fn target(f: Frame, key: str) -> contextmenu.Box {
+    for t in f.panel.targets.view_of() { if t.id == key { return t.box } }
+    contextmenu.Box {}
+}
+
+priv fn spot(b: contextmenu.Box) -> contextmenu.Point { contextmenu.Point { x: cx(b), y: cy(b) } }
+
+test "a host owns the model and invalid replacements are atomic" {
+    let bar = Toolbar.new(routes())
+    let _ = bar.handle(.Edit(":search", "draft"))
+    let m = routes()
+    m.destinations[1u64].id = "home"
+    assert(!bar.replace(m.clone()))
+    m.destinations[1u64].id = "a:b"
+    assert(!m.valid())
+    m.destinations[1u64].id = "a"
+    m.mode = 4u32
+    assert(!m.valid())
+    assert(bar.query() == "draft" && bar.title() == "Home")
+    bar.style.tint = 0.75
+    assert(bar.replace(routes()))
+    assert(bar.query() == "" && bar.style.tint == 0.75)
+}
+
+test "AppKit measurements reserve standard lights, full bleed sidebar and icon groups" {
+    let bar = Toolbar.new(routes())
+    let f = bar.frame(desktop(), mac())
+    let l = f.layout
+    assert(l.side == rect(0.0, 0.0, 220.0, 764.0) && l.content == rect(220.0, 52.0, 820.0, 712.0))
+    assert(l.lights && l.toggle == rect(176.0, 8.0, 36.0, 36.0))
+    assert(l.history == rect(228.0, 8.0, 72.0, 36.0))
+    assert(l.views.w == 144.0 && l.views.right() + 8.0 == l.search.x && l.search.right() == 1032.0)
+    assert(target(f, ":nav:home") == rect(8.0, 52.0, 204.0, 32.0))
+    for lens in f.panel.lenses.view_of() {
+        if lens.kind == "cell" { assert(lens.radius == 18.0 && lens.box.h == 36.0) }
+    }
+    assert(bar.handle(.Key("sidebar")) == "sidebar")
+    let closed = bar.frame(desktop(), mac(), 0.0, true)
+    assert(closed.layout.side.w == 0.0 && closed.layout.paper.w == 1040.0)
+    assert(closed.layout.toggle.x >= 87.0 && target(closed, ":nav:home").w == 0.0)
+}
+
+test "content paper ignores the tint scale and contrast removes refraction" {
+    let style = Style {}
+    let a = mac()
+    style.tint = 0.0
+    let low = style.finish(a)
+    style.tint = 1.0
+    let high = style.finish(a)
+    assert(high.plate.amount > low.plate.amount && high.cell.amount > low.cell.amount)
+    assert(high.plate.blur > low.plate.blur && high.cell.blur > low.cell.blur)
+    let solid = style.finish(Appearance { contrast: true })
+    assert(solid.cell.opaque && solid.cell.refraction == 0.0 && solid.plate.blur == 0.0)
+    let dark = Appearance { dark: true }
+    assert(a.paper() != dark.paper() && a.ink() != dark.ink())
+    assert(!style.finish(dark).cell.dark_ink)
+    assert(level(0.0) == "Ultra clear" && level(0.5) == "Regular" && level(1.0) == "Fully tinted")
+}
+
+test "style literals contain the resolved values" {
+    let s = Style { sidebar: -1.0, radius: 55.0, response: 800.0, tint: 1.4, accent: 0xFF0000F0u32 }.resolved()
+    assert(s.sidebar == 180.0 && s.radius == 32.0 && s.response == 550.0 && s.tint == 1.0)
+    assert(s.accent == 240u32 && s.literal().contains("radius: 32.000"))
+}
+
+test "history restores each query and branches on a new destination" {
+    let bar = Toolbar.new(routes())
+    assert(bar.handle(.Key("back")) == "")
+    assert(bar.handle(.Edit(":search", "  SEa  ")) == "search")
+    assert(bar.navigate("desk") == "navigate" && bar.query() == "")
+    assert(bar.handle(.Key("back")) == "navigate" && bar.section() == "home" && bar.query() == "sea")
+    assert(!bar.can_back() && bar.can_forward())
+    assert(bar.handle(.Key("forward")) == "navigate" && bar.query() == "")
+    let _ = bar.handle(.Key("back"))
+    let _ = bar.navigate("work")
+    assert(!bar.can_forward() && bar.title() == "Work")
+    let rev = bar.revision
+    assert(bar.navigate("missing") == "" && bar.revision == rev)
+}
+
+test "single line search expands in place on the phone and clears before dismissing" {
+    let bar = Toolbar.new(routes())
+    let initial = bar.frame(phone(), mac())
+    assert(initial.fields.len() == 0u64 && initial.layout.compact && !initial.layout.lights)
+    assert(bar.handle(.Key("search")) == "focus")
+    let active = bar.frame(phone(), mac())
+    assert(active.fields.len() == 1u64 && active.panel.focus == ":search")
+    let _ = bar.handle(.Edit(":search", "sea\nview"))
+    assert(!bar.query().contains("\n"))
+    let field = bar.frame(phone(), mac())
+    assert(target(field, ":clear").w >= 44.0)
+    let _ = bar.handle(.Key("escape"))
+    assert(bar.search.focused && bar.query() == "")
+    let _ = bar.handle(.Key("escape"))
+    assert(!bar.search.focused)
+}
+
+test "view keyboard navigation skips unselected radios and clamps" {
+    let bar = Toolbar.new(routes())
+    let _ = bar.frame(desktop(), mac())
+    let _ = bar.handle(.Focus(":view:0"))
+    assert(bar.handle(.Key("right")) == "view" && bar.focus == ":view:1")
+    assert(bar.handle(.Key("end")) == "view" && bar.mode == 3u32)
+    assert(bar.handle(.Adjust(":view:3", 1i32)) == "" && bar.mode == 3u32)
+    let _ = bar.frame(desktop(), mac())
+    assert(bar.handle(.Key("tab")) == "focus" && bar.focus == ":search")
+    assert(bar.handle(.Key("backtab")) == "focus" && bar.focus == ":view:3")
+    assert(bar.handle(.Key("home")) == "view" && bar.mode == 0u32)
+}
+
+test "press and scrub commits a single view and ignores outside release" {
+    let bar = Toolbar.new(routes())
+    let f = bar.frame(desktop(), mac())
+    let one = spot(target(f, ":view:1"))
+    let three = spot(target(f, ":view:3"))
+    let _ = bar.handle(.Pointer(.Down, one, 0.0))
+    let _ = bar.handle(.Pointer(.Move, three, 0.10))
+    assert(bar.frame(desktop(), mac(), 16.0).panel.dragging && bar.mode == 0u32)
+    assert(bar.handle(.Pointer(.Up, three, 0.2)) == "view")
+    assert(bar.mode == 3u32 && bar.revision == 1u64)
+    let _ = bar.handle(.Pointer(.Down, one, 0.3))
+    let _ = bar.handle(.Pointer(.Up, contextmenu.Point {}, 0.4))
+    assert(bar.mode == 3u32 && bar.revision == 1u64)
+}
+
+test "tint scrubbing previews locally, rolls back and handles keyboard steps" {
+    let bar = Toolbar.new(routes())
+    let f = bar.frame(desktop(), mac())
+    let box = target(f, ":tint")
+    let p = contextmenu.Point { x: box.right() - 1.0, y: cy(box) }
+    let _ = bar.handle(.Pointer(.Down, p, 1.0))
+    assert(bar.style.tint == 0.5 && bar.current_style().tint == 1.0)
+    let _ = bar.handle(.Cancel)
+    assert(bar.current_style().tint == 0.5 && bar.revision == 0u64)
+    let _ = bar.handle(.Pointer(.Down, p, 2.0))
+    let _ = bar.handle(.Pointer(.Up, p, 2.1))
+    assert(bar.style.tint == 1.0 && bar.revision == 1u64)
+    let _ = bar.handle(.Focus(":tint"))
+    let _ = bar.handle(.Key("home"))
+    assert(bar.style.tint == 0.0)
+    let _ = bar.handle(.Key("up"))
+    assert(bar.style.tint == 0.01)
+    assert(bar.handle(.Set(":tint", 0.5)) == "tint" && bar.take_announcement().contains("Regular"))
+}
+
+test "a posture change invalidates capture without changing the preference" {
+    let bar = Toolbar.new(routes())
+    let f = bar.frame(desktop(), mac())
+    let p = spot(target(f, ":toggle"))
+    let _ = bar.handle(.Pointer(.Down, p, 1.0))
+    let next = bar.frame(phone(), mac())
+    assert(!next.panel.dragging && !bar.sidebar_open())
+    assert(bar.handle(.Pointer(.Up, p, 1.1)) == "")
+    assert(bar.frame(desktop(), mac()).open)
+}
+
+test "an interrupted sidebar animation reverses from its current width and sleeps" {
+    let bar = Toolbar.new(routes())
+    let _ = bar.frame(desktop(), mac())
+    let _ = bar.handle(.Key("sidebar"))
+    let f = bar.frame(desktop(), mac(), 55.0)
+    let w = f.layout.side.w
+    assert(f.panel.moving && w > 0.0 && w < 220.0)
+    let _ = bar.handle(.Key("sidebar"))
+    assert(bar.frame(desktop(), mac(), 0.0).layout.side.w == w)
+    let rest = bar.frame(desktop(), mac(), 500.0)
+    assert(!rest.panel.moving && rest.layout.side.w == 220.0)
+    let _ = bar.handle(.Key("list"))
+    assert(!bar.frame(desktop(), mac(), 0.0, true).panel.moving)
+}
+
+test "a drawer owns input until a selection or outside tap dismisses it" {
+    let bar = Toolbar.new(routes())
+    let _ = bar.frame(phone(), mac())
+    let _ = bar.handle(.Activate(":toggle"))
+    let shown = bar.frame(phone(), mac(), 0.0, true)
+    assert(shown.layout.drawer && target(shown, ":search").w == 0.0)
+    assert(bar.handle(.Activate(":search")) == "")
+    assert(bar.handle(.Activate(":nav:desk")) == "navigate" && !bar.sidebar_open())
+    let _ = bar.frame(phone(), mac(), 0.0, true)
+    let _ = bar.handle(.Key("sidebar"))
+    let _ = bar.frame(phone(), mac(), 0.0, true)
+    let p = contextmenu.Point { x: 370.0, y: 220.0 }
+    assert(bar.handle(.Pointer(.Down, p, 0.0)) == "sidebar" && !bar.sidebar_open())
+}
+
+test "split layouts avoid vertical and horizontal folds" {
+    let bar = Toolbar.new(routes())
+    let v = contextmenu.View { width: 700.0, height: 760.0, touch: true, hinge: rect(344.0, 0.0, 12.0, 760.0) }
+    let open = bar.frame(v, mac())
+    assert(open.layout.split && open.layout.paper.x == 356.0)
+    for t in open.panel.targets.view_of() { assert(t.box.right() <= 344.0 || t.box.x >= 356.0) }
+    assert(open.layout.history.right() <= 344.0 && open.layout.history.w == 88.0)
+    assert(open.layout.auxiliary.w == 0.0)
+    let _ = bar.handle(.Key("sidebar"))
+    let shut = bar.frame(v, mac(), 0.0, true)
+    assert(shut.layout.auxiliary == open.layout.side && shut.layout.toggle.x >= 356.0)
+    v.hinge = rect(0.0, 314.0, 700.0, 12.0)
+    let other = bar.frame(v, mac())
+    assert(other.layout.auxiliary == rect(0.0, 0.0, 700.0, 314.0))
+    for t in other.panel.targets.view_of() { assert(t.box.y >= 326.0) }
+}
+
+test "short navigation pages reveal the selected destination" {
+    let m = routes()
+    for i in 0..25 { m.destinations.push(Destination { id: "id${i}", label: "Item ${i}" }) }
+    let bar = Toolbar.new(move m)
+    let v = contextmenu.View { width: 745.0, height: 320.0, touch: true }
+    let f = bar.frame(v, mac())
+    assert(f.layout.pages > 1u64)
+    let _ = bar.navigate("id24")
+    let next = bar.frame(v, mac())
+    assert(next.layout.page == next.layout.pages - 1u64 && target(next, ":nav:id24").w > 0.0)
+    assert(bar.handle(.Activate(":prev")) == "page")
+    assert(bar.frame(v, mac()).layout.page + 1u64 == next.layout.page)
+}
+
+test "sidebar symbols adapt to selection, material and accessibility settings" {
+    let light = Appearance {}
+    let dark = Appearance { dark: true }
+    let blue = 0x007AFFu32
+    let selected = light.symbol(blue, true, 0.5)
+    assert(selected > 0u32 && selected < light.symbol(blue, false, 0.5))
+    assert(light.symbol(blue, true, 0.0) < selected && dark.symbol(blue, true, 0.5) > blue)
+    assert(light.symbol(0u32, true, 0.0) == 0u32 && dark.symbol(0xFFFFFFu32, true, 0.0) == 0xFFFFFFu32)
+    assert(Appearance { contrast: true }.symbol(blue, false, 0.5) == light.ink())
+}
+
+test "single row drawers still reach every destination by touch" {
+    let bar = Toolbar.new(routes())
+    let v = contextmenu.View { width: 390.0, height: 146.0, scale: 1.65, touch: true }
+    let _ = bar.frame(v, mac())
+    let _ = bar.handle(.Key("sidebar"))
+    for i in 0..3 {
+        let f = bar.frame(v, mac(), 0.0, true)
+        assert(f.layout.page == i && f.layout.pages == 3u64)
+        if i < 2u64 {
+            let p = spot(target(f, ":next"))
+            let _ = bar.handle(.Pointer(.Down, p, 0.0))
+            assert(bar.handle(.Pointer(.Up, p, 0.1)) == "page")
+        }
+    }
+    assert(bar.handle(.Activate(":nav:work")) == "navigate")
+    assert(bar.section() == "work" && !bar.drawer_open())
+}

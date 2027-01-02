@@ -1,0 +1,123 @@
+namespace voyage
+
+/// A small offline photo library. No photo or album logic lives in the
+/// reusable toolbar. A file browser can provide entirely different content.
+pub fn library() -> marinerkit.Model {
+    let m = marinerkit.Model { title: "Photos", mode: 3u32, search: "Search" }
+    m.destinations.push(marinerkit.Destination { id: "library", label: "Library", symbol: "photo.on.rectangle" })
+    m.destinations.push(marinerkit.Destination { id: "favorites", label: "Favorites", symbol: "heart",
+        color: 0xF03A59u32 })
+    m.destinations.push(marinerkit.Destination { id: "recent", label: "Recently Added", symbol: "clock",
+        color: 0x8A5AE3u32 })
+    m.destinations.push(marinerkit.Destination { id: "sea", label: "Coastlines", symbol: "water.waves",
+        color: 0x00A2C8u32, heading: "Albums" })
+    m.destinations.push(marinerkit.Destination { id: "land", label: "Highlands", symbol: "mountain.2",
+        color: 0x2DAA66u32 })
+    m.destinations.push(marinerkit.Destination { id: "travel", label: "Journeys", symbol: "car",
+        color: 0xF0891Eu32 })
+    m
+}
+
+pub struct Demo {
+    pub bar: marinerkit.Toolbar = marinerkit.Toolbar.new(library())
+    pub sample: bool = true
+    pub current: u32 = 0u32
+    pub favorites: u32 = 10u32
+    pub fit: bool = false
+}
+
+struct Photo { image: str, title: str, place: str, album: str, tags: str }
+
+fn photo(i: u32) -> Photo {
+    match i {
+        0u32 => Photo { image: "BlueHour", title: "Blue Hour", place: "Ligurian Sea, Italy",
+            album: "sea", tags: "sea ocean sailboat sunset coastlines water" },
+        1u32 => Photo { image: "Stillwater", title: "Stillwater", place: "Dolomites, Italy",
+            album: "land", tags: "cabins lake mountains highlands water" },
+        2u32 => Photo { image: "Tide", title: "High Tide", place: "Kona, Hawaii",
+            album: "sea", tags: "kayak beach ocean sea coastlines water" },
+        3u32 => Photo { image: "Ascent", title: "First Light", place: "Cappadocia, Türkiye",
+            album: "travel", tags: "hot air balloons sunrise journeys" },
+        4u32 => Photo { image: "Coast", title: "Riviera", place: "Amalfi Coast, Italy",
+            album: "sea", tags: "sea ocean sunset coastlines water" },
+        _ => Photo { image: "Switchback", title: "Switchback", place: "Monument Valley, Utah",
+            album: "travel", tags: "road desert van highlands mountains journeys" },
+    }
+}
+
+pub fn Demo.liked(d: Demo, i: u32) -> bool { (d.favorites & (1u32 << i)) != 0u32 }
+
+fn Demo.matches(d: Demo) -> Vec<u32> {
+    let dest = d.bar.section()
+    let q = d.bar.query()
+    let results: Vec<u32> = Vec.new()
+    for i in 0u32..6u32 {
+        let item = photo(i)
+        if dest == "favorites" && !d.liked(i) { continue }
+        if dest == "recent" && i >= 3u32 { continue }
+        if dest == "land" && item.album != dest && i != 5u32 { continue }
+        if (dest == "sea" || dest == "travel") && item.album != dest { continue }
+        if q == "" || "${item.title} ${item.place} ${item.tags}".lower().contains(q) { results.push(i) }
+    }
+    results
+}
+
+fn Demo.index(d: Demo, items: Vec<u32>) -> u64 {
+    for j in 0..items.len() { if items[j] == d.current { return j } }
+    0u64
+}
+
+fn Demo.select(mut d: Demo, i: u32) -> str {
+    d.current = i
+    d.bar.revision += 1u64
+    let p = photo(i)
+    d.bar.announce("${p.title}, ${p.place}")
+    "photo"
+}
+
+fn Demo.step(mut d: Demo, forward: bool) -> str {
+    let items = d.matches()
+    let n = items.len()
+    if n < 2u64 { return "" }
+    let pos = d.index(items)
+    let index = if forward { (pos + 1u64) % n } else { (pos + n - 1u64) % n }
+    d.select(items[index])
+}
+
+pub fn Demo.handle(mut d: Demo, e: marinerkit.Event) -> str {
+    if !d.sample { return d.bar.handle(e) }
+    if e is .Key(k) && (k == "left" || k == "right") && (d.bar.focus == "" || d.bar.focus.starts_with("photo-")) &&
+        !d.bar.drawer_open() { return d.step(k == "right") }
+    let action = d.bar.handle(e)
+    if action == "search" || action == "navigate" {
+        let items = d.matches()
+        if items.len() != 0u64 { d.current = items[d.index(items)] }
+        if action == "search" {
+            d.bar.announce(if items.len() == 1u64 { "1 photo" } else { "${items.len()} photos" })
+        }
+    }
+    if action == "favorite" {
+        d.favorites = d.favorites ^ (1u32 << d.current)
+        let added = d.liked(d.current)
+        let items = d.matches()
+        if items.len() != 0u64 { d.current = items[d.index(items)] }
+        d.bar.announce(if added { "Added to Favorites" } else { "Removed from Favorites" })
+        d.bar.revision += 1u64
+    }
+    if action == "fit" {
+        d.fit = !d.fit
+        d.bar.revision += 1u64
+        d.bar.announce(if d.fit { "Entire photo" } else { "Fill frame" })
+    }
+    if action == "previous" || action == "next" { return d.step(action == "next") }
+    if action == "show-library" { return d.bar.navigate("library") }
+    if action.starts_with("photo-") {
+        for i in d.matches() {
+            if action == "photo-${i}" {
+                if d.bar.mode < 2u32 { let _ = d.bar.handle(.Key("gallery")) }
+                return d.select(i)
+            }
+        }
+    }
+    action.clone()
+}

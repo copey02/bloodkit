@@ -1,0 +1,169 @@
+namespace marinerkit
+
+@derive(Eq)
+pub enum Event {
+    Pointer(glasscontrols.Phase, contextmenu.Point, f64), Activate(str), Focus(str), Blur(str), Key(str),
+    Edit(str, str), Adjust(str, i32), Set(str, f32), Cancel, Suspend,
+}
+
+fn Toolbar.target(bar: Toolbar, id: str) -> Option<glasscontrols.Target> {
+    for t in bar.targets.view_of() { if t.id == id && !t.disabled { return .Some(t.clone()) } }
+    .None
+}
+
+fn Toolbar.hit(bar: Toolbar, p: contextmenu.Point) -> str {
+    for t in bar.targets.view_of() { if !t.disabled && t.box.contains(p) { return t.id.clone() } }
+    ""
+}
+
+fn Toolbar.cancel(mut bar: Toolbar) {
+    bar.held = ""
+    bar.inside = false
+}
+
+fn Toolbar.move_focus(mut bar: Toolbar, id: str) {
+    if bar.focus == id { return }
+    bar.focus = id.clone()
+    bar.search.focus(id == ":search")
+}
+
+fn Toolbar.tab(mut bar: Toolbar, reverse: bool) -> str {
+    let n = bar.targets.len()
+    let i = if reverse { 0u64 } else { n }
+    for j in 0..n { if bar.targets[j].id == bar.focus { i = j; break } }
+    for _ in 0..n {
+        if reverse { i = if i == 0u64 { n - 1u64 } else { i - 1u64 } }
+        else { i = if i + 1u64 >= n { 0u64 } else { i + 1u64 } }
+        let t = bar.targets[i]
+        if t.disabled || (t.role == "radio" && !t.selected) { continue }
+        let id = t.id.clone()
+        bar.move_focus(id)
+        return "focus"
+    }
+    ""
+}
+
+fn Toolbar.toggle(mut bar: Toolbar) -> str {
+    bar.move_focus(if bar.keys { ":toggle" } else { "" })
+    if bar.compact { bar.drawer = !bar.drawer } else { bar.shown = !bar.shown }
+    bar.reveal = true
+    bar.message = if bar.sidebar_open() { "Sidebar shown" } else { "Sidebar hidden" }
+    bar.revision += 1u64
+    "sidebar"
+}
+
+fn Toolbar.select_view(mut bar: Toolbar, mode: u32) -> str {
+    if mode > 3u32 { return "" }
+    if bar.focus.starts_with(":view:") { bar.move_focus(":view:${mode}") }
+    if mode == bar.mode { return "" }
+    bar.mode = mode
+    bar.revision += 1u64
+    bar.message = "${view_name(mode)} view"
+    "view"
+}
+
+fn Toolbar.tint(mut bar: Toolbar, n: f32) -> str {
+    if !std.f32.is_finite(n) { return "" }
+    let value = (std.num.clamp(n, 0.0, 1.0) * 100.0).round() / 100.0
+    if bar.style.tint == value { return "" }
+    bar.style.tint = value
+    bar.revision += 1u64
+    bar.message = "Liquid Glass, ${level(value)}"
+    "tint"
+}
+
+fn Toolbar.page_by(mut bar: Toolbar, forward: bool) -> str {
+    if !bar.sidebar_open() { return "" }
+    if forward && bar.page + 1u64 < bar.pages { bar.page += 1u64 }
+    else if !forward && bar.page > 0u64 { bar.page -= 1u64 }
+    else { return "" }
+    bar.reveal = false
+    bar.message = "Destinations, page ${bar.page + 1u64} of ${bar.pages}"
+    "page"
+}
+
+fn Toolbar.edit(mut bar: Toolbar, text: str) -> str {
+    if text == bar.search.model.value { return "" }
+    bar.search.edit(text)
+    bar.revision += 1u64
+    "search"
+}
+
+fn Toolbar.find(mut bar: Toolbar) -> str {
+    if bar.drawer { bar.drawer = false; bar.slide = Spring {} }
+    bar.move_focus(":search")
+    "focus"
+}
+
+fn Toolbar.activate(mut bar: Toolbar, id: str) -> str {
+    let .Some(t) = bar.target(id) else { return "" }
+    if id == ":toggle" { return bar.toggle() }
+    if id == ":back" || id == ":forward" { return bar.travel(id == ":back") }
+    if id == ":search" { return bar.find() }
+    if id == ":clear" { let _ = bar.edit(""); let _ = bar.find(); return "search" }
+    if id == ":prev" || id == ":next" { return bar.page_by(id == ":next") }
+    if id == ":style" { bar.move_focus(""); return "style" }
+    if id == ":tint" { return "" }
+    if t.field == ":view" { return bar.select_view(t.option) }
+    if id.starts_with(":nav:") {
+        for item in bar.model.destinations.view_of() {
+            if id == ":nav:${item.id}" {
+                let dest = item.id.clone()
+                if bar.drawer { bar.move_focus(if bar.keys { ":toggle" } else { "" }) }
+                return bar.navigate(dest)
+            }
+        }
+        return ""
+    }
+    // Custom content IDs are reported verbatim, after validating the target.
+    id.clone()
+}
+
+fn Toolbar.adjust(mut bar: Toolbar, id: str, delta: i32) -> str {
+    let .Some(t) = bar.target(id) else { return "" }
+    if t.id == ":tint" { return bar.tint(bar.style.tint + delta.to_f32() * 0.01) }
+    if t.field == ":view" {
+        return bar.select_view(std.num.clamp(t.option.to_i32() + std.num.clamp(delta, -3i32, 3i32), 0i32, 3i32).to_u32())
+    }
+    ""
+}
+
+fn Toolbar.key(mut bar: Toolbar, key: str) -> str {
+    bar.keys = true
+    match key {
+        "sidebar" => return bar.toggle(),
+        "search" => return bar.find(),
+        "style" => { bar.move_focus(""); return "style" },
+        "back" | "forward" => return bar.travel(key == "back"),
+        "icons" => return bar.select_view(0u32),
+        "list" => return bar.select_view(1u32),
+        "columns" => return bar.select_view(2u32),
+        "gallery" => return bar.select_view(3u32),
+        "escape" => {
+            if bar.drawer { return bar.toggle() }
+            if bar.search.model.value != "" { return bar.edit("") }
+            bar.move_focus("")
+            return "blur"
+        },
+        "tab" | "backtab" => return bar.tab(key == "backtab"),
+        "pageup" | "pagedown" => return bar.page_by(key == "pagedown"),
+        _ => (),
+    }
+    if bar.focus == ":search" {
+        if key == "enter" { bar.move_focus(""); return "submit" }
+        return ""
+    }
+    let .Some(t) = bar.target(bar.focus) else { return bar.tab(false) }
+    if key == "enter" || key == "space" { return bar.activate(t.id) }
+    if key == "home" || key == "end" {
+        if t.id == ":tint" { return bar.tint(if key == "home" { 0.0 } else { 1.0 }) }
+        if t.field == ":view" { return bar.select_view(if key == "home" { 0u32 } else { 3u32 }) }
+        return ""
+    }
+    if key != "left" && key != "right" && key != "up" && key != "down" { return "" }
+    if t.id == ":tint" || t.field == ":view" {
+        let forward = key == "right" || key == (if t.id == ":tint" { "up" } else { "down" })
+        return bar.adjust(t.id, if forward { 1i32 } else { -1i32 })
+    }
+    bar.tab(key == "left" || key == "up")
+}

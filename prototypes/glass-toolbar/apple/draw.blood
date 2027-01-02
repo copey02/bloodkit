@@ -1,0 +1,88 @@
+namespace mariner
+
+priv fn byte(v: f32) -> u32 { (std.num.clamp(v, 0.0, 1.0) * 255.0).round().to_u32() }
+
+priv fn artwork(mut cv: bloodkit.CanvasScope<Msg>, media: str, scene: voyage.Scene) {
+    let f = scene.frame
+    let paper = bloodkit.Color.hex(f.appearance.paper(), 1.0)
+    cv.rect(0.0, 0.0, cv.width, cv.height, 0.0, .Custom(paper))
+    // BloodKit batches opaque geometry before textures. Selection rings
+    // belong behind their thumbnail and inside the opaque content pane.
+    for item in scene.images.view_of() {
+        if item.selected {
+            let b = item.box
+            cv.rect(b.x - 3.5, b.y - 3.5, b.w + 7.0, b.h + 7.0, item.radius + 3.5,
+                .Custom(bloodkit.Color.hex(f.accent, 1.0)))
+            cv.rect(b.x - 1.5, b.y - 1.5, b.w + 3.0, b.h + 3.0, item.radius + 1.5, .Custom(paper))
+        }
+    }
+    for item in scene.images.view_of() {
+        let b = item.box
+        let file = std.path.join(media, "${item.name}.jpg")
+        if item.fit { cv.image_fit(file, b.x, b.y, b.w, b.h, item.radius) }
+        else { cv.image(file, b.x, b.y, b.w, b.h, item.radius) }
+    }
+    if f.layout.side.w >= 1.0 {
+        cv.panel_photo(std.path.join(media, "Summit.jpg"), f.layout.side)
+    }
+}
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let env = app.panel_environment()
+    let a = marinerkit.Appearance { dark: !app.is_light_mode(), lights: !env.touch, opaque: env.solid, contrast: env.contrast }
+    let now = app.now()
+    app.title("Mariner")
+    app.on_background(.Input(.Suspend))
+    if !win.settings {
+        app.shortcut("s", bloodkit.MOD_CMD | bloodkit.MOD_ALT, "Toggle Sidebar", .Input(.Key("sidebar")))
+        app.shortcut("f", bloodkit.MOD_CMD, "Search Photos", .Input(.Key("search")))
+        app.shortcut("[", bloodkit.MOD_CMD, "Back", .Input(.Key("back")))
+        app.shortcut("]", bloodkit.MOD_CMD, "Forward", .Input(.Key("forward")))
+        for i in 0u32..4u32 {
+            let name = marinerkit.view_name(i)
+            app.shortcut("${i + 1u32}", bloodkit.MOD_CMD, name, .Input(.Key(name.lower())))
+        }
+        app.shortcut("g", bloodkit.MOD_CMD | bloodkit.MOD_SHIFT, "Customize Glass", .Input(.Key("style")))
+    }
+    let color = win.color
+    win.demo.bar.style.accent = (byte(color.r) << 16) | (byte(color.g) << 8) | byte(color.b)
+    let events = app.take_panel_events()
+    let changed = false
+    app.page("photos", "") { p =>
+        let wire = p.quill_field(":search", win.demo.bar.search.model.value, win.settings) { ev => text_event(ev) }
+        p.canvas("library", 0.0, "Photo library") { cv =>
+            let view = env.view(cv.width, cv.height)
+            changed = win.demo.bar.view != view
+            let scene = win.present(view, a, now, env.reduced)
+            let fields: Vec<bloodkit.QuillWire> = Vec.new()
+            if scene.frame.fields.len() > 0u64 { fields.push(wire.clone()) }
+            artwork(mut cv, data.media, scene)
+            cv.glass_controls("photos", bloodkit.GlintPanel {
+                frame: std.mem.replace(mut scene.frame.panel, glasscontrols.Frame {}),
+                fields: move fields, editors: std.mem.take(mut scene.frame.fields), style: win.demo.bar.current_style(),
+                appearance: a, blocked: win.settings }) { event => .Input(event.clone()) }
+        }
+    }
+    if !win.settings && events.len() > 0u64 { app.emit_once("panel", .Events(move events, changed)) }
+    if win.settings {
+        app.sheet("glass", "Appearance") { sh =>
+            if env.touch { sh.detent_medium(); sh.detent_large() }
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Discard)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("tint", "Liquid Glass", mut win.demo.bar.style.tint, 0.0, 1.0)
+                    s.slider("blur", "Diffusion", mut win.demo.bar.style.blur, 0.0, 28.0)
+                    s.slider("bend", "Refraction", mut win.demo.bar.style.refraction, 0.0, 1.0)
+                    s.slider("sidebar", "Sidebar width", mut win.demo.bar.style.sidebar, 180.0, 360.0)
+                    s.slider("response", "Settle time (ms)", mut win.demo.bar.style.response, 0.0, 550.0)
+                    s.color_picker("accent", "Accent", mut win.color)
+                }
+                f.section("") { s =>
+                    s.button("copy", "Copy Blood style", .Copy)
+                    s.button("reset", "Reset to defaults", .Reset)
+                }
+            }
+        }
+    }
+}
