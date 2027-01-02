@@ -1,0 +1,142 @@
+namespace chordkit
+
+struct Photo {
+    key: str
+    w: f32
+    h: f32
+    raw: str
+    archive: str
+    savings: str
+    bins: Vec<f32>
+}
+
+@derive(Copy)
+struct Dab { p: contextmenu.Point, high: bool, stroke: u64 }
+
+pub struct Studio {
+    pub notice: str = ""
+    pub crop: contextmenu.Box = contextmenu.Box {}
+    pub image: contextmenu.Box = contextmenu.Box {}
+    pub divider: f32 = 0.0
+    pub turn: u64 = 0u64
+    pub index: u64 = 0u64
+    pub card: contextmenu.Box = contextmenu.Box {}
+    zoom: u64 = 100u64
+    fit: bool = false
+    compare: bool = false
+    ratio: f32 = 0.5
+    inspect: bool = true
+    markup: bool = false
+    aspect: u64 = 0u64
+    high: bool = false
+    light: bool = false
+    clarity: u64 = 1u64
+    marks: Vec<Dab> = Vec.new()
+    stroke: u64 = 0u64
+    last: contextmenu.Point = contextmenu.Point {}
+    lane: contextmenu.Box = contextmenu.Box {}
+    down: str = ""
+    hot: str = ""
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+pub fn Studio.asset(d: Studio) -> str { "${photograph(d.index).key}${d.turn}" }
+pub fn Studio.description(d: Studio) -> str {
+    let p = photograph(d.index)
+    let title = "Aperture, ${p.key}, ${d.zoom} percent"
+    if !d.inspect { return title }
+    "${title}. RGB histogram, 8-bit sRGB. Lossless SLIDE archive, ${p.archive}, saving ${p.savings}."
+}
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.4 } else { 5.5 },
+        tint: match d.clarity { 0u64 => 0.13, 1u64 => 0.34, _ => 0.84 } }
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.notice = ""
+    match id {
+        "photo" | "next" | "prev" => {
+            d.index = (d.index + (if id == "prev" { 3u64 } else { 1u64 })) % 4u64
+            d.turn = 0u64; d.aspect = 0u64; d.zoom = 100u64; d.fit = false
+            d.marks = Vec.new(); d.notice = d.description()
+        },
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "plus" => { d.zoom = std.num.min(300u64,d.zoom + 25u64); d.fit = false },
+        "minus" => { d.zoom = if d.zoom <= 50u64 { 25u64 } else { d.zoom - 25u64 }; d.fit = false },
+        "reset" => { d.zoom = 100u64; d.fit = false },
+        "fit" => { d.fit = !d.fit; d.zoom = 100u64 },
+        "rotate" => d.turn = (d.turn + 1u64) % 4u64,
+        "compare" => { d.compare = !d.compare; if d.compare { d.inspect = false } },
+        "inspector" => { d.inspect = !d.inspect; if d.inspect { d.compare = false; d.markup = false } },
+        "markup" => { d.markup = !d.markup; if d.markup { d.inspect = false } },
+        "pen" => d.high = false,
+        "highlight" => d.high = true,
+        "crop" => d.aspect = (d.aspect + 1u64) % 4u64,
+        "undo" => {
+            if d.marks.len() > 0u64 {
+                let stroke = d.marks[d.marks.len() - 1u64].stroke
+                while d.marks.len() > 0u64 && d.marks[d.marks.len() - 1u64].stroke == stroke {
+                    let _ = d.marks.pop() ?? Dab { p: contextmenu.Point {}, stroke: 0u64, high: false }
+                }
+            }
+        },
+        "left" => d.ratio = std.num.max(0.1f32,d.ratio - 0.05),
+        "right" => d.ratio = std.num.min(0.9f32,d.ratio + 0.05),
+        "escape" => { d.markup = false; d.inspect = false; d.compare = false },
+        _ => {},
+    }
+}
+
+fn spin(p: contextmenu.Point, turns: u64) -> contextmenu.Point {
+    let q = p
+    for _ in 0u64..turns { q = contextmenu.Point { x: 1.0 - q.y, y: q.x } }
+    q
+}
+
+fn Studio.dab(mut d: Studio, p: contextmenu.Point) {
+    let b = d.image
+    if d.marks.len() >= 4096u64 || !d.crop.contains(p) || !b.contains(p) { return }
+    let q = contextmenu.Point { x: (p.x - b.x) / b.w, y: (p.y - b.y) / b.h }
+    d.marks.push(Dab { p: spin(q,4u64 - d.turn), high: d.high, stroke: d.stroke })
+}
+
+pub fn Studio.pointer(mut d: Studio, phase: contextmenu.Phase, p: contextmenu.Point) {
+    let id = ""
+    for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+    match phase {
+        .Down | .Hold => {
+            d.down = id.clone()
+            if id == "" && d.markup && d.crop.contains(p) && d.image.contains(p) {
+                d.down = ":ink"; d.stroke += 1u64; d.last = p; d.dab(p)
+            }
+        },
+        .Move => {
+            if d.down == "split" { d.ratio = std.num.clamp((p.x - d.lane.x) / d.lane.w,0.1f32,0.9f32) }
+            if d.down == ":ink" {
+                let dx = p.x - d.last.x
+                let dy = p.y - d.last.y
+                let n = std.num.min(200u64,1u64 + (std.num.max(std.f32.abs(dx),std.f32.abs(dy)) * 0.5).to_u64())
+                for i in 0u64..n {
+                    let k = (i + 1u64).to_f32() / n.to_f32()
+                    d.dab(contextmenu.Point { x: d.last.x + dx * k, y: d.last.y + dy * k })
+                }
+                d.last = p
+            }
+        },
+        .Up => { if d.down == id && id != "" { d.press(id) }; d.down = "" },
+        .Hover => d.hot = id.clone(),
+        _ => d.down = "",
+    }
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Activate(id) | .Key(id) => d.press(id),
+        .Focus(id) => d.hot = id.clone(),
+        .Scroll(next) => d.press(if next { "minus" } else { "plus" }),
+        .Pointer(phase,p) => d.pointer(phase,p),
+        .Cancel | .Suspend => { d.down = ""; d.hot = "" },
+        _ => {},
+    }
+}
