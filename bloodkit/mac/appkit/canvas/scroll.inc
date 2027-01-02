@@ -733,7 +733,8 @@ static NSData *bk_copy_bytes_data(const void *ptr, size_t len) {
 }
 
 /// At the end of a frame. A list that got shorter or lost room moves only now, after its rows were drawn for the old place,
-/// and AppKit's notice of that is held back: the rows for the new place take one more frame.
+/// and AppKit's notice of that is held back: the rows for the new place take one more frame. So they do when the list itself
+/// was put elsewhere, such as below a banner that came.
 - (void)redrawMovedLists {
     BOOL moved = NO;
     for (BKMacHostedScrollEntry *e in _hostedScrolls.allValues) {
@@ -758,6 +759,7 @@ static NSData *bk_copy_bytes_data(const void *ptr, size_t len) {
     }
     [self refreshEntryOffsets:entry];
     [entry drawnAtX:entry.offsetX y:entry.offsetY];
+    [entry drawnFromY:entry.contentY];
     if (outOffsetX) *outOffsetX = entry.offsetX;
     if (outOffsetY) *outOffsetY = entry.offsetY;
     if (outContentY) *outContentY = entry.contentY;

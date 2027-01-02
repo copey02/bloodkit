@@ -2,7 +2,8 @@
 # Automated macOS Native Regression Test for:
 #   1. 1-frame-per-change pacing: 10 Hz discrete wakes draw ~10 frames/s (NOT 120 fps for 0.6 s!),
 #      while continuous animation (`bk_set_idle_paused(h, 0)`) still paces smoothly and pauses immediately.
-#   2. Switching from a page WITH an inspector to one WITHOUT an inspector:
+#   2. A list that was put elsewhere, as below a banner that came, gets ONE more frame for its rows, and none once they are there
+#   3. Switching from a page WITH an inspector to one WITHOUT an inspector:
 #      - Removes the inspector pane in-place on the live NSSplitViewController (2 arranged panes)
 #      - Removes the inspector tracking separator & toggle button cleanly (no stray separator)
 #      - Keeps the sidebar toggle button on the left over the sidebar (NOT in the middle of the title bar)
@@ -44,6 +45,30 @@ static void syncToolbar(uint64_t h, BOOL withInspector, BOOL withAddBtn, uint32_
         items[n++].kind = BK_MTB_ITEM_TOGGLE_INSPECTOR;
     }
     bk_mac_toolbar_sync(h, &cfg, items, n, NULL, 0, (const uint8_t *)strs, 20);
+}
+
+// A frame with a list at `y`, the way the app draws it: it asks where the rows are before the list gets its place. Returns
+// how far from the list's top the first row was drawn.
+static double drawList(uint64_t h, const BkFrameHeader *hdr, float y) {
+    double rowsY = 0.0;
+    bk_native_scroll_poll(h, 7u, NULL, NULL, &rowsY, NULL);
+    BkNativeScrollRegion r;
+    memset(&r, 0, sizeof(r));
+    r.scroll_id = 7u;
+    r.flags = BK_NSV_BOUNCE_Y | BK_NSV_SHOW_IND_Y;
+    r.x = r.clip_x = 300.0f; r.y = r.clip_y = y; r.w = r.clip_w = 600.0f; r.h = r.clip_h = 600.0f - y;
+    r.content_w = 600.0; r.content_h = 4000.0;
+    bk_native_scroll_sync(h, &r, 1, NULL, 0);
+    bk_present_frame(h, hdr, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+    bk_set_idle_paused(h, 1u);
+    return rowsY - y;
+}
+
+static uint32_t takeFrameTicks(uint64_t h) {
+    BkEvent evs[64];
+    uint32_t ticks = 0u, n = bk_poll_events(h, evs, 64, 0u);
+    for (uint32_t i = 0; i < n; i++) if (evs[i].kind == BK_EV_FRAME_TICK) ticks++;
+    return ticks;
 }
 
 static NSToolbarItem *addButton(NSWindow *win) {
@@ -100,10 +125,33 @@ int main(int argc, const char *argv[]) {
                 }
             }
             CHECK(frameTicks == 8u, "expected EXACTLY 8 frame ticks for 8 discrete state changes (no 120 fps tail!), got %u", frameTicks);
-            fprintf(stderr, "PASS [1/3]: 8 discrete 12.5 Hz state changes emitted EXACTLY 8 frame ticks (0 wasted tail frames)\n");
+            fprintf(stderr, "PASS [1/4]: 8 discrete 12.5 Hz state changes emitted EXACTLY 8 frame ticks (0 wasted tail frames)\n");
         }
 
-        // --- TEST 2: Continuous animation unpauses CADisplayLink and pauses immediately when done ---
+        // --- TEST 2: A list that moved gets its rows drawn again, once ---
+        {
+            for (int i = 0; i < 4; i++) { drawList(h, &fhdr, 60.0f); pumpRunLoop(0.05); (void)takeFrameTicks(h); }
+            CHECK(fabs(drawList(h, &fhdr, 60.0f)) < 0.5, "the rows of a list at rest are not at its top");
+            pumpRunLoop(0.05);
+            CHECK(takeFrameTicks(h) == 0u, "a list at rest asked for a frame");
+            for (NSNumber *place in @[@120.0f, @60.0f]) { // a banner comes, and goes
+                float y = place.floatValue;
+                CHECK(fabs(drawList(h, &fhdr, y)) > 0.5, "the list did not move");
+                pumpRunLoop(0.05);
+                uint32_t ticks = takeFrameTicks(h);
+                CHECK(ticks == 1u, "a list that moved to %.0f asked for %u frames, not for one", y, ticks);
+                double off = drawList(h, &fhdr, y);
+                CHECK(fabs(off) < 0.5, "the rows are %.1f pt from the top of the list that moved to %.0f", off, y);
+                pumpRunLoop(0.15);
+                ticks = takeFrameTicks(h);
+                CHECK(ticks == 0u, "the rows are in place, and %u more frames were asked for", ticks);
+            }
+            bk_native_scroll_sync(h, NULL, 0, NULL, 0);
+            bk_present_frame(h, &fhdr, NULL, 0, NULL, 0, NULL, 0, NULL, 0, NULL, 0);
+            fprintf(stderr, "PASS [2/4]: A list that moved asked for ONE frame, and for none once its rows were there\n");
+        }
+
+        // --- TEST 3: Continuous animation unpauses CADisplayLink and pauses immediately when done ---
         {
             BkEvent evs[64];
             (void)bk_poll_events(h, evs, 64, 0u);
@@ -129,10 +177,10 @@ int main(int argc, const char *argv[]) {
                 if (evs[i].kind == BK_EV_FRAME_TICK) strayTicks++;
             }
             CHECK(strayTicks == 0u, "expected 0 frame ticks after bk_set_idle_paused(1), got %u", strayTicks);
-            fprintf(stderr, "PASS [2/3]: Continuous animation ran (%u ticks in 250ms) and paused immediately (0 stray ticks)\n", animTicks);
+            fprintf(stderr, "PASS [3/4]: Continuous animation ran (%u ticks in 250ms) and paused immediately (0 stray ticks)\n", animTicks);
         }
 
-        // --- TEST 3: Inspector -> No-Inspector -> Inspector toolbar & split view integrity ---
+        // --- TEST 4: Inspector -> No-Inspector -> Inspector toolbar & split view integrity ---
         {
             syncSplit(h, YES);
             syncToolbar(h, YES, YES, 0);
@@ -259,7 +307,7 @@ int main(int argc, const char *argv[]) {
                 }
             }
             CHECK(backHasInspTrack, "inspector tracking separator not re-bound to divider 1 on return!");
-            fprintf(stderr, "PASS [3/3]: Inspector -> No-Inspector -> Inspector keeps NSSplitView live, removes stray separator, and keeps sidebar tracking bound\n");
+            fprintf(stderr, "PASS [4/4]: Inspector -> No-Inspector -> Inspector keeps NSSplitView live, removes stray separator, and keeps sidebar tracking bound\n");
         }
 
         bk_window_destroy(h);
