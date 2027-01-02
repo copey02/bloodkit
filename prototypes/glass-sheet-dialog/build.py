@@ -63,6 +63,11 @@ def bundle():
             shared = swap(shared, "item.raised?raised:panel", "finish[item.material]")
             shared = swap(shared, "g.opaque,...uniforms", "g.opaque,f.opacity,...uniforms")
             shared = swap(shared, "br:0,opacity:1", "br:0,opacity:f.opacity")
+        else:
+            shared = swap(shared, 'g.strokeStyle="rgba(3,23,51,.68)";g.lineWidth=4;g.stroke();',
+                          'g.strokeStyle=item.color===0xffffff?"rgba(0,0,0,.6)":"rgba(255,255,255,.75)";g.lineWidth=5;g.stroke();')
+            shared = swap(shared, 'g.strokeStyle="#96d5ff";g.lineWidth=2.4;g.stroke();\n        }else g.fill();',
+                          'g.strokeStyle=g.fillStyle;g.lineWidth=2;g.stroke();\n        }else if(item.kind==="ring"){g.lineWidth=1.5;g.stroke()}else g.fill();')
         code += shared.replace("vantage-glass", "vesper-glass") + "\n"
     for name in ("bridge", "modal"):
         code += (web / (name + ".js")).read_text() + "\n"

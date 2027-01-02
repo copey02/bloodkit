@@ -50,6 +50,13 @@ pub struct Frame {
     pub opacity: f32 = 1.0
     pub tension: f32 = 0.0
     pub pressed: str = ""
+    /// The control under the press and how far it has sunk, from 0 to 1.
+    pub down: str = ""
+    pub push: f32 = 0.0
+    /// A surface on its way in or out, scaled about the point it came from.
+    /// Layout and targets already hold its final place.
+    pub zoom: f32 = 1.0
+    pub origin: contextmenu.Point = contextmenu.Point {}
     pub hover: str = ""
 }
 
@@ -86,14 +93,40 @@ fn Frame.hit(mut f: Frame, id: str, b: contextmenu.Box, label: str, role: str = 
     f.targets.push(Target { id: id.clone(), box: b, label: label.clone(), role: role.clone(), selected, value: value.clone() })
 }
 
+fn Frame.sunk(f: Frame, key: str) -> f32 { if f.down == key { f.push } else { 0.0 } }
+
+priv fn shrink(b: contextmenu.Box, at: contextmenu.Point, k: f32) -> contextmenu.Box {
+    rect(at.x + (b.x - at.x) * k, at.y + (b.y - at.y) * k, b.w * k, b.h * k)
+}
+
+priv fn holds(a: contextmenu.Box, b: contextmenu.Box) -> bool {
+    b.x >= a.x && b.y >= a.y && b.right() <= a.right() && b.bottom() <= a.bottom()
+}
+
+/// Scale everything drawn inside area about one point.
+priv fn Frame.scale(mut f: Frame, area: contextmenu.Box, at: contextmenu.Point, k: f32) {
+    let inside = rect(area.x - 0.6, area.y - 0.6, area.w + 1.2, area.h + 1.2)
+    for i in 0..f.lenses.len() {
+        let b = f.lenses[i].box
+        if !holds(inside, b) { continue }
+        f.lenses[i].box = shrink(b, at, k)
+        f.lenses[i].radius = f.lenses[i].radius * k
+    }
+    for i in 0..f.ink.len() {
+        let b = f.ink[i].box
+        if !holds(inside, b) { continue }
+        f.ink[i].box = shrink(b, at, k)
+        f.ink[i].size = f.ink[i].size * k
+    }
+}
+
 fn Frame.pill(mut f: Frame, key: str, b: contextmenu.Box, title: str, kind: str,
     symbol: str = "", ink: u32 = 0xFFFFFFu32) {
-    let down = f.pressed == key
-    let inset = if down { 1.4f32 } else { 0.0f32 }
-    let plate = rect(b.x + inset, b.y + inset, b.w - 2.0 * inset, b.h - 2.0 * inset)
-    let radius = plate.h * 0.5
-    if kind != "" { f.plate(key, plate, radius, kind, if down { 0.8 } else { 0.12 }) }
-    if down || f.hover == key { f.fill(plate, radius, if down { 0.17 } else { 0.09 }) }
+    let push = f.sunk(key)
+    let radius = b.h * 0.5
+    if kind != "" { f.plate(key, b, radius, kind, 0.12 + 0.68 * push) }
+    let wash = (if f.hover == key { 0.08f32 } else { 0.0f32 }) + 0.1 * push
+    if wash > 0.001 { f.fill(b, radius, wash) }
     if symbol == "" {
         let size = 15.5 * low(f.layout.scale, 1.19)
         f.text(title, b.x + 8.0, cy(b), b.w - 16.0, size, 630u32, 1.0, "center")
@@ -110,14 +143,6 @@ priv fn Control.finish_frame(mut c: Control, mut f: Frame) {
         c.focus = if f.modal == "alert" { "primary" } else if f.modal == "sheet" { "submit" } else { "open" }
     }
     f.focus = c.focus.clone()
-    if c.keyboard {
-        for t in f.targets.view_of() {
-            if t.id == c.focus {
-                let b = t.box
-                f.ink.push(Ink { kind: "focus", box: b, size: low(22.0, b.h * 0.5) })
-            }
-        }
-    }
     if f.opacity < 1.0 {
         for i in 0..f.ink.len() { f.ink[i].alpha = f.ink[i].alpha * f.opacity }
     }
@@ -132,6 +157,21 @@ priv fn Control.finish_frame(mut c: Control, mut f: Frame) {
             if !tinted { f.ink[i].color = 0x111827u32 }
         }
     }
+    if f.push > 0.001 {
+        for t in f.targets.clone().view_of() {
+            if t.id == f.down { f.scale(t.box, contextmenu.Point { x: cx(t.box), y: cy(t.box) }, 1.0 - 0.03 * f.push) }
+        }
+    }
+    if c.keyboard {
+        for t in f.targets.clone().view_of() {
+            if t.id == c.focus {
+                // Outside the control, so it never covers the plate's rim.
+                let b = rect(t.box.x - 3.0, t.box.y - 3.0, t.box.w + 6.0, t.box.h + 6.0)
+                f.ink.push(Ink { kind: "focus", box: b, size: b.h * 0.5, color: if c.dark { 0xFFFFFFu32 } else { 0x111827u32 } })
+            }
+        }
+    }
+    if f.zoom != 1.0 { f.scale(rect(-9999.0, -9999.0, 29999.0, 29999.0), f.origin, f.zoom) }
     c.frame_state = f.clone()
 }
 
@@ -145,7 +185,12 @@ pub fn Control.frame(mut c: Control, view: contextmenu.View, elapsed_ms: f32 = 0
     let l = c.measure()
     let modal = if c.mode == "closed" { c.exiting.clone() } else { c.mode.clone() }
     let f = Frame { layout: move l, modal: move modal, expanded: c.expanded, hover: c.hover.clone() }
-    if c.press is .Some(p) && !p.moved { f.pressed = p.key.clone() }
+    if c.press is .Some(p) && p.over && !c.panel.dragging { f.pressed = p.key.clone() }
+    if f.pressed != "" && f.pressed != c.down { c.down = f.pressed.clone(); c.push = Spring {} }
+    let seconds = clamp(elapsed_ms, 0.0, 700.0) * 0.001
+    let sinking = c.push.step(if f.pressed != "" { 1.0 } else { 0.0 }, seconds, 62.0, snap)
+    f.down = c.down.clone()
+    f.push = clamp(c.push.x, 0.0, 1.0)
     if f.layout.pane.w < 218.0 || f.layout.pane.h < 178.0 {
         c.frame_state = f.clone()
         return move f
@@ -154,17 +199,19 @@ pub fn Control.frame(mut c: Control, view: contextmenu.View, elapsed_ms: f32 = 0
     if f.modal == "popover" { f.layout.position(view, c.anchor) }
     c.animate(mut f, elapsed_ms, snap)
     let style = c.style.resolved()
-    let color = if style.finish(false).primary.dark_ink { 0x261609u32 } else { 0xFFFFFFu32 }
-    if c.mode == "closed" && (!f.moving || f.opacity < 0.005) {
+    let color = if style.finish(contextmenu.Backdrop { dark: c.dark }).primary.dark_ink { 0x261609u32 } else { 0xFFFFFFu32 }
+    if c.mode == "closed" && (!f.moving || f.opacity < 0.04) {
         // The drawer can reach zero opacity before the backdrop. Finish
         // both together so waking on a press cannot hide the launcher.
         c.transition = Spring {}
         c.exiting = ""
         f.modal = ""
         f.shade = 0.0
-        f.moving = false
-        f.opacity = 1.0
+        f.moving = c.rise.step(1.0, seconds, 40.0, snap)
+        f.opacity = clamp(c.rise.x, 0.0, 1.0)
         f.launcher(c.model)
+        f.zoom = 0.97 + 0.03 * f.opacity
+        f.origin = contextmenu.Point { x: cx(f.layout.body), y: cy(f.layout.body) }
     } else if f.modal == "popover" {
         f.inspect(c.model, style)
     } else if f.modal == "alert" && c.model.alert is .Some(alert) {
@@ -175,6 +222,8 @@ pub fn Control.frame(mut c: Control, view: contextmenu.View, elapsed_ms: f32 = 0
         c.reveal_details = false
         c.page = f.layout.page
     }
+    if f.modal != "" { c.rise = Spring {} }
+    f.moving = f.moving || sinking
     c.finish_frame(mut f)
     move f
 }

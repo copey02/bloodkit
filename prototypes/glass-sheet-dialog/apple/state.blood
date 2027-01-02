@@ -16,32 +16,44 @@ pub struct Win {
     pub time: f64 = -1.0
     pub moving: bool = false
     pub scene: str = ""
+    /// A named scene is shown in place. Its clock may stand still.
+    pub settled: bool = false
 }
 
 pub enum Msg { Input(vesperkit.Event), Events(Vec<vesperkit.Event>, bool), Close, Discard, Reset, Copy, Announce }
 
 pub fn init_win() -> Win needs { std.sys.Env } {
     let scene = std.sys.Env.var("BK_LOOK_SCENE") ?? ""
-    Win { settings: scene == "settings", scene: move scene }
+    Win { scene: move scene }
+}
+
+/// Scene names take -clear or -tinted for the two ends of the clarity range.
+priv fn Win.stage(mut w: Win, v: contextmenu.View) {
+    w.settled = true
+    let parts = w.scene.split("-")
+    if parts.len() > 1u64 { w.flight.control.style.tint = if parts[1] == "clear" { 0.0 } else { 1.0 } }
+    match parts[0] {
+        "alert" => { let _ = w.flight.handle(.Confirm) },
+        "large" => { let _ = w.flight.handle(.Expand(true)) },
+        "popover" => {
+            let _ = w.flight.handle(.Dismiss)
+            let _ = w.flight.handle(.Inspect(contextmenu.Point { x: v.width * 0.75, y: 54.0 }))
+        },
+        "closed" => { let _ = w.flight.handle(.Dismiss) },
+        "settings" => w.settings = true,
+        _ => (),
+    }
+    w.scene = ""
 }
 
 fn Win.present(mut w: Win, v: contextmenu.View, now: f64, reduced: bool) -> vesperkit.Frame {
-    if w.scene != "" && v.width > 1.0 && v.height > 1.0 {
-        if w.scene == "alert" { let _ = w.flight.handle(.Confirm) }
-        if w.scene == "large" { let _ = w.flight.handle(.Expand(true)) }
-        if w.scene == "popover" {
-            let _ = w.flight.handle(.Dismiss)
-            let _ = w.flight.handle(.Inspect(contextmenu.Point { x: v.width * 0.75, y: 54.0 }))
-        }
-        if w.scene == "closed" { let _ = w.flight.handle(.Dismiss) }
-        w.scene = ""
-    }
+    if w.scene != "" && v.width > 1.0 && v.height > 1.0 { w.stage(v) }
     let dt = if w.time < 0.0 { 0.0f32 } else { std.num.max(0.0f32, ((now - w.time) * 1000.0).to_f32()) }
     // An idle display link can be asleep for minutes. Start a new spring
     // from the event that woke it, not from the last idle frame.
     if !w.moving { dt = std.num.min(dt, 16.7) }
     w.time = now
-    let f = w.flight.control.frame(v, dt, reduced)
+    let f = w.flight.control.frame(v, dt, reduced || w.settled)
     w.moving = f.moving
     f
 }

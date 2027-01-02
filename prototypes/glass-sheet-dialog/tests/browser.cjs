@@ -231,12 +231,99 @@ async function verify(browser,renderer,page){
   }finally{await p.close()}
 }
 
+// What the hand notices: names, presses, throws, anchors, keys and stacking.
+async function feel(browser,renderer){
+  const p=await browser.newPage({viewport:{width:960,height:682},offline:true,colorScheme:renderer==="WebGPU"?"dark":"light"});
+  p.setDefaultTimeout(8000);
+  const errors=[];p.on("pageerror",e=>errors.push(e.message));
+  const $=id=>p.locator(".vesper [data-id="+id+"]"),name=p.locator(".vesper-name");
+  const frame=()=>p.evaluate(()=>app.state.frame);
+  const settled=async()=>{await tick(p);await p.waitForFunction(()=>!app.state.frame.moving);return frame()};
+  const middle=async el=>{const b=await el.boundingBox();return [b.x+b.width/2,b.y+b.height/2]};
+  const over=async el=>p.mouse.move(...await middle(el));
+  const key=async k=>{await p.keyboard.press(k);await tick(p);return frame()};
+  try{
+    await p.goto(file("Sheet.html")+"?renderer="+renderer.toLowerCase());
+    await p.waitForFunction(r=>typeof app!=="undefined"&&app.state&&app.root.dataset.renderer===r&&!app.state.finish.panel.opaque,renderer);
+    assert.equal(await p.locator("[title]").count(),0);
+    assert((await frame()).ink.every(i=>i.kind!=="focus"),"no ring before a key");
+    // The first name waits, its neighbors do not.
+    await over($("style"));await p.waitForTimeout(250);assert(await name.isHidden());
+    await name.waitFor();assert.equal(await name.textContent(),"Customize glass");
+    await over($("close"));assert.equal(await name.textContent(),"Close sheet");
+    await over($("submit"));assert(await name.isHidden(),"a button with words needs no name");
+    // A press sinks, sliding off lets go, and sliding back arms it again.
+    const [x,y]=await middle($("plus-guests"));
+    await p.mouse.move(x,y);await p.mouse.down();
+    await p.waitForFunction(()=>app.state.frame.push>.95);
+    const icon=f=>f.ink.find(i=>i.kind==="icon"&&i.text==="plus").size;
+    assert(Math.abs(icon(await frame())/17-.97)<.002);
+    await p.mouse.move(x,y-90,{steps:3});let f=await settled();
+    assert(f.pressed===""&&f.push===0);
+    await p.mouse.move(x+6,y);await tick(p);assert.equal((await frame()).pressed,"plus-guests");
+    await p.mouse.up();assert((await settled()).description.includes("3 guests")||(await frame()).description.includes("Guests, 3"));
+    await p.mouse.move(x,y);await p.mouse.down();await p.mouse.move(x,y-90,{steps:3});await p.mouse.up();
+    assert((await settled()).description.includes("Guests, 3"),"sliding off changes nothing");
+    await $("cancel").click();f=await settled();assert.equal(f.modal,"");
+    // The popover grows from the button that opened it.
+    const from=await middle($("inspect"));
+    await p.evaluate(()=>{window.seen=[];const look=()=>{const f=app.state.frame;if(f.modal==="popover")seen.push([f.zoom,f.origin.x,f.opacity]);requestAnimationFrame(look)};look()});
+    await $("inspect").click();f=await settled();await tick(p);
+    const seen=await p.evaluate(()=>window.seen);
+    assert(seen[0][0]<1&&seen.every((s,i)=>!i||s[0]>=seen[i-1][0]-1e-6)&&seen.at(-1)[0]===1,"never overshoots "+JSON.stringify(seen));
+    assert(Math.abs(seen[0][1]-from[0])<1);
+    // Keys land at once, and the ring only follows them.
+    f=await key("Escape");assert(f.modal===""&&!f.moving&&f.opacity===1);
+    f=await key("Enter");assert(f.modal==="popover"&&f.zoom===1&&!f.moving);
+    assert(f.ink.some(i=>i.kind==="focus"));
+    await key("Tab");assert.equal(await name.textContent(),"Close inspector");assert(await name.isVisible());
+    await key("Escape");await p.evaluate(()=>app.open());await settled();
+    // Every plate of an alert is above the alert itself, whatever came before.
+    await $("remove").click();f=await settled();assert.equal(f.modal,"alert");
+    const order=await p.evaluate(()=>[...document.querySelectorAll(".vesper-glass:not([hidden])")].map(c=>c.dataset.lens));
+    assert.equal(order[0],"alert-alert");assert(order.includes("alert-cancel")&&order.length===5);
+    await key("Escape");
+    // Settings: a press that began on a slider never closes them.
+    await $("style").click();const glass=p.locator("#glass");await p.waitForTimeout(260);
+    const s=await p.locator("#blur").boundingBox();
+    await p.mouse.move(s.x+40,s.y+22);await p.mouse.down();await p.mouse.move(80,300,{steps:4});await p.mouse.up();
+    assert(await glass.evaluate(e=>e.open),"a slider drag that ends outside keeps the panel");
+    const done=await middle(p.locator("#done"));
+    await p.mouse.move(...done);await p.mouse.down();await p.mouse.move(done[0],done[1]+120);await p.mouse.up();
+    assert(await glass.evaluate(e=>e.open),"sliding off Done lets go of it");
+    const ring=()=>p.locator("#done").evaluate(e=>{const s=getComputedStyle(e);return s.outlineStyle!=="none"&&s.outlineColor==="rgb(255, 255, 255)"});
+    await p.locator("#done").focus();assert(!await ring());
+    await p.keyboard.press("Tab");await p.keyboard.press("Shift+Tab");assert(await ring());
+    await p.mouse.click(60,500);assert(!await glass.evaluate(e=>e.open));
+    // A phone sheet: a throw closes it, pulling back keeps it, a slide leaves whole.
+    await p.setViewportSize({width:390,height:780});
+    await p.waitForFunction(()=>app.state.frame.layout.drawer);await settled();
+    const pull=async(path,rest)=>{
+      const [x,y]=await middle($("grip"));await p.mouse.move(x,y);await p.mouse.down();
+      for(const d of path)await p.mouse.move(x,y+d);
+      if(rest)await p.waitForTimeout(rest);
+      await p.mouse.up();
+    };
+    await pull([40,110,180,240,300,288,284],120);f=await settled();
+    assert(f.modal==="sheet"&&f.layout.body.h===f.layout.medium,"pulling back keeps it");
+    // The throw carries its own clock, so a busy machine cannot slow it down.
+    const [gx,gy]=await middle($("grip"));
+    const fade=await p.evaluate(([x,y])=>new Promise(done=>{
+      app.send("down","",x,y,100);
+      [8,22,44,70].forEach((d,i)=>app.send("move","",x,y+d,100+(i+1)*.016));
+      app.send("up","",x,y+70,100.07);let low=1;const look=()=>{const f=app.state.frame;if(f.modal!=="sheet")return done(low);low=Math.min(low,f.opacity);requestAnimationFrame(look)};look()}),[gx,gy]);
+    assert.equal(fade,1,"it slides away whole");
+    assert.equal((await settled()).modal,"");
+    assert.deepEqual(errors,[]);
+    console.log(renderer,"names, slide-off, anchor, throw, keys at once and stacking passed");
+  }finally{await p.close()}
+}
+
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try{
-    await verifyHost(browser);
-    for(const renderer of ["WebGPU","Canvas"])for(const page of ["Sheet.html","Inline.html"]){
-      await verify(browser,renderer,page);
-    }
+    const only=process.argv[2];
+    await Promise.all([verifyHost(browser),...["WebGPU","Canvas"].filter(r=>!only||r===only).flatMap(renderer=>
+      [feel(browser,renderer),...["Sheet.html","Inline.html"].map(page=>verify(browser,renderer,page))])]);
   }finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});

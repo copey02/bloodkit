@@ -1,7 +1,12 @@
 const byId=id=>document.getElementById(id);
 const panel=byId("glass"),manual=byId("manual"),note=byId("message");
 const query=new URLSearchParams(location.search);
-let timer;
+let timer,began;
+// Keys land at once. The mouse lets things move.
+const trip=byId("trip"),input=byKey=>{trip.toggleAttribute("data-keys",byKey);trip.toggleAttribute("data-still",byKey)};
+addEventListener("keydown",()=>input(true),true);
+addEventListener("pointerdown",e=>{began=e.target;input(false)},true);
+addEventListener("pointermove",e=>{if(e.pointerType==="mouse"&&(e.movementX||e.movementY))trip.removeAttribute("data-keys")},true);
 async function copy(text,confirmation){
   try{
     await navigator.clipboard.writeText(text);
@@ -64,7 +69,8 @@ panel.oninput=()=>{
   const style=readStyle();controls(style);app.configure(style);
 };
 panel.onclick=e=>{
-  if(e.target===panel){
+  // A press that began on a slider never closes it, wherever it ends.
+  if(e.target===panel&&began===panel&&e.detail){
     const b=panel.getBoundingClientRect();
     if(e.clientX<b.left||e.clientX>b.right||e.clientY<b.top||e.clientY>b.bottom)panel.close();
   }

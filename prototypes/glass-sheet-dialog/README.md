@@ -26,8 +26,11 @@ node "$p/tests/captures.cjs"
 python3 -B "$p/build.py" apple
 cd build/glass-sheet-dialog/native
 ./bin/bk check
-./bin/bk audit
-./bin/bk audit --stress
+for scene in sheet large alert popover closed settings sheet-clear sheet-tinted large-clear \
+  alert-clear alert-tinted popover-clear popover-tinted closed-clear closed-tinted; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --stress --no-cache --notes
+done
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/media"
 ```
@@ -37,8 +40,24 @@ Open Sheet.html or Inline.html in build/glass-sheet-dialog offline. Use
 Appearance & Physics. Tint ranges from Ultra clear (0) through Regular (0.45)
 to Fully tinted (1). Copy Blood initializer returns the resolved style.
 The spring response is in seconds. High contrast or reduced transparency
-uses solid materials. The Apple scene names are alert, large, closed, popover
-and settings.
+uses solid materials. The Apple scene names are sheet, alert, large, closed,
+popover and settings, each with an optional `-clear` or `-tinted`. A named scene
+is drawn in place, because the audit's clock stands still and would never see a
+surface that is still on its way in.
+
+## Feel
+
+- A press answers at once, sinks to 97% and runs on release. Sliding off lets
+  go of it and sliding back arms it again.
+- The popover grows from the button that opened it. Dialogs grow from their
+  center. Leaving is quicker than arriving, nothing overshoots, and everything
+  can turn around midway.
+- A phone sheet follows the finger and gives a little past its full height. It
+  closes on a throw of 500 points a second, or once a quarter of its compact
+  height is gone. Pulling back 10 points keeps it.
+- Keys and reduced motion land at once.
+- In the browser, controls that only show a symbol name themselves after
+  500 ms, at once for a neighbor within 300 ms, and at once with the keyboard.
 
 ## Embed
 
@@ -103,5 +122,8 @@ The captures directory contains both browser renderers in both appearances.
 The capture test compares every pixel of the opaque photo with overlays
 hidden, then checks composited pixels more than 64 points outside the panel
 against that photo. The margin excludes shadow. It also asserts the glass
-changes with tint. This is a browser pixel test. It does not measure Metal
-output or certify VoiceOver behavior. The native audit is a separate check.
+changes with tint. Every label and symbol is measured against the pixels behind it, at
+4.5:1 or better for text and 3:1 for symbols and the outline of the chosen
+option, in all three clarity settings. This is a browser pixel test. It does not measure Metal
+output or certify VoiceOver behavior. The native audit is a separate check. It
+does not judge text over a picture, and its stress run covers controls only.

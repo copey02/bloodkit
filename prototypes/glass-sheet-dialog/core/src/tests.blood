@@ -110,13 +110,72 @@ test "outside presses dismiss only the sheet and never click through" {
     assert(c.handle(.Activate("submit")) == "")
 }
 
-test "a drag off a button and back does not activate it" {
+test "sliding off a button lets go of it and sliding back arms it again" {
     let c = opened()
     let b = target(c.frame(phone()), "submit")
     let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
-    let _ = pointer(mut c, .Move, cx(b) - 24.0, cy(b), 0.1)
-    assert(pointer(mut c, .Up, cx(b), cy(b), 0.2) == "")
-    assert(c.mode == "sheet")
+    let f = c.frame(phone(), 200.0)
+    assert(f.pressed == "submit" && f.push > 0.99)
+    let _ = pointer(mut c, .Move, cx(b), b.y - 60.0, 0.1)
+    f = c.frame(phone(), 16.0)
+    assert(f.pressed == "" && f.push < 1.0 && f.moving)
+    let off = c.frame(phone(), 300.0)
+    assert(off.push == 0.0 && !off.moving)
+    let _ = pointer(mut c, .Move, cx(b) + 9.0, cy(b), 0.2)
+    assert(c.frame(phone(), 16.0).pressed == "submit")
+    assert(pointer(mut c, .Up, cx(b) + 9.0, cy(b), 0.3) == "submit")
+    let d = opened()
+    let _ = d.frame(phone())
+    let _ = pointer(mut d, .Down, cx(b), cy(b), 0.0)
+    assert(pointer(mut d, .Up, cx(b), b.y - 60.0, 0.2) == "" && d.mode == "sheet")
+}
+
+test "a pressed button sinks to 97 percent around its own center" {
+    let c = opened()
+    let rest = c.frame(desktop())
+    let b = target(rest, "submit")
+    let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+    let f = c.frame(desktop(), 300.0)
+    for lens in f.lenses.view_of() {
+        if lens.id != "submit" { continue }
+        assert((lens.box.w - b.w * 0.97).abs() < 0.1 && (cx(lens.box) - cx(b)).abs() < 0.01)
+    }
+    assert(target(f, "submit") == b)
+}
+
+test "a popover grows from its anchor and a dialog from its center" {
+    let c = Control.new(fixture())
+    let _ = c.frame(desktop())
+    let at = contextmenu.Point { x: 700.0, y: 80.0 }
+    let _ = c.handle(.Inspect(at))
+    let f = c.frame(desktop(), 16.0)
+    let last = 0.0f32
+    for _ in 0..60u64 {
+        assert(f.zoom >= last && f.zoom <= 1.0)
+        last = f.zoom
+        if !f.moving { break }
+        assert(f.origin.x == 700.0 && f.origin.y == f.layout.body.y)
+        f = c.frame(desktop(), 16.0)
+    }
+    assert(f.zoom == 1.0 && f.opacity == 1.0)
+    assert(c.handle(.Key("escape")) == "dismiss")
+    f = c.frame(desktop(), 16.0)
+    assert(f.modal == "" && !f.moving && f.opacity == 1.0)
+    let _ = c.handle(.Confirm)
+    f = c.frame(desktop(), 16.0)
+    assert(f.zoom < 1.0 && f.origin.x == cx(f.layout.body) && f.origin.y == cy(f.layout.body))
+}
+
+test "leaving is quicker than arriving and can turn around midway" {
+    let c = opened()
+    let _ = c.frame(desktop())
+    let arrive = Control.new(fixture())
+    let _ = arrive.frame(desktop())
+    let _ = arrive.handle(.Open)
+    let up = arrive.frame(desktop(), 48.0).opacity
+    let _ = c.handle(.Dismiss)
+    let down = c.frame(desktop(), 48.0)
+    assert(1.0 - down.opacity > up && down.modal == "sheet")
 }
 
 test "editing normalizes choices and disables steppers at each limit" {
@@ -213,11 +272,61 @@ test "an upward flick expands where a slow release at the same height settles ba
     }
 }
 
+test "a throw closes the sheet, a slow pull needs distance and pulling back keeps it" {
+    // Points pulled, points given back, seconds taken.
+    for (pull, back, time, stays) in [(70.0f32, 0.0f32, 0.07f64, false), (70.0, 0.0, 0.6, true),
+        (300.0, 0.0, 0.9, false), (300.0, 14.0, 0.9, true)] {
+        let c = opened()
+        let b = c.frame(phone()).layout.grip
+        let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
+        for i in 1..=6u64 {
+            let t = i.to_f32() / 6.0
+            let _ = pointer(mut c, .Move, cx(b), cy(b) + pull * t, time * t.to_f64())
+            let _ = c.frame(phone(), 16.0)
+        }
+        let end = time + if back > 0.0 { 0.06 } else { 0.01 }
+        if back > 0.0 { let _ = pointer(mut c, .Move, cx(b), cy(b) + pull - back, end) }
+        let r = pointer(mut c, .Up, cx(b), cy(b) + pull - back, end + 0.005)
+        assert((c.mode == "sheet") == stays && (r == "dismiss") != stays)
+        let f = c.frame(phone(), 700.0)
+        if back > 0.0 { assert(!f.expanded && f.layout.body.h == f.layout.medium) }
+    }
+}
+
+test "a sheet slides away whole and the launcher rises after it" {
+    let c = opened()
+    let _ = c.frame(phone())
+    let _ = c.handle(.Activate("close"))
+    let f = c.frame(phone(), 32.0)
+    assert(f.modal == "sheet" && f.opacity == 1.0 && f.layout.body.y > 300.0)
+    for _ in 0..60u64 {
+        if f.modal == "" { break }
+        f = c.frame(phone(), 16.0)
+    }
+    assert(f.modal == "" && f.moving && f.opacity < 1.0 && target(f, "open").w > 0.0)
+    f = c.frame(phone(), 400.0)
+    assert(!f.moving && f.opacity == 1.0 && f.zoom == 1.0)
+}
+
+test "the focus ring is neutral and stays outside the control" {
+    for dark in [true, false] {
+        let c = opened()
+        c.dark = dark
+        let _ = c.frame(desktop())
+        let _ = c.handle(.Key("tab"))
+        let f = c.frame(desktop())
+        let b = target(f, f.focus)
+        let ring = f.ink[f.ink.len() - 1u64]
+        assert(ring.kind == "focus" && ring.box.x == b.x - 3.0 && ring.size == ring.box.h * 0.5)
+        assert(ring.color == if dark { 0xFFFFFFu32 } else { 0x111827u32 })
+    }
+}
+
 test "a slow downward drag lands at compact before dismissal" {
     let c = opened()
     let f = c.frame(phone())
     let b = f.layout.grip
-    let y = cy(b) + f.layout.medium * 0.61
+    let y = cy(b) + f.layout.medium * 0.46
     let _ = pointer(mut c, .Down, cx(b), cy(b), 0.0)
     let _ = pointer(mut c, .Move, cx(b), y, 0.36)
     let d = c.frame(phone(), 16.0)
@@ -284,7 +393,7 @@ test "an offset hinge reserves one pane for the dialog and all hit targets" {
 
 test "solid rendering and copied styles use the same resolved values" {
     let s = Style { width: 999.0, radius: -1.0, tint: 2.0, refraction: 2.0, blur: 44.0, accent: 0xFF000000u32 }
-    let f = s.finish(true)
+    let f = s.finish(contextmenu.Backdrop { dark: true, opaque: true })
     assert(f.panel.opaque && f.lens.opaque && f.primary.opaque && f.destructive.opaque)
     assert(f.style.width == 520.0 && f.style.radius == 16.0 && f.style.tint == 1.0)
     assert(f.style.accent == 0u32 && !f.primary.dark_ink)
@@ -315,7 +424,7 @@ test "the first tap after a phone dismissal can reopen an idle sheet" {
         assert(!f.moving && f.modal == "" && b.w > 0.0)
         let _ = pointer(mut c, .Down, cx(b), cy(b), 1.0)
         let held = c.frame(phone(), step)
-        assert(!held.moving && held.pressed == "open" && target(held, "open") == b)
+        assert(held.modal == "" && held.pressed == "open" && target(held, "open") == b)
         assert(pointer(mut c, .Up, cx(b), cy(b), 1.1) == "open")
         assert(c.frame(phone(), 600.0).modal == "sheet")
     }

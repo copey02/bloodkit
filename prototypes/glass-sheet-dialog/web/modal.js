@@ -33,6 +33,8 @@ function mountModal(host,options={}){
     ...options.symbols
   });
   const dialog=child("dialog","vesper-dialog"),entry=child("div","vesper-entry");
+  const name=document.createElement("div");
+  name.className="vesper-name";name.hidden=true;name.setAttribute("aria-hidden","true");
   const desc=document.createElement("div");
   desc.className="vesper-description";desc.id="vesper-details-"+(++nextModal);
   dialog.append(desc);dialog.setAttribute("aria-describedby",desc.id);
@@ -149,11 +151,43 @@ function mountModal(host,options={}){
     }
     lastModal=f.modal;
   }
+  // Names for controls that only show a symbol. The first waits, its
+  // neighbors do not, and the keyboard never waits.
+  let named=null,nameTimer,nameEnd=-1e9,tabbed=false;
+  function caption(id){
+    const t=current?.frame.targets.find(t=>t.id===id);
+    if(!t||t.role!=="button"||/^(plus|minus)-/.test(id))return "";
+    const b=t.box,inside=i=>{const x=i.box.x+i.box.w/2,y=i.box.y+i.box.h/2;return x>b.x&&x<b.x+b.w&&y>b.y&&y<b.y+b.h};
+    const marks=current.frame.ink.filter(inside);
+    return marks.some(i=>i.kind==="icon")&&!marks.some(i=>i.kind==="text")?t.label:"";
+  }
+  function unname(){
+    clearTimeout(nameTimer);
+    if(!name.hidden)nameEnd=performance.now();
+    name.hidden=true;named=null;
+  }
+  function show(still){
+    const t=current.frame.targets.find(t=>t.id===named),text=caption(named);
+    if(!text)return;
+    const b=sidebarBox(t.box,view);
+    (current.frame.modal?dialog:entry).append(name);
+    name.textContent=text;name.toggleAttribute("data-still",still);name.hidden=false;
+    const above=b.y-name.offsetHeight-8;
+    name.style.left=Math.max(8,Math.min(b.x+(b.w-name.offsetWidth)/2,view.width-name.offsetWidth-8))+"px";
+    name.style.top=(above<8?b.y+b.h+8:above)+"px";
+  }
+  function aim(id,still){
+    if(id===named)return;
+    unname();named=id;
+    if(!id||!caption(id))return;
+    if(still||performance.now()-nameEnd<300)show(true);
+    else nameTimer=setTimeout(()=>{if(!closed)show(false)},500);
+  }
   function paint(now){
     raf=0;
     if(!view||closed)return;
     core.view({...view,opaque:view.opaque||image===blank});
-    current=core.frame(last?now-last:0,settings.reduced??reduced.matches);
+    current=core.frame(last?now-last:16.7,settings.reduced??reduced.matches);
     const {frame:f,finish,file}=current;
     last=f.moving?now:0;
     const path=file?settings.images?.[file]:settings.image;
@@ -167,9 +201,13 @@ function mountModal(host,options={}){
     crop();
     shade.style.opacity=String(f.shade);
     const scale=Math.max(1,Math.min(2,devicePixelRatio||1));
-    surface.draw(f,view,current.finish,scale);
+    // Plates stack in the order they are made. Naming them by presentation
+    // keeps an alert's buttons above the alert and not under it.
+    surface.draw({...f,lenses:f.lenses.map(l=>({...l,id:f.modal+"-"+l.id}))},view,current.finish,scale);
     ink(f,view,scale);
+    if(lastModal!==f.modal)unname();
     accessibility(f);
+    if(tabbed&&!f.moving){tabbed=false;aim(f.focus,true)}
     root.dataset.file=file;
     root.toggleAttribute("data-moving",f.moving);
     options.onFrame?.(current);
@@ -197,14 +235,16 @@ function mountModal(host,options={}){
       if(active!==null)release("cancel");
       return;
     }
-    e.preventDefault();active=e.pointerId;
+    e.preventDefault();active=e.pointerId;unname();
     root.dataset.drag=e.target.dataset.id||"surface";
     root.setPointerCapture(active);pointer(e,"down");
   });
   listen(root,"pointermove",e=>{
     if(!view||settings.blocked?.())return;
     if(active===e.pointerId)pointer(e,"move");
-    else if(active===null&&e.pointerType!=="touch")pointer(e,"hover");
+    else if(active===null&&e.pointerType!=="touch"){
+      pointer(e,"hover");aim(e.target.dataset.id||null,false);
+    }
   });
   listen(root,"pointerup",e=>{
     if(active!==e.pointerId)return;
@@ -213,12 +253,13 @@ function mountModal(host,options={}){
   for(const event of ["pointercancel","lostpointercapture"])listen(root,event,e=>{
     if(active===e.pointerId)release("cancel");
   });
-  listen(root,"pointerleave",()=>{if(active===null)send("hover","",-1,-1)});
+  listen(root,"pointerleave",()=>{if(active===null){send("hover","",-1,-1);unname()}});
   listen(root,"click",e=>{
     if(!e.detail&&e.target.dataset.id)send("press",e.target.dataset.id);
   });
   listen(root,"focusin",e=>{
-    if(!settingFocus)send("focus",e.target.dataset.id||"");
+    if(settingFocus)return;
+    send("focus",e.target.dataset.id||"");tabbed=true;
   });
   listen(root,"focusout",e=>{
     if(!settingFocus&&e.relatedTarget&&!root.contains(e.relatedTarget))send("focus","");
@@ -237,6 +278,7 @@ function mountModal(host,options={}){
     if(active!==null)release();
     const id=e.target.dataset?.id;
     if(id&&id!==current.frame.focus&&["enter","space","tab","backtab"].includes(key))core.send("focus",id);
+    unname();tabbed=["tab","backtab","left","right"].includes(key);
     send("key",key);
   });
   listen(window,"blur",()=>release("cancel"));
@@ -256,7 +298,7 @@ function mountModal(host,options={}){
     },
     close(){
       if(closed)return;
-      closed=true;events.abort();observer.disconnect();cancelAnimationFrame(raf);
+      closed=true;clearTimeout(nameTimer);events.abort();observer.disconnect();cancelAnimationFrame(raf);
       if(dialog.open)dialog.close();surface.close();core.close();nodes.clear();root.remove();
     }
   };

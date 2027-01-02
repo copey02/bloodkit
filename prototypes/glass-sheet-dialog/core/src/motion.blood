@@ -37,6 +37,7 @@ fn Control.present(mut c: Control, next: str) {
     c.mode = next.clone()
     c.frame_state.targets.clear()
     c.exiting = ""
+    c.push = Spring {}
     if next == "closed" {
         c.exiting = old.clone()
         let _ = c.panel.show(.Closed)
@@ -87,13 +88,15 @@ fn Control.animate(mut c: Control, mut f: Frame, ms: f32, snap: bool) {
     let scale = c.style.resolved()
     let open = c.mode != "closed"
     let duration = clamp(ms, 0.0, 700.0)
-    f.moving = c.transition.step(if open { 1.0 } else { 0.0 }, duration * 0.001, 10.24 / scale.response, snap)
-    let amount = clamp(c.transition.x, 0.0, 1.0)
     let sheet = f.modal == "sheet"
+    // Leaving is quicker than arriving.
+    let rate = 10.24 / scale.response * if open { 1.0 } else { 1.5 }
+    f.moving = c.transition.step(if open { 1.0 } else { 0.0 }, duration * 0.001, rate, snap)
+    let amount = clamp(c.transition.x, 0.0, 1.0)
     c.panel.style = floatpanel.Style { presentation: .Drawer, inset: 0.0, drawer_width: scale.width,
         radius: high(0.0, scale.radius - 4.0), liquid: 0.75 }
     c.panel.advance(floatpanel.View { width: lane.w, height: lane.h, compact: true },
-        floatpanel.Box {}, floatpanel.Heights { peek: low(l.medium, l.header + l.footer + l.nav + 12.0), medium: l.medium, full: l.large }, if snap { 1000.0 } else { duration * 0.32 / scale.response })
+        floatpanel.Box {}, floatpanel.Heights { peek: l.compact(), medium: l.medium, full: l.large }, if snap { 1000.0 } else { duration * 0.32 / scale.response })
     let body = l.body
     f.opacity = amount
     if sheet && l.drawer {
@@ -103,13 +106,22 @@ fn Control.animate(mut c: Control, mut f: Frame, ms: f32, snap: bool) {
         f.dragging = c.panel.dragging
         f.moving = f.moving || c.panel.moving
         f.tension = v.tension
-        f.opacity = low(amount, v.opacity)
-        if c.panel.dragging { f.opacity = v.opacity }
+        // A sheet slides away whole. It only thins under a finger that is
+        // pulling it below the compact stop.
+        if c.panel.dragging { c.fade = Spring { x: v.opacity } }
+        else { f.moving = c.fade.step(1.0, duration * 0.001, rate, snap) || f.moving }
+        f.opacity = clamp(c.fade.x, 0.0, 1.0)
+        // Out of sight is done. The spring has nothing left to show.
+        if !open && (snap || body.y >= lane.bottom() - 0.5) { f.moving = false }
         let grip = low(106.0, high(44.0, body.w - 208.0))
         f.layout.grip = rect(cx(body) - grip * 0.5, body.y, grip, 44.0)
     } else if f.modal != "" {
-        let distance = if sheet { -17.0f32 } else { 8.0f32 }
-        body.y = clamp(body.y + (1.0 - amount) * distance, lane.y, high(lane.y, lane.bottom() - body.h))
+        // A popover grows out of its anchor. A dialog belongs to the whole
+        // pane, so it grows from its own center.
+        let popover = f.modal == "popover"
+        f.zoom = 1.0 - (1.0 - amount) * if popover { 0.06 } else { 0.04 }
+        f.origin = if popover { contextmenu.Point { x: clamp(c.anchor.x, body.x, body.right()), y: clamp(c.anchor.y, body.y, body.bottom()) } }
+            else { contextmenu.Point { x: cx(body), y: cy(body) } }
         f.tension = 0.35 * (1.0 - amount)
     }
     f.shade = 0.0
@@ -119,6 +131,35 @@ fn Control.animate(mut c: Control, mut f: Frame, ms: f32, snap: bool) {
 priv fn Frame.hit_test(f: Frame, p: contextmenu.Point) -> str {
     for t in f.targets.view_of() { if t.box.contains(p) { return t.id.clone() } }
     ""
+}
+
+/// The speed at release. A pointer that rested before lifting placed the
+/// sheet and did not throw it.
+fn Press.follow(mut p: Press, y: f32, time: f64) {
+    let dt = (time - p.time).to_f32()
+    if dt <= 0.0 { p.last = y; return }
+    if dt > 0.09 { p.speed = 0.0 }
+    else if y != p.last || dt >= 0.024 {
+        let v = clamp((y - p.last) / dt, -4000.0, 4000.0)
+        p.speed = p.speed + (v - p.speed) * (1.0 - (-dt / 0.023).exp())
+    }
+    p.last = y
+    p.time = time
+    p.lowest = high(p.lowest, y)
+}
+
+/// Where a released sheet belongs. It closes on a throw of 500 points a
+/// second or once a quarter of its compact height is gone. Pulling back 10
+/// points means the person changed their mind.
+fn Press.landing(p: Press, l: Layout, near: floatpanel.Detent) -> floatpanel.Detent {
+    let drop = p.last - p.start.y
+    let extent = p.extent - drop
+    if drop > 0.0 && p.lowest - p.last >= 10.0 && p.speed > -500.0 { return p.from }
+    if drop > 10.0 && p.speed >= 500.0 {
+        return if p.from is .Full && extent > l.medium { .Medium } else { .Closed }
+    }
+    if extent < l.compact() * 0.75 { return .Closed }
+    if near is .Closed { .Peek } else { near }
 }
 
 fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f64) -> str {
@@ -131,12 +172,15 @@ fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f6
     let l = c.frame_state.layout
     let y = at.y - l.pane.y
     if phase is .Down {
+        let hover = c.hover.clone()
         c.cancel()
+        c.hover = move hover
         c.keyboard = false
         let outside = !l.body.contains(at)
         let drag = c.mode == "sheet" && l.drawer && !outside && (key == "" || key == "grip")
         if drag { let _ = c.panel.input(.Down, y, time * 1000.0) }
-        c.press = .Some(Press { key: move key, start: at, outside, track: drag && c.panel.held })
+        c.press = .Some(Press { key: move key, start: at, outside, track: drag && c.panel.held, from: c.panel.detent,
+            extent: l.pane.bottom() - l.body.y, lowest: at.y, last: at.y, time })
         return ""
     }
     let .Some(p) = c.press.take() else { return "" }
@@ -146,9 +190,13 @@ fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f6
     if p.track && dx > 8.0 && dx > dy && !c.panel.dragging {
         c.panel.cancel()
         p.track = false
+        p.key = ""
     }
+    p.follow(at.y, time)
+    p.over = p.key != "" && p.key == key
     if phase is .Move {
         if p.track { let _ = c.panel.input(.Move, y, time * 1000.0) }
+        if c.hover != key { c.hover = "" }
         c.press = .Some(move p)
         return ""
     }
@@ -156,14 +204,14 @@ fn Control.pointer(mut c: Control, phase: Phase, at: contextmenu.Point, time: f6
         if !c.panel.dragging && dy < 4.0 { c.panel.cancel() }
         else {
             let _ = c.panel.input(.Up, y, time * 1000.0)
+            let _ = c.panel.show(p.landing(l, c.panel.detent))
             if c.panel.detent is .Closed { return c.dismiss() }
             if c.panel.detent is .Peek { c.expanded = false; c.page = 0u64 }
             else { c.expand(c.panel.detent is .Full) }
             return "detent"
         }
     }
-    if p.moved { return "" }
-    if p.key != "" && p.key == key { return c.activate(key) }
-    if p.outside && !l.body.contains(at) && (c.mode == "sheet" || c.mode == "popover") { return c.dismiss() }
+    if p.key != "" { return if p.over { c.activate(key) } else { "" } }
+    if p.outside && !p.moved && !l.body.contains(at) && (c.mode == "sheet" || c.mode == "popover") { return c.dismiss() }
     ""
 }
