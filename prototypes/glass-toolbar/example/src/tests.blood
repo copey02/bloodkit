@@ -1,0 +1,106 @@
+namespace voyage
+
+priv fn wide() -> contextmenu.View { contextmenu.View { width: 880.0, height: 670.0 } }
+
+priv fn present(mut d: Demo) -> Scene { d.frame(wide(), marinerkit.Appearance { lights: true }, 0.0, true) }
+
+test "the example and a custom host use the same toolbar" {
+    let app = Demo {}
+    let host = Demo { sample: false }
+    let a = present(mut app)
+    let b = present(mut host)
+    assert(a.frame.layout == b.frame.layout && a.frame.panel.lenses == b.frame.panel.lenses)
+    assert(a.images.len() == 7u64 && b.images.len() == 0u64)
+    assert(host.handle(.Activate("favorite")) == "" && host.favorites == 10u32)
+}
+
+test "the same photo survives all four layouts" {
+    let d = Demo {}
+    let _ = present(mut d)
+    assert(d.handle(.Activate("photo-2")) == "photo")
+    for i in 0u32..4u32 {
+        let _ = d.handle(.Activate(":view:${i}"))
+        let f = present(mut d)
+        assert(f.frame.mode == i && f.results == 6u64 && d.current == 2u32)
+        let selected = 0u64
+        for picture in f.images.view_of() {
+            if picture.selected { selected += 1u64; assert(picture.name == "Tide") }
+        }
+        assert(selected == 1u64)
+    }
+}
+
+test "search filters first, then navigating back restores the query" {
+    let d = Demo {}
+    let _ = present(mut d)
+    assert(d.handle(.Edit(":search", "ITaLy")) == "search")
+    assert(present(mut d).results == 3u64)
+    assert(d.handle(.Activate(":nav:travel")) == "navigate")
+    assert(present(mut d).results == 2u64 && d.bar.query() == "")
+    assert(d.handle(.Key("back")) == "navigate")
+    assert(present(mut d).results == 3u64 && d.bar.query() == "italy")
+    let _ = d.handle(.Edit(":search", "nothing here"))
+    assert(present(mut d).images.len() == 0u64)
+    assert(d.handle(.Activate("show-library")) == "navigate")
+    assert(present(mut d).results == 6u64)
+}
+
+test "removing the last favorite clears stale image actions" {
+    let d = Demo {}
+    let _ = present(mut d)
+    let _ = d.handle(.Activate(":nav:favorites"))
+    let _ = present(mut d)
+    assert(d.handle(.Activate("favorite")) == "favorite")
+    assert(present(mut d).results == 1u64)
+    let _ = d.handle(.Activate("favorite"))
+    let empty = present(mut d)
+    assert(empty.results == 0u64 && empty.images.len() == 0u64)
+    assert(d.handle(.Activate("favorite")) == "" && d.favorites == 0u32)
+    assert(d.handle(.Key("right")) == "")
+}
+
+test "compact drawer makes background targets unreachable" {
+    let d = Demo {}
+    let v = contextmenu.View { width: 390.0, height: 650.0, touch: true }
+    let _ = d.frame(v, marinerkit.Appearance {}, 0.0, true)
+    let _ = d.handle(.Key("sidebar"))
+    let f = d.frame(v, marinerkit.Appearance {}, 0.0, true)
+    assert(f.images.len() > 0u64 && f.frame.layout.drawer)
+    assert(d.handle(.Activate("favorite")) == "" && d.current == 0u32)
+    assert(d.handle(.Key("right")) == "focus" && d.bar.focus == ":nav:library" && d.current == 0u32)
+    assert(d.handle(.Activate(":nav:land")) == "navigate")
+    assert(!d.bar.sidebar_open() && d.current == 1u32)
+}
+
+priv fn custom(mut bar: marinerkit.Toolbar) -> marinerkit.Frame {
+    let f = bar.begin(wide(), marinerkit.Appearance {})
+    f.button("open-file", "Open file", marinerkit.rect(280.0, 120.0, 96.0, 44.0))
+    bar.end(mut f)
+    f
+}
+
+test "a custom surface participates in the same activation and focus order" {
+    let bar = marinerkit.Toolbar.new(library())
+    let _ = custom(mut bar)
+    let _ = bar.handle(.Focus("open-file"))
+    let ring = custom(mut bar)
+    assert(ring.panel.ink[ring.panel.ink.len() - 1u64].kind == "focus")
+    assert(bar.handle(.Key("enter")) == "open-file")
+    let _ = bar.frame(wide(), marinerkit.Appearance {})
+    assert(bar.focus == "" && bar.handle(.Activate("open-file")) == "")
+}
+
+test "spanning shows the selected photo above the hinge with actions below" {
+    let d = Demo {}
+    let v = contextmenu.View { width: 630.0, height: 885.0, touch: true, hinge: marinerkit.rect(0.0, 431.0, 630.0, 18.0) }
+    let _ = d.frame(v, marinerkit.Appearance {}, 0.0, true)
+    assert(d.handle(.Activate("photo-2")) == "photo")
+    for i in 0u32..4u32 {
+        let _ = d.handle(.Activate(":view:${i}"))
+        let s = d.frame(v, marinerkit.Appearance {}, 0.0, true)
+        assert(s.images[0u64].name == "Tide" && s.images[0u64].box.bottom() <= 431.0)
+        for t in s.frame.panel.targets.view_of() {
+            if t.id == "fit" { assert(t.box.bottom() <= 431.0) } else { assert(t.box.y >= 449.0) }
+        }
+    }
+}

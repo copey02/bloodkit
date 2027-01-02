@@ -1,0 +1,234 @@
+namespace voyage
+
+@derive(Eq, std.Json)
+pub struct Picture {
+    pub name: str
+    pub box: contextmenu.Box
+    pub radius: f32
+    pub selected: bool = false
+    pub fit: bool = false
+}
+
+@derive(Eq, std.Json)
+pub struct Scene {
+    pub frame: marinerkit.Frame
+    pub images: Vec<Picture> = Vec.new()
+    pub results: u64 = 0u64
+}
+
+fn Scene.thumb(mut s: Scene, i: u32, hit: contextmenu.Box, box: contextmenu.Box, selected: bool) {
+    let p = photo(i)
+    s.images.push(Picture { name: p.image.clone(), box, radius: 6.0, selected })
+    s.frame.button("photo-${i}", "${p.title}, ${p.place}", hit, marinerkit.State { selected })
+}
+
+fn Demo.caption(d: Demo, mut f: marinerkit.Frame, b: contextmenu.Box, count: u64) {
+    let p = photo(d.current)
+    let ink = f.appearance.ink()
+    let y = marinerkit.cy(b)
+    let size = f.layout.step
+    let end = b.right()
+    let buttons = count > 1u64 && b.w >= size * 3.0 + 126.0
+    if buttons {
+        for i in 0u32..2u32 {
+            let next = i == 1u32
+            let id = if next { "next" } else { "previous" }
+            let x = end - size * (2.0 - i.to_f32())
+            let hit = marinerkit.rect(x, y - size * 0.5, size, size)
+            f.button(id, if next { "Next photo" } else { "Previous photo" }, hit)
+            f.icon(if next { "chevron.forward" } else { "chevron.backward" }, marinerkit.cx(hit), y, 15.0, ink)
+        }
+        end -= size * 2.0
+    }
+    let heart = marinerkit.rect(end - size, y - size * 0.5, size, size)
+    let liked = d.liked(d.current)
+    f.button("favorite", if liked { "Remove from Favorites" } else { "Add to Favorites" }, heart,
+        marinerkit.State { selected: liked })
+    f.icon(if liked { "heart.fill" } else { "heart" }, marinerkit.cx(heart), y, 19.0,
+        if liked { 0xFC3857u32 } else { ink })
+    let w = heart.x - b.x - 4.0
+    let scale = f.layout.scale
+    if b.h > 46.0 {
+        f.text(p.title, marinerkit.rect(b.x, y - 20.0 * scale, w, 22.0 * scale), 16.0 * scale, 640u32)
+        f.text(p.place, marinerkit.rect(b.x, y + 2.0 * scale, w, 19.0 * scale), 13.0 * scale, 450u32, "left", true)
+    } else { f.text(p.title, marinerkit.rect(b.x, b.y, w, b.h), 15.0 * scale, 620u32) }
+}
+
+fn Demo.preview(d: Demo, mut s: Scene, image: contextmenu.Box) {
+    let p = photo(d.current)
+    s.images.push(Picture { name: p.image.clone(), box: image, radius: 11.0, fit: d.fit })
+    let fit = if d.fit { "Fill frame" } else { "Show entire photo" }
+    s.frame.button("fit", "${p.title}. ${fit}", image)
+}
+
+fn Demo.hero(d: Demo, mut s: Scene, b: contextmenu.Box) {
+    let d1 = s.frame.layout.step
+    let caption = if b.h >= 150.0 { 62.0 * s.frame.layout.scale } else { d1 }
+    let image = marinerkit.rect(b.x, b.y, b.w, b.h - caption)
+    if image.h >= d1 {
+        d.preview(mut s, image)
+    }
+    if b.h >= caption {
+        d.caption(mut s.frame, marinerkit.rect(b.x, b.bottom() - caption, b.w, caption), s.results)
+    }
+}
+
+fn Demo.gallery(d: Demo, mut s: Scene, b: contextmenu.Box, items: Vec<u32>) {
+    let step = s.frame.layout.step
+    let n = items.len()
+    let span = std.num.min(87.0f32, b.w / n.to_f32())
+    let height = std.num.clamp(span * 0.74, step, 62.0f32)
+    let strip = n > 1u64 && span >= step && b.h >= 154.0 + height
+    let space = if strip { height + 6.0 } else { 0.0f32 }
+    d.hero(mut s, marinerkit.rect(b.x, b.y, b.w, b.h - space))
+    if strip {
+        let x = b.x + (b.w - span * n.to_f32()) * 0.5
+        for i in items.view_of() {
+            let hit = marinerkit.rect(x, b.bottom() - height, span, height)
+            s.thumb(i, hit, marinerkit.inset(hit, 5.0, 4.0), d.current == i)
+            x += span
+        }
+    }
+}
+
+fn Demo.grid(d: Demo, mut s: Scene, b: contextmenu.Box, items: Vec<u32>) {
+    let n = items.len()
+    let cols = std.num.min(n, if b.w < 490.0 && b.h >= 300.0 { 2u64 } else { 3u64 })
+    let rows = 1u64 + (n - 1u64) / cols
+    let w = b.w / cols.to_f32()
+    let h = std.num.min(b.h / rows.to_f32(), w * 1.18)
+    let font = 13.0 * s.frame.layout.scale
+    let caption = if h >= 79.0 + font { font + 14.0 } else { 0.0f32 }
+    if h < s.frame.layout.step || w < s.frame.layout.step { d.gallery(mut s, b, items); return }
+    for j in 0..n {
+        let hit = marinerkit.rect(b.x + w * (j % cols).to_f32(), b.y + h * (j / cols).to_f32(), w, h)
+        let img = marinerkit.inset(hit, 6.0, 6.0)
+        img.h -= caption
+        let i = items[j]
+        s.thumb(i, hit, img, d.current == i)
+        if caption != 0.0 {
+            let p = photo(i)
+            s.frame.text(p.title, marinerkit.rect(img.x, img.bottom() + 2.0, img.w, caption), font, 500u32, "center")
+        }
+    }
+}
+
+fn Demo.list(d: Demo, mut s: Scene, b: contextmenu.Box, items: Vec<u32>) {
+    let scale = s.frame.layout.scale
+    let column = s.frame.mode == 2u32
+    let step = s.frame.layout.step
+    let height = std.num.min(70.0 * scale, b.h / items.len().to_f32())
+    if height < step { d.grid(mut s, b, items); return }
+    let w = if column { std.num.min((0.30 * b.w).round(), 212.0f32) } else { b.w }
+    if column && b.w - w < 250.0 { w = std.num.min(step + 16.0, b.w * 0.28) }
+    if w < step || (column && b.w - w < 148.0) { d.gallery(mut s, b, items); return }
+    let y = b.y
+    for i in items.view_of() {
+        let p = photo(i)
+        let hit = marinerkit.rect(b.x, y, w, height)
+        let r = std.num.min(48.0f32, std.num.min(height - 12.0, w - 12.0))
+        let thumb = marinerkit.rect(b.x + 6.0, marinerkit.cy(hit) - r * 0.5, r, r)
+        s.thumb(i, hit, thumb, i == d.current)
+        let x = thumb.right() + 13.0
+        if hit.right() - x >= 65.0 {
+            let detail = w >= 362.0
+            let right = if detail { b.x + w * 0.46 } else { hit.right() - 7.0 }
+            s.frame.text(p.title, marinerkit.rect(x, y, right - x - 6.0, height), 14.0 * scale, 540u32)
+            if detail {
+                s.frame.text(p.place, marinerkit.rect(right, y, hit.right() - right - 40.0, height),
+                    13.0 * scale, 430u32, "left", true)
+                if d.liked(i) { s.frame.icon("heart.fill", hit.right() - 18.0, marinerkit.cy(hit), 16.0, 0xF03953u32) }
+            }
+            s.frame.fill(marinerkit.rect(x, hit.bottom() - 0.7, hit.right() - x, 0.7), 0.0, s.frame.appearance.ink(), 0.12)
+        }
+        y += height
+    }
+    if column {
+        d.hero(mut s, marinerkit.rect(b.x + w + 8.0, b.y, b.w - w - 8.0, b.h))
+    }
+}
+
+// A second usable pane is a live preview. Gallery devotes the lower
+// pane to a contact sheet. List and Icons retain their ordinary actions.
+fn Demo.spanning(d: Demo, mut s: Scene, b: contextmenu.Box, items: Vec<u32>) {
+    let preview = marinerkit.inset(s.frame.layout.auxiliary, 10.0, 8.0)
+    d.preview(mut s, preview)
+    let h = std.num.min(62.0 * s.frame.layout.scale, b.h * 0.36)
+    d.caption(mut s.frame, marinerkit.rect(b.x, b.y, b.w, h), s.results)
+    let lower = marinerkit.rect(b.x, b.y + h, b.w, b.h - h)
+    let row = lower.h / items.len().to_f32()
+    if d.bar.mode == 1u32 && row >= s.frame.layout.step {
+        d.list(mut s, lower, items)
+        return
+    }
+    let n = items.len()
+    let cols = std.num.min(n, if d.bar.mode == 2u32 && b.w >= 320.0 { 2u64 } else { 3u64 })
+    let rows = (n - 1u64) / cols + 1u64
+    let w = b.w / cols.to_f32()
+    let cell = lower.h / rows.to_f32()
+    let label = if d.bar.mode != 3u32 && cell > 82.0 { 26.0f32 } else { 0.0f32 }
+    for j in 0..n {
+        let i = items[j]
+        let hit = marinerkit.rect(b.x + (j % cols).to_f32() * w, lower.y + (j / cols).to_f32() * cell, w, cell)
+        let box = marinerkit.inset(hit, 5.0, 5.0)
+        box.h -= label
+        s.thumb(i, hit, box, d.current == i)
+        if label > 0.0 {
+            let p = photo(i)
+            s.frame.text(p.title, marinerkit.rect(box.x, box.bottom(), box.w, label), 13.0, 520u32, "center")
+        }
+    }
+}
+
+fn empty(mut f: marinerkit.Frame, b: contextmenu.Box) {
+    let y = marinerkit.cy(b)
+    let scale = f.layout.scale
+    if b.h >= 172.0 {
+        f.icon(if f.query == "" { "heart" } else { "magnifyingglass" }, marinerkit.cx(b), y - 58.0,
+            31.0, f.appearance.secondary())
+    }
+    f.text(if f.query == "" { "No favorites" } else { "No matching photos" },
+        marinerkit.rect(b.x, y - 32.0, b.w, 31.0), 17.0 * scale, 640u32, "center")
+    if b.h >= 88.0 {
+        let action = marinerkit.rect(marinerkit.cx(b) - 73.0, y, 146.0, 44.0)
+        f.button("show-library", "Show library", action)
+        f.text("Show library", action, 15.0, 520u32, "center", true)
+    }
+}
+
+pub fn Demo.frame(mut d: Demo, v: contextmenu.View, a: marinerkit.Appearance, ms: f32, reduced: bool) -> Scene {
+    let frame = d.bar.begin(v, a, ms, reduced)
+    let s = Scene { frame: move frame }
+    let area = s.frame.layout.content
+    let pad = if area.w >= 470.0 { 16.0f32 } else { 10.0f32 }
+    let b = marinerkit.inset(area, pad, 8.0)
+    if d.sample && b.w >= 148.0 && b.h >= s.frame.layout.step {
+        let items = d.matches()
+        s.results = items.len()
+        let ink = s.frame.panel.ink.len()
+        let hits = s.frame.panel.targets.len()
+        if items.len() == 0u64 { empty(mut s.frame, b) }
+        else if s.frame.layout.auxiliary.w >= 164.0 && s.frame.layout.auxiliary.h >= 110.0 && b.h >= 210.0 {
+            d.spanning(mut s, b, items)
+        } else {
+            match d.bar.mode {
+                0u32 => d.grid(mut s, b, items),
+                1u32 | 2u32 => d.list(mut s, b, items),
+                _ => d.gallery(mut s, b, items),
+            }
+        }
+        // A compact drawer is modal. Leave the photos behind it, without
+        // reachable controls or text drawing through the navigation.
+        if s.frame.layout.drawer {
+            s.frame.panel.ink.truncate(ink)
+            s.frame.panel.targets.truncate(hits)
+        }
+    }
+    if s.frame.layout.drawer {
+        let side = s.frame.layout.side
+        let cover = marinerkit.rect(side.right(), side.y, s.frame.layout.lane.right() - side.right(), side.h)
+        s.frame.fill(cover, 0.0, 0u32, s.frame.layout.fraction * 0.28)
+    }
+    d.bar.end(mut s.frame)
+    s
+}

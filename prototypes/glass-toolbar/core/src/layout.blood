@@ -1,0 +1,129 @@
+namespace marinerkit
+
+/// Leading-edge coordinates, in points. The host mirrors once for RTL.
+/// Paper is always opaque. Content is the usable area below the toolbar.
+@derive(Eq, std.Json)
+pub struct Layout {
+    pub lane: contextmenu.Box = contextmenu.Box {}
+    // A spanning host can place a detail or preview in the opposite pane.
+    pub auxiliary: contextmenu.Box = contextmenu.Box {}
+    pub side: contextmenu.Box = contextmenu.Box {}
+    pub paper: contextmenu.Box = contextmenu.Box {}
+    pub content: contextmenu.Box = contextmenu.Box {}
+    pub toggle: contextmenu.Box = contextmenu.Box {}
+    pub history: contextmenu.Box = contextmenu.Box {}
+    pub title: contextmenu.Box = contextmenu.Box {}
+    pub views: contextmenu.Box = contextmenu.Box {}
+    pub search: contextmenu.Box = contextmenu.Box {}
+    pub compact: bool = false
+    pub drawer: bool = false
+    pub split: bool = false
+    pub lights: bool = false
+    pub scale: f32 = 1.0
+    pub step: f32 = 36.0
+    pub row: f32 = 32.0
+    pub fraction: f32 = 0.0
+    pub page: u64 = 0u64
+    pub pages: u64 = 1u64
+}
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> contextmenu.Box {
+    contextmenu.Box { x, y, w: std.num.max(0.0f32, w), h: std.num.max(0.0f32, h) }
+}
+
+pub fn inset(b: contextmenu.Box, dx: f32, dy: f32) -> contextmenu.Box {
+    rect(b.x + dx, b.y + dy, b.w - 2.0 * dx, b.h - 2.0 * dy)
+}
+
+// A vertical fold may separate navigation and content. Reserve the upper
+// pane for detail when controls fit below a horizontal fold.
+fn regions(v: contextmenu.View, sidebar: f32, lights: bool) -> Layout {
+    let w = limit(v.width, 0.0, 100000.0, 0.0)
+    let h = limit(v.height, 0.0, 100000.0, 0.0)
+    let s = limit(v.scale, 1.0, 1.65, 1.0)
+    let d = if v.touch { 44.0f32 } else { 36.0f32 }
+    let l = Layout { lane: rect(0.0, 0.0, w, h), step: d, scale: s,
+        row: std.num.max(if v.touch { 44.0f32 } else { 32.0f32 }, (23.0 * s + 9.0).round()) }
+    let b = v.hinge
+    if b.w > 0.0 && b.h > 0.0 && b.x < w && b.y < h && b.right() > 0.0 && b.bottom() > 0.0 {
+        if b.h >= b.w {
+            let right = w - b.right()
+            if b.x >= 180.0 && right >= 276.0 {
+                l.split = true
+                l.side = rect(0.0, 0.0, b.x, h)
+                l.lane = rect(b.right(), 0.0, right, h)
+            } else if right > b.x { l.lane = rect(b.right(), 0.0, right, h) }
+            else { l.lane.w = std.num.max(0.0f32, b.x) }
+        } else if b.y >= 128.0 && h - b.bottom() >= 264.0 {
+            l.auxiliary = rect(0.0, 0.0, w, b.y)
+            l.lane = rect(0.0, b.bottom(), w, h - b.bottom())
+        } else if h - b.bottom() > b.y { l.lane = rect(0.0, b.bottom(), w, h - b.bottom()) }
+        else { l.lane.h = std.num.max(0.0f32, b.y) }
+    }
+    l.lights = lights && !v.touch && l.lane.y == 0.0 && (l.lane.x == 0.0 || l.split)
+    if !l.split {
+        l.compact = l.lane.w < sidebar + if v.touch { 414.0 } else { 378.0 }
+        let sw = if l.compact { std.num.min(l.lane.w, std.num.max(sidebar, std.num.min(308.0f32, l.lane.w - 46.0))) }
+            else { sidebar }
+        l.side = rect(l.lane.x, l.lane.y, sw, l.lane.h)
+    }
+    l
+}
+
+fn Layout.arrange(mut l: Layout, bar: Toolbar) {
+    let open = bar.sidebar_open()
+    let editing = bar.focus == ":search"
+    let b = l.lane
+    let d = l.step
+    let y = b.y + 8.0
+    if b.h < d + 16.0 || b.w < 2.0 * d + 24.0 {
+        l.side = contextmenu.Box {}
+        l.paper = b
+        return
+    }
+    let side = l.side
+    l.side.w = side.w * l.fraction
+    let dock = if l.compact || l.split { 0.0f32 } else { l.side.w }
+    l.paper = rect(b.x + dock, b.y, b.w - dock, b.h)
+    let detached = l.split && open && l.fraction > 0.98
+    if l.split && l.fraction == 0.0 { l.auxiliary = side }
+    let start = if l.lights { 92.0f32 } else if detached { side.x + 8.0 } else { b.x + 8.0 }
+    let leading = if l.split && !detached { b.x + 8.0 } else { std.num.max(start, l.side.right() - 8.0 - d) }
+    l.toggle = rect(leading, y, d, d)
+    let left = std.num.max(l.paper.x + 8.0, l.toggle.right() + 8.0)
+    let end = b.right() - 8.0
+    let top = y + d + 8.0
+    l.content = rect(l.paper.x, top, l.paper.w, b.bottom() - top)
+    if l.compact && (open || l.fraction > 0.0) {
+        l.drawer = true
+        if start + d * 2.0 + 8.0 <= leading { l.history = rect(start, y, 2.0 * d, d) }
+        return
+    }
+    if detached && start + 2.0 * d + 8.0 <= leading { l.history = rect(start, y, 2.0 * d, d) }
+    if end - left < d { return }
+    // The field yields to a magnifier before the view switcher wraps.
+    // A focused field borrows that space, keeping the editor alive.
+    let room = end - left
+    let field = std.num.clamp(room * 0.275, 156.0f32, 242.0f32).round()
+    let wide = room >= 6.0 * d + 16.0 + field
+    if editing && !wide {
+        l.search = rect(left, y, room, d)
+        return
+    }
+    let sw = if wide { field } else { d }
+    l.search = rect(end - sw, y, sw, d)
+    let bound = l.search.x - 8.0
+    if bound >= left + d * 4.0 {
+        l.views = rect(bound - d * 4.0, y, d * 4.0, d)
+        bound = l.views.x - 8.0
+    } else if b.w >= d * 4.0 + 16.0 && l.content.h >= d + 8.0 {
+        l.views = rect(b.x + (b.w - d * 4.0) * 0.5, top, d * 4.0, d)
+        l.content.y += d + 8.0
+        l.content.h -= d + 8.0
+    }
+    if l.history.w == 0.0 && bound >= left + 2.0 * d {
+        l.history = rect(left, y, 2.0 * d, d)
+        left = l.history.right() + 12.0
+    }
+    if bound - left >= 56.0 { l.title = rect(left, y, bound - left, d) }
+}

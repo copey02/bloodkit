@@ -1,0 +1,79 @@
+namespace marinerkit
+
+fn Toolbar.draw_controls(mut bar: Toolbar, mut f: Frame) {
+    let l = f.layout
+    if l.toggle.w == 0.0 { return }
+    let d = l.step
+    let toggle = l.toggle
+    f.glass(":toggle", toggle)
+    f.tool(":toggle", if f.open { "Hide sidebar" } else { "Show sidebar" }, "sidebar.left", toggle)
+    let h = l.history
+    if h.w > 0.0 {
+        f.glass(":history", h)
+        f.tool(":back", "Back", "chevron.backward", rect(h.x, h.y, d, d), !bar.can_back())
+        f.tool(":forward", "Forward", "chevron.forward", rect(h.x + d, h.y, d, d), !bar.can_forward())
+    }
+    f.text(f.title, l.title, std.num.min(21.0f32, 15.0 * l.scale), 650u32)
+    f.draw_views(bar.lens.value)
+    f.draw_search(bar.search)
+}
+
+/// Call on input, host geometry or appearance changes, and until moving is
+/// false. Elapsed time is in milliseconds. Resizing invalidates capture.
+pub fn Toolbar.begin(mut bar: Toolbar, view: contextmenu.View, a: Appearance, elapsed: f32 = 0.0,
+    reduced: bool = false) -> Frame {
+    let st = bar.style.resolved()
+    let l = regions(view, st.sidebar, a.lights)
+    let resized = view != bar.view || l.compact != bar.compact
+    if resized {
+        bar.cancel()
+        bar.hover = ""
+        bar.view = view
+        bar.reveal = true
+        bar.compact = l.compact
+        if !l.compact { bar.drawer = false }
+    }
+    let open = bar.sidebar_open()
+    let response = if reduced || !bar.ready || resized { 0.0f32 } else { st.response }
+    let dt = limit(elapsed, 0.0, 500.0, 0.0) / 1000.0
+    let moving = bar.slide.follow(if open { 1.0 } else { 0.0 }, dt, response * 1.28)
+    let index = if bar.held.starts_with(":view:") { bar.scrub } else { bar.mode }
+    if bar.lens.follow(index.to_f32(), dt, response) { moving = true }
+    let down = bar.held != "" && bar.inside && bar.held != ":tint"
+    if bar.pulse.follow(if down { 1.0 } else { 0.0 }, dt, response * 0.66) { moving = true }
+    l.fraction = std.num.clamp(bar.slide.value, 0.0, 1.0)
+    l.arrange(bar)
+    bar.side = l.side
+    bar.views = l.views
+    let f = Frame { layout: move l, appearance: a, section: bar.section(), title: bar.title(), query: bar.query(),
+        mode: bar.mode, hover: bar.hover.clone(), accent: st.accent, open, tapped: bar.tapped.clone(),
+        pulse: if reduced { 0.0 } else { bar.pulse.value } }
+    bar.ready = true
+    f.panel.revision = bar.revision
+    f.panel.moving = moving
+    f.panel.dragging = bar.held == ":tint" || bar.held.starts_with(":view:")
+    if bar.inside { f.panel.pressed = bar.held.clone() }
+    if bar.model.destinations.len() == 0u64 { return f }
+    bar.navigation(mut f)
+    bar.draw_controls(mut f)
+    f
+}
+
+pub fn Toolbar.end(mut bar: Toolbar, mut f: Frame) {
+    bar.targets = f.panel.targets.clone()
+    if bar.focus != "" && bar.target(bar.focus) is .None { bar.move_focus("") }
+    f.panel.focus = bar.focus.clone()
+    if (bar.keys || bar.focus == ":search") && bar.target(bar.focus) is .Some(t) {
+        let area = if t.role == "search" { f.layout.search } else { t.box }
+        let b = inset(area, 1.5, 1.5)
+        let radius = if t.id.starts_with(":nav:") { 9.0f32 } else { std.num.min(22.0f32, b.h * 0.5) }
+        f.panel.ink.push(glasscontrols.Ink { kind: "focus", box: b, size: radius })
+    }
+}
+
+pub fn Toolbar.frame(mut bar: Toolbar, view: contextmenu.View, a: Appearance, elapsed: f32 = 0.0,
+    reduced: bool = false) -> Frame {
+    let f = bar.begin(view, a, elapsed, reduced)
+    bar.end(mut f)
+    f
+}

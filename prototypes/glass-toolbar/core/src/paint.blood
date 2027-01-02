@@ -1,0 +1,112 @@
+namespace marinerkit
+
+/// A host can add its own content between begin and end. Navigation,
+/// accessibility and input then use the same coordinates as the drawing.
+@derive(Eq, std.Json)
+pub struct Frame {
+    pub layout: Layout
+    pub appearance: Appearance
+    pub panel: glasscontrols.Frame = glasscontrols.Frame {}
+    pub fields: Vec<quillkit.Field> = Vec.new()
+    pub section: str
+    pub title: str
+    pub mode: u32
+    pub query: str
+    pub accent: u32
+    pub hover: str
+    pub open: bool
+    pub pulse: f32 = 0.0
+    pub tapped: str = ""
+}
+
+pub fn cx(b: contextmenu.Box) -> f32 { b.x + b.w * 0.5 }
+pub fn cy(b: contextmenu.Box) -> f32 { b.y + b.h * 0.5 }
+
+pub fn Frame.text(mut f: Frame, text: str, b: contextmenu.Box, size: f32, weight: u32 = 500u32,
+    align: str = "left", secondary: bool = false) {
+    if text == "" || b.w <= 0.0 || b.h <= 0.0 { return }
+    f.panel.ink.push(glasscontrols.Ink { kind: "text", text: text.clone(), box: b,
+        size, weight, align: align.clone(), color: if secondary { f.appearance.secondary() } else { f.appearance.ink() } })
+}
+
+pub fn Frame.icon(mut f: Frame, symbol: str, x: f32, y: f32, size: f32, color: u32, alpha: f32 = 1.0) {
+    let b = rect(x - size * 0.5, y - size * 0.5, size, size)
+    f.panel.ink.push(glasscontrols.Ink { kind: "icon", text: symbol.clone(), box: b, size, weight: 510u32, color, alpha })
+}
+
+pub fn Frame.fill(mut f: Frame, b: contextmenu.Box, r: f32, color: u32, alpha: f32 = 1.0) {
+    if b.w <= 0.0 || b.h <= 0.0 || alpha <= 0.0 { return }
+    f.panel.ink.push(glasscontrols.Ink { kind: "fill", box: b, size: r, color, alpha })
+}
+
+fn Frame.glass(mut f: Frame, id: str, b: contextmenu.Box, kind: str = "cell") {
+    let r = if kind == "plate" { 0.0f32 } else { b.h * 0.5 }
+    f.panel.lenses.push(glasscontrols.Lens { id: id.clone(), box: b, kind: kind.clone(), radius: r,
+        lift: if id == f.panel.pressed { 0.48 } else { 0.0 } })
+}
+
+@derive(Copy)
+pub struct State { pub selected: bool = false, pub disabled: bool = false }
+
+pub fn Frame.button(mut f: Frame, id: str, label: str, b: contextmenu.Box, state: State = State {}) {
+    let selected = state.selected
+    let disabled = state.disabled
+    f.panel.targets.push(glasscontrols.Target { id: id.clone(), label: label.clone(), box: b, field: "",
+        role: "button", selected, disabled })
+    if !disabled && (id == f.panel.pressed || id == f.hover) {
+        f.fill(inset(b, 2.0, 2.0), std.num.min(18.0f32, b.h * 0.5 - 2.0), f.appearance.ink(),
+            if id == f.panel.pressed { 0.12 } else { 0.06 })
+    }
+}
+
+fn Frame.glyph(mut f: Frame, id: str, symbol: str, b: contextmenu.Box, disabled: bool = false) {
+    let size = if f.layout.step == 44.0 { 21.0f32 } else { 18.0f32 }
+    if f.tapped == id { size *= 1.0 - 0.105 * f.pulse }
+    f.icon(symbol, cx(b), cy(b), size, f.appearance.ink(), if disabled { 0.32 } else { 1.0 })
+}
+
+fn Frame.tool(mut f: Frame, id: str, label: str, symbol: str, b: contextmenu.Box, disabled: bool = false) {
+    f.button(id, label, b, State { disabled })
+    f.glyph(id, symbol, b, disabled)
+}
+
+fn Frame.draw_views(mut f: Frame, position: f32) {
+    let b = f.layout.views
+    if b.w == 0.0 { return }
+    let d = b.h
+    f.glass(":views", b)
+    let lens = rect(b.x + position * d, b.y, d, d)
+    f.glass(":selection", inset(lens, 2.0, 2.0), "drop")
+    for i in 0u32..4u32 {
+        let id = ":view:${i}"
+        let hit = rect(b.x + i.to_f32() * d, b.y, d, d)
+        f.panel.targets.push(glasscontrols.Target { id: id.clone(), field: ":view", role: "radio",
+            label: view_name(i), value: "${i + 1u32} of 4", box: hit, selected: f.mode == i, option: i })
+        if f.hover == id && f.mode != i { f.fill(inset(hit, 3.0, 3.0), 22.0, f.appearance.ink(), 0.055) }
+        f.glyph(id, view_symbol(i), hit)
+    }
+}
+
+fn Frame.draw_search(mut f: Frame, e: quillkit.Editor) {
+    let b = f.layout.search
+    if b.w == 0.0 { return }
+    f.glass(":field", b)
+    let m = e.model
+    if b.w < 100.0 {
+        f.tool(":search", m.label, "magnifyingglass", b)
+        if m.value != "" { f.fill(rect(b.right() - 11.0, b.y + 6.0, 6.0, 6.0), 3.0, f.accent) }
+        return
+    }
+    let d = b.h
+    let filled = m.value != ""
+    let hit = rect(b.x, b.y, b.w - if filled { d } else { 0.0 }, b.h)
+    let pad = if hit.w >= 80.0 { d - 4.0 } else { 9.0f32 }
+    if pad > 10.0 { f.icon("magnifyingglass", b.x + d * 0.51, cy(b), 16.0, f.appearance.secondary()) }
+    let lane = rect(b.x + pad, b.y, hit.w - pad - if filled { 0.0 } else { 8.0 }, d)
+    f.fields.push(quillkit.Field { id: ":search", kind: "search", label: m.label.clone(), text: m.value.clone(),
+        hint: m.placeholder.clone(), issue: "", box: lane, hit, size: std.num.min(21.0f32,
+            (if d > 36.0 { 16.0f32 } else { 14.0f32 }) * f.layout.scale) })
+    f.panel.targets.push(glasscontrols.Target { id: ":search", field: ":search", role: "search",
+        label: m.label.clone(), box: hit })
+    if filled { f.tool(":clear", "Clear search", "xmark.circle.fill", rect(b.right() - d, b.y, d, d)) }
+}

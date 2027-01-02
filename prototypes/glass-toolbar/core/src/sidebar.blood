@@ -1,0 +1,129 @@
+namespace marinerkit
+
+// Preserve the route's hue, but pull very bright symbols towards black
+// on light glass (and dim ones towards white on dark glass). The selected
+// row and the least diffuse finishes leave less contrast for the symbol.
+fn Appearance.symbol(a: Appearance, color: u32, selected: bool, tint: f32) -> u32 {
+    if a.contrast { return a.ink() }
+    let base = if a.dark { 255.0f32 } else { 0.0f32 }
+    let r = ((color >> 16) & 255u32).to_f32() - base
+    let g = ((color >> 8) & 255u32).to_f32() - base
+    let b = (color & 255u32).to_f32() - base
+    let rms = (0.2126 * r * r + 0.7152 * g * g + 0.0722 * b * b).sqrt()
+    let budget = if selected { 61.0 + 24.0 * tint } else { 76.0 + 46.0 * tint }
+    if rms <= budget { return color & 0xFFFFFFu32 }
+    let k = budget / rms
+    ((base + r * k).round().to_u32() << 16) | ((base + g * k).round().to_u32() << 8) | (base + b * k).round().to_u32()
+}
+
+fn Frame.tint(mut f: Frame, b: contextmenu.Box, value: f32, caption: bool) {
+    let d = f.layout.step
+    let style = rect(b.right() - d, b.y, d, d)
+    let hit = rect(b.x, b.y, b.w - d, d)
+    let x = hit.x + 11.0
+    let w = hit.w - 22.0
+    let y = cy(hit)
+    let ink = f.appearance.ink()
+    let thumb = x + value * w
+    let caption_size = std.num.min(16.0f32, 12.5 * f.layout.scale)
+    if caption {
+        let label = rect(x, b.y - 22.0, b.w - 18.0, 23.0)
+        let half = label.w * 0.5
+        if half < caption_size * 5.7 {
+            f.text(level(value), label, caption_size, 560u32)
+        } else {
+            f.text("Liquid Glass", rect(x, label.y, half, label.h), caption_size, 580u32)
+            f.text(level(value), rect(x + half, label.y, half, label.h), caption_size, 480u32, "right")
+        }
+    }
+    f.panel.targets.push(glasscontrols.Target { id: ":tint", field: ":tint", role: "slider", label: "Liquid Glass",
+        value: level(value), number: value, steps: 100u32, box: hit })
+    f.fill(rect(x, y - 2.0, w, 4.0), 2.0, ink, 0.18)
+    f.fill(rect(x, y - 2.0, thumb - x, 4.0), 2.0, f.accent)
+    f.fill(rect(x + w * 0.5 - 0.65, y - 4.0, 1.3, 8.0), 0.65, ink, 0.38)
+    let size = if f.panel.pressed == ":tint" { 21.0f32 } else { 17.0f32 }
+    let knob = rect(thumb - size * 0.5, y - size * 0.5, size, size)
+    f.fill(inset(knob, -1.0, -1.0), size, 0u32, if f.appearance.contrast { 1.0 } else { 0.18 })
+    f.fill(knob, size, 0xFFFFFFu32)
+    f.tool(":style", "Customize glass", "slider.horizontal.3", style)
+}
+
+fn Frame.pager(mut f: Frame, b: contextmenu.Box, inline: bool = false) {
+    let d = b.h
+    f.tool(":prev", "Previous destinations", "chevron.backward", rect(b.x, b.y, d, d), f.layout.page == 0u64)
+    f.tool(":next", "More destinations", "chevron.forward", rect(b.right() - d, b.y, d, d),
+        f.layout.page + 1u64 == f.layout.pages)
+    if !inline {
+        f.text("${f.layout.page + 1u64} of ${f.layout.pages}", inset(b, d, 0.0), 13.0, 500u32, "center")
+    }
+}
+
+fn Toolbar.navigation(mut bar: Toolbar, mut f: Frame) {
+    let l = f.layout
+    let b = l.side
+    if b.w <= 0.0 { return }
+    let d = l.step
+    let ink = f.appearance.ink()
+    f.glass(":sidebar", b, "plate")
+    f.fill(rect(b.right() - 0.75, b.y, 0.75, b.h), 0.0, ink, if f.appearance.contrast { 0.55 } else { 0.12 })
+    // Never expose partially clipped rows or their accessibility nodes.
+    if !f.open || b.w < 164.0 || l.fraction < 0.96 { return }
+    let y = b.y + d + 16.0
+    let bottom = b.bottom() - 8.0
+    let n = bar.model.destinations.len()
+    let height = bottom - y
+    if n == 0u64 || height < l.row { return }
+    let headings = 0u64
+    for item in bar.model.destinations.view_of() { if item.heading != "" { headings += 1u64 } }
+    let row = l.row
+    let head = (row * 0.95).round()
+    let footer = height >= row + d * 2.0
+    let caption = footer && height >= row + d * 2.0 + 26.0
+    let base = bottom - d
+    if footer { bottom = base - if caption { 26.0 } else { 0.0 } }
+    let all = n.to_f32() * row
+    let groups = all + headings.to_f32() * head <= bottom - y
+    let pages = all > bottom - y
+    let pager = pages && bottom - y >= row + d
+    if pager { bottom -= d }
+    // A keyboard or very short window may leave space for only one
+    // destination. Flank it with arrows so every page remains reachable.
+    let single = pages && !pager
+    let count = if single { 1u64 } else { std.num.max(1u64, ((bottom - y) / row).floor().to_u64()) }
+    bar.pages = 1u64 + (n - 1u64) / count
+    if bar.reveal { bar.page = bar.at / count; bar.reveal = false }
+    bar.page = std.num.min(bar.page, bar.pages - 1u64)
+    f.layout.page = bar.page
+    f.layout.pages = bar.pages
+    let tint = bar.current_style().tint
+    let first = bar.page * count
+    for i in first..std.num.min(n, first + count) {
+        let item = bar.model.destinations[i]
+        if groups && item.heading != "" {
+            f.text(item.heading, rect(b.x + 19.0, y + 3.0, b.w - 35.0, head - 3.0), 12.0 * l.scale, 600u32)
+            y += head
+        }
+        let hit = rect(b.x + 8.0, y, b.w - 16.0, row)
+        if single {
+            f.pager(hit, true)
+            hit = inset(hit, row, 0.0)
+        }
+        let selected = i == bar.at
+        let id = ":nav:${item.id}"
+        if selected {
+            f.fill(inset(hit, 0.0, 1.0), 9.0, ink, if f.appearance.contrast { 0.20 } else { 0.108 })
+        }
+        f.button(id, item.label, hit, State { selected })
+        let label = hit.w >= 82.0
+        let x = if label { hit.x + 20.0 } else { cx(hit) }
+        f.icon(item.symbol, x, cy(hit), 20.0, f.appearance.symbol(item.color, selected, tint))
+        if label {
+            let font = if d > 36.0 { 16.0f32 } else { 14.0f32 }
+            f.text(item.label, rect(hit.x + 38.0, y, hit.w - 46.0, row), font * l.scale,
+                if selected { 610u32 } else { 480u32 })
+        }
+        y += row
+    }
+    if pager { f.pager(rect(b.x + 8.0, bottom, b.w - 16.0, d)) }
+    if footer { f.tint(rect(b.x + 8.0, base, b.w - 16.0, d), tint, caption) }
+}

@@ -1,0 +1,65 @@
+namespace marinerkit
+
+// The tint rail previews while captured. Cancellation or a posture change
+// simply removes the preview. Scrubbing the view group commits on release.
+fn Toolbar.pointer(mut bar: Toolbar, phase: glasscontrols.Phase, p: contextmenu.Point, time: f64) -> str {
+    if !p.valid() || !std.f64.is_finite(time) { bar.cancel(); return "" }
+    if phase is .Hover { bar.hover = bar.hit(p); return "" }
+    if phase is .Down {
+        bar.cancel()
+        bar.keys = false
+        bar.held = bar.hit(p)
+        if bar.drawer && !bar.side.contains(p) && bar.held == "" { return bar.toggle() }
+        if bar.held != ":search" && bar.held != ":clear" { bar.move_focus("") }
+        bar.tapped = bar.held.clone()
+    }
+    let .Some(t) = bar.target(bar.held) else { return "" }
+    bar.inside = t.box.contains(p)
+    if t.id == ":tint" {
+        let ratio = (p.x - t.box.x - 11.0) / (t.box.w - 22.0)
+        bar.preview = (std.num.clamp(ratio, 0.0, 1.0) * 100.0).round() / 100.0
+        bar.inside = true
+        if phase is .Up { bar.cancel(); return bar.tint(bar.preview) }
+        return ""
+    }
+    if t.field == ":view" {
+        let views = bar.views
+        bar.inside = views.contains(p)
+        if bar.inside { bar.scrub = std.num.min(3u32, ((p.x - views.x) / views.h).to_u32()) }
+        else { bar.scrub = bar.mode }
+    }
+    if phase is .Up {
+        let activate = bar.inside
+        bar.cancel()
+        if activate {
+            bar.pulse = Spring { value: 1.0 }
+            if t.field == ":view" { return bar.select_view(bar.scrub) }
+            return bar.activate(t.id)
+        }
+    }
+    ""
+}
+
+pub fn Toolbar.handle(mut bar: Toolbar, e: Event) -> str {
+    if bar.model.destinations.len() == 0u64 { return "" }
+    if e is .Pointer(phase, p, time) { return bar.pointer(phase, p, time) }
+    if e is .Focus(id) {
+        if id == "" || bar.target(id) is .Some(_) {
+            bar.keys = id != ""
+            bar.move_focus(id)
+        }
+        return ""
+    }
+    if e is .Blur(id) { if id == bar.focus { bar.move_focus("") }; return "" }
+    let held = bar.held != ""
+    bar.cancel()
+    match e {
+        .Activate(id) => bar.activate(id),
+        .Set(id, n) => if id == ":tint" && bar.target(id) is .Some(_) { bar.tint(n) } else { "" },
+        .Adjust(id, delta) => bar.adjust(id, delta),
+        .Edit(id, value) => if id == ":search" { bar.edit(value) } else { "" },
+        .Key(key) => if held && key == "escape" { "" } else { bar.key(key) },
+        .Suspend => { bar.hover = ""; bar.move_focus(""); "" },
+        _ => "",
+    }
+}
