@@ -1,0 +1,178 @@
+namespace chordkit
+
+pub struct Center {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    now: u64 = 0u64
+    local: u64 = 0u64
+    until: u64 = 0u64
+    light: bool = false
+    clarity: u64 = 1u64
+    quiet: bool = false
+    widgets: bool = false
+    widget: u64 = 0u64
+    page: u64 = 0u64
+    pages: u64 = 1u64
+    open: u64 = 0u64
+    done: u64 = 0u64
+    removed: u64 = 0u64
+    snoozes: Vec<u64> = Vec.new()
+    reply: str = ""
+    hot: str = ""
+    down: str = ""
+    start: f32 = 0.0
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn Center.feedback(mut c: Center, msg: str) {
+    c.notice = msg.clone()
+    c.until = c.now + 4u64
+}
+
+pub fn Center.tick(mut c: Center, now: u64, local: u64) {
+    c.now = now; c.local = local
+    if now >= c.until { c.notice = "" }
+    if c.snoozes.len() == 0u64 { c.snoozes = Vec.filled(7u64, 0u64) }
+}
+
+fn bit(i: u64) -> u64 { 1u64 << i }
+
+fn Center.visible(c: Center, i: u64) -> bool {
+    (c.removed & bit(i)) == 0u64 && (!c.quiet || i >= 6u64)
+        && (c.snoozes.len() <= i || c.snoozes[i] <= c.now)
+}
+
+fn group(i: u64) -> u64 { if i < 4u64 { 0u64 } else if i < 6u64 { 1u64 } else { 2u64 } }
+
+fn Center.count(c: Center, g: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..7u64 { if group(i) == g && c.visible(i) { n += 1u64 } }
+    n
+}
+
+fn Center.rows(c: Center) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.new()
+    let seen = 0u64
+    for i in 0u64..7u64 {
+        let mask = bit(group(i))
+        if c.visible(i) && ((seen & mask) == 0u64 || (c.open & mask) != 0u64) {
+            rows.push(i)
+            seen = seen | mask
+        }
+    }
+    rows
+}
+
+fn Center.press(mut c: Center, id: str) {
+    match id {
+        "theme" => c.light = !c.light,
+        "clarity" => c.clarity = (c.clarity + 1u64) % 3u64,
+        "focus" => {
+            c.quiet = !c.quiet; c.page = 0u64; c.reply = ""
+            c.feedback(if c.quiet { "Time sensitive only" } else { "Focus off" })
+        },
+        "widgets" => c.widgets = !c.widgets,
+        "cycle" => c.widget = (c.widget + 1u64) % 4u64,
+        "clear" => {
+            for i in 0u64..7u64 { if c.visible(i) { c.removed = c.removed | bit(i) } }
+            c.reply = ""; c.page = 0u64; c.feedback("Cleared notifications")
+        },
+        "restore" => {
+            c.removed = 0u64; c.snoozes = Vec.new(); c.open = 0u64
+            c.quiet = false; c.page = 0u64; c.feedback("Samples restored")
+        },
+        "prev" | "up" => { if c.page > 0u64 { c.page -= 1u64 } },
+        "next" | "down" => { if c.page + 1u64 < c.pages { c.page += 1u64 } },
+        "escape" => { c.reply = ""; c.open = 0u64; c.page = 0u64; c.widgets = false },
+        _ => {
+            for i in 0u64..2u64 {
+                if id == "check${i}" { c.done = c.done ^ bit(i); return }
+                if id.starts_with("group${i}-") {
+                    c.open = c.open ^ bit(i)
+                    c.reply = ""
+                    return
+                }
+            }
+            for i in 0u64..7u64 {
+                if !c.visible(i) { continue }
+                if id == "reply${i}" { c.reply = id.clone(); return }
+                if id == "cancel${i}" { c.reply = ""; return }
+                if id == "later${i}" {
+                    c.tick(c.now, c.local)
+                    c.snoozes[i] = c.now + 600u64
+                    c.feedback("Snoozed for 10 min"); c.reply = ""; return
+                }
+                if id == "close${i}" || id == "read${i}" || (id == "send${i}" && c.reply == "reply${i}") {
+                    c.removed = c.removed | bit(i); c.reply = ""
+                    c.feedback(if id == "send${i}" { "Replied · Thanks!" } else if id == "read${i}" { "Marked read" } else { "Dismissed" })
+                    return
+                }
+            }
+        },
+    }
+}
+
+pub fn Center.handle(mut c: Center, e: Event) {
+    match e {
+        .Activate(id) | .Key(id) => c.press(id),
+        .Focus(id) => c.hot = id.clone(),
+        .Scroll(next) => c.press(if next { "next" } else { "prev" }),
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in c.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
+            match phase {
+                .Hold | .Down => { c.down = id.clone(); c.start = p.y },
+                .Hover => c.hot = id.clone(),
+                .Up => {
+                    if (p.y - c.start).abs() > 36.0 { c.press(if p.y < c.start { "next" } else { "prev" }) }
+                    else if c.down == id { c.press(id) }
+                    c.down = ""
+                },
+                .Cancel => c.down = "",
+                _ => {},
+            }
+        },
+        .Suspend | .Cancel => { c.hot = ""; c.down = "" },
+        _ => {},
+    }
+}
+
+pub fn Center.style(c: Center) -> glasscontrols.Style {
+    glasscontrols.Style { light: c.light, blur: if c.clarity == 0u64 { 1.5 } else { 6.0 },
+        tint: match c.clarity { 0u64 => 0.16, 1u64 => 0.34, _ => 0.8 } }
+}
+
+test "focus preserves hidden items when clearing" {
+    let c = Center {}
+    c.press("group0-0")
+    assert(c.rows().len() == 6u64)
+    c.press("focus")
+    assert(c.rows().len() == 1u64)
+    c.press("clear")
+    c.press("focus")
+    assert(c.rows().len() == 5u64)
+    c.press("close0")
+    assert(c.rows()[0u64] == 1u64)
+}
+
+test "reply and timed snooze" {
+    let c = Center {}
+    c.tick(100u64, 3600u64)
+    assert(c.time() == "01:00")
+    c.press("reply0")
+    c.press("send0")
+    c.press("later1")
+    c.tick(699u64, 4199u64)
+    assert(!c.visible(0u64) && !c.visible(1u64))
+    c.tick(700u64, 4200u64)
+    assert(c.visible(1u64))
+    c.press("check1")
+    assert(c.done == 2u64)
+}
+
+test "leap day" {
+    let c = Center {}
+    c.tick(0u64, 1709164800u64)
+    let (name, day, days) = c.date()
+    assert(name == "February" && day == 29u64 && days == 29u64)
+}

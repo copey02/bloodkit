@@ -1,0 +1,95 @@
+namespace chordkit
+
+fn two(n: u64) -> str { if n < 10u64 { "0${n}" } else { "${n}" } }
+
+fn Center.time(c: Center) -> str {
+    "${two(c.local / 3600u64 % 24u64)}:${two(c.local / 60u64 % 60u64)}"
+}
+
+// Gregorian date from local epoch days, using BloodKit's March-based era.
+fn Center.date(c: Center) -> (str, u64, u64) {
+    let z = c.local / 86400u64 + 719468u64
+    let doe = z % 146097u64
+    let y = (doe - doe / 1460u64 + doe / 36524u64 - doe / 146096u64) / 365u64
+    let doy = doe - (365u64 * y + y / 4u64 - y / 100u64)
+    let m = (5u64 * doy + 2u64) / 153u64
+    let d = doy - (153u64 * m + 2u64) / 5u64 + 1u64
+    let name = match m {
+        0u64 => "March", 1u64 => "April", 2u64 => "May", 3u64 => "June", 4u64 => "July",
+        5u64 => "August", 6u64 => "September", 7u64 => "October", 8u64 => "November",
+        9u64 => "December", 10u64 => "January", _ => "February",
+    }
+    let year = z / 146097u64 * 400u64 + y + (if m > 9u64 { 1u64 } else { 0u64 })
+    let leap = year % 4u64 == 0u64 && (year % 100u64 != 0u64 || year % 400u64 == 0u64)
+    let days = match m {
+        11u64 => if leap { 29u64 } else { 28u64 },
+        1u64 | 3u64 | 6u64 | 8u64 => 30u64,
+        _ => 31u64,
+    }
+    (name, d, days)
+}
+
+pub fn Center.description(c: Center) -> str {
+    let (m, d, _) = c.date()
+    "Notification Center, ${m} ${d}, ${c.time()}, 168 of 256 GB used"
+}
+
+fn Scene.hand(mut s: Scene, x: f32, y: f32, turns: f32, length: u64, r: f32, color: u32) {
+    let angle = turns * 6.2831853
+    let dx = angle.sin()
+    let dy = angle.cos()
+    for i in 0u64..length {
+        s.fill(box(x + i.to_f32() * dx - r, y - i.to_f32() * dy - r, r * 2.0, r * 2.0), r, color, 1.0)
+    }
+}
+
+fn Scene.widget(mut s: Scene, c: Center, b: contextmenu.Box, i: u64, ink: u32) {
+    s.plate("widget${i}", b, 24.0)
+    let x = b.x + b.w * 0.5
+    let y = b.y
+    if i == 0u64 {
+        s.fill(box(x - 44.0, y + 8.0, 88.0, 88.0), 44.0, ink, 0.11)
+        for n in 0u64..12u64 {
+            let a = n.to_f32() * 0.52359878
+            s.fill(box(x + 37.0 * a.sin() - 1.5, y + 50.5 - 37.0 * a.cos(), 3.0, 3.0), 1.5, ink, 0.9)
+        }
+        s.hand(x, y + 52.0, (c.local % 43200u64).to_f32() / 43200.0, 21u64, 2.2, ink)
+        s.hand(x, y + 52.0, (c.local % 3600u64).to_f32() / 3600.0, 32u64, 1.6, ink)
+        s.hand(x, y + 52.0, (c.local % 60u64).to_f32() / 60.0, 34u64, 0.95, 0xFF7040u32)
+        s.label(c.time(), box(b.x, y + 98.0, b.w, 27.0), 20.0, 640u32, "center", ink)
+    } else if i == 1u64 {
+        let (name, day, days) = c.date()
+        s.label("${name} ${day}", box(b.x, y + 3.0, b.w, 21.0), 16.0, 670u32, "center", ink)
+        let start = (c.local / 86400u64 + 39u64 - day) % 7u64
+        let w = (b.w - 16.0) / 7.0
+        for j in 0u64..7u64 {
+            let initial = match j { 0u64 => "M", 1u64 | 3u64 => "T", 2u64 => "W", 4u64 => "F", _ => "S" }
+            s.label(initial, box(b.x + 8.0 + j.to_f32() * w, y + 24.0, w, 13.0), 10.0, 660u32, "center", ink, 0.8)
+        }
+        for n in 1u64..(days + 1u64) {
+            let slot = start + n - 1u64
+            let cell = box(b.x + 8.0 + (slot % 7u64).to_f32() * w, y + 38.0 + (slot / 7u64).to_f32() * 14.5, w, 14.5)
+            if n == day { s.fill(box(cell.x + w * 0.5 - 9.0, cell.y, 18.0, 14.5), 7.25, 0xC63D28u32, 1.0) }
+            s.label("${n}", cell, 11.0, 590u32, "center", if n == day { 0xFFFFFFu32 } else { ink })
+        }
+    } else if i == 2u64 {
+        let left = b.x + 16.0
+        let w = b.w - 32.0
+        s.label("Storage", box(left, y + 11.0, w, 22.0), 15.0, 640u32, "left", ink)
+        s.label("88 GB", box(left, y + 36.0, w, 36.0), 30.0, 650u32, "left", ink)
+        s.label("free of 256 GB", box(left, y + 73.0, w, 18.0), 13.0, 520u32, "left", ink)
+        s.fill(box(left, y + 103.0, w, 10.0), 5.0, ink, 0.19)
+        s.fill(box(left, y + 103.0, w * 0.65625, 10.0), 5.0, if c.light { 0x007870u32 } else { 0x51DFCCu32 }, 1.0)
+    } else {
+        s.label("Reminders", box(b.x + 14.0, y + 10.0, b.w - 24.0, 24.0), 16.0, 660u32, "left", ink)
+        for j in 0u64..2u64 {
+            let row = box(b.x + 6.0, y + 37.0 + j.to_f32() * 44.0, b.w - 12.0, 44.0)
+            let text = if j == 0u64 { "Pack camera" } else { "Book ferry" }
+            let on = (c.done & bit(j)) != 0u64
+            s.fill(box(row.x + 7.0, row.y + 12.0, 20.0, 20.0), 10.0, if on { 0x0962D4u32 } else { ink }, if on { 1.0 } else { 0.19 })
+            if on { s.icon("checkmark", row.x + 17.0, row.y + 22.0, 13.0) }
+            s.label(text, box(row.x + 34.0, row.y, row.w - 36.0, 44.0), 13.0, 570u32, "left", ink)
+            s.hit("check${j}", text, row, "button", Status { selected: on })
+        }
+    }
+}
