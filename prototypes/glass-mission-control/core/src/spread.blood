@@ -1,0 +1,180 @@
+namespace chordkit
+
+fn natural(app: u64) -> contextmenu.Point {
+    match app {
+        0u64 => contextmenu.Point { x: 460.0, y: 292.0 }, 1u64 => contextmenu.Point { x: 500.0, y: 334.0 },
+        2u64 => contextmenu.Point { x: 300.0, y: 340.0 }, 3u64 => contextmenu.Point { x: 480.0, y: 326.0 },
+        _ => contextmenu.Point { x: 430.0, y: 272.0 },
+    }
+}
+
+/// Scale every window equally into the row count that shows them largest.
+fn Studio.arrange(d: Studio, ids: Vec<u64>, b: contextmenu.Box, gap: f32, label: f32) -> Vec<Seat> {
+    let out: Vec<Seat> = Vec.new()
+    let n = ids.len()
+    if n == 0u64 { return out }
+    let sizes: Vec<contextmenu.Point> = Vec.new()
+    for id in ids.view_of() { sizes.push(natural(d.panes[d.index(id)].app)) }
+    let rows = 1u64
+    let scale = 0.0f32
+    for r in 1u64..=std.num.min(n, 5u64) {
+        let room = (b.h - gap * (r - 1u64).to_f32()) / r.to_f32() - label
+        let fit = 1.4f32
+        let i = 0u64
+        for k in 0u64..r {
+            let count = n / r + (if k < n % r { 1u64 } else { 0u64 })
+            let wide = 0.0f32
+            let tall = 1.0f32
+            for _ in 0u64..count { wide += sizes[i].x; tall = std.num.max(tall, sizes[i].y); i += 1u64 }
+            fit = std.num.min(fit, std.num.min((b.w - gap * (count - 1u64).to_f32()) / wide, room / tall))
+        }
+        if fit > scale { scale = fit; rows = r }
+    }
+    if scale <= 0.0 { return out }
+    let heights: Vec<f32> = Vec.new()
+    let total = gap * (rows - 1u64).to_f32()
+    let i = 0u64
+    for k in 0u64..rows {
+        let tall = 0.0f32
+        for _ in 0u64..n / rows + (if k < n % rows { 1u64 } else { 0u64 }) { tall = std.num.max(tall, sizes[i].y * scale); i += 1u64 }
+        heights.push(tall)
+        total += tall + label
+    }
+    let y = b.y + (b.h - total) * 0.5
+    i = 0u64
+    for k in 0u64..rows {
+        let count = n / rows + (if k < n % rows { 1u64 } else { 0u64 })
+        let wide = gap * (count - 1u64).to_f32()
+        for j in 0u64..count { wide += sizes[i + j].x * scale }
+        let x = b.x + (b.w - wide) * 0.5
+        for _ in 0u64..count {
+            let w = sizes[i].x * scale
+            let h = sizes[i].y * scale
+            out.push(Seat { id: ids[i], box: box(x, y + (heights[k] - h) * 0.5, w, h) })
+            x += w + gap
+            i += 1u64
+        }
+        y += heights[k] + label + gap
+    }
+    out
+}
+
+/// Ease a seat toward its goal without overshooting. New seats start in place.
+fn Studio.glide(d: Studio, mut next: Vec<Seat>, id: u64, goal: contextmenu.Box, amount: f32) -> contextmenu.Box {
+    let at = goal
+    for seat in d.seats.view_of() {
+        if seat.id == id {
+            let b = seat.box
+            at = box(b.x + (goal.x - b.x) * amount, b.y + (goal.y - b.y) * amount, b.w + (goal.w - b.w) * amount, b.h + (goal.h - b.h) * amount)
+            let far = std.f32.abs(at.x - goal.x) + std.f32.abs(at.y - goal.y) + std.f32.abs(at.w - goal.w) + std.f32.abs(at.h - goal.h)
+            if far < 0.6 { at = goal }
+            break
+        }
+    }
+    next.push(Seat { id, box: at, away: at != goal })
+    at
+}
+
+fn Studio.named(d: Studio, id: u64) -> str {
+    let w = d.index(id)
+    "${d.title(id)}, ${app_name(d.panes[w].app)}"
+}
+
+fn Studio.blank(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    let text = if d.mode == 2u64 { "All windows minimized" } else { "No windows here" }
+    let w = std.num.min(214.0f32, b.w)
+    d.pill(mut s, 99u64, text, box(b.x + (b.w - w) * 0.5, b.y + b.h * 0.5 - 17.0, w, 34.0))
+}
+
+fn Studio.caption(d: Studio, mut s: Scene, id: u64, x: f32, y: f32, lane: contextmenu.Box) {
+    let text = d.title(id)
+    let w = std.num.min(lane.w, text.len().to_f32() * 6.9 + 43.0)
+    let left = std.num.clamp(x - w * 0.5, lane.x, lane.right() - w)
+    d.pill(mut s, d.panes[d.index(id)].app, text, box(left, y, w, 26.0))
+}
+
+/// Mission Control proper. Every window is visible and none overlap.
+fn Studio.spread(d: Studio, mut s: Scene, mut next: Vec<Seat>, b: contextmenu.Box, amount: f32) {
+    let seats = d.arrange(d.stage(), inset(b, 8.0, 6.0), 26.0, 34.0)
+    for seat in seats.view_of() {
+        let id = "win${seat.id}"
+        let r = d.glide(mut next, seat.id, seat.box, amount)
+        let on = d.chosen == seat.id
+        d.window(mut s, seat.id, r)
+        if on || d.hot == id {
+            s.ring(inset(r, -5.0, -5.0), 18.0, 3u32, if on { 0x2E9BFFu32 } else { 0xDCEEFFu32 })
+            d.caption(mut s, seat.id, r.x + r.w * 0.5, r.bottom() + 9.0, b)
+        }
+        s.hit(id, d.named(seat.id), seat.box, "button", Status { selected: on })
+    }
+}
+
+/// Phones and folded panes show one large card with its neighbors behind it.
+fn Studio.cards(d: Studio, mut s: Scene, mut next: Vec<Seat>, b: contextmenu.Box, amount: f32) {
+    let all = d.fan()
+    let n = all.len()
+    let label = if b.h >= 100.0 { 34.0f32 } else { 0.0f32 }
+    let room = b.h - label
+    let wide = b.w > b.h
+    let w = std.num.min(b.w * (if b.w < 260.0 { 0.44 } else if wide { 0.6 } else { 0.72 }), room * (if wide { 1.5 } else { 1.0 }))
+    let h = std.num.min(room, w * (if wide { 0.9 } else { 2.15 }))
+    let y = b.y + label + (room - h) * 0.5
+    let card = box(b.x + (b.w - w) * 0.5, y, w, h)
+    let peek = std.num.min(w * 0.62, (b.w - w) * 0.5 - 2.0)
+    if n > 1u64 && peek >= 44.0 {
+        for side in 0u64..2u64 {
+            if n == 2u64 && side == 0u64 { continue }
+            let id = if side == 0u64 { all[n - 1u64] } else { all[1u64] }
+            let back = box(if side == 0u64 { card.x - peek } else { card.right() + peek - w * 0.86 }, y + h * 0.06, w * 0.86, h * 0.88)
+            let app = d.panes[d.index(id)].app
+            s.fill(inset(back, -1.0, -1.0), 15.0, 0x000813u32, 0.34)
+            s.fill(back, 14.0, d.body(app), 1.0)
+            let seen = box(if side == 0u64 { back.x } else { card.right() }, back.y, peek, back.h)
+            d.emblem(mut s, app, seen.x + (peek - 2.0) * 0.5, seen.y + seen.h * 0.5, std.num.min(20.0f32, peek * 0.34))
+            if peek >= 100.0 && back.h >= 90.0 {
+                let ink = if d.light && app < 3u64 { 0x19212Cu32 } else { 0xF3F6FAu32 }
+                s.label(d.title(id), box(seen.x + 6.0, seen.y + seen.h * 0.5 + 25.0, peek - 14.0, 20.0), 13.0, 600u32, "center", ink)
+            }
+            if d.hot == "win${id}" { s.ring(back, 14.0, 2u32, 0xDCEEFFu32) }
+            s.hit("win${id}", d.named(id), seen)
+        }
+    }
+    let id = all[0u64]
+    let r = d.glide(mut next, id, card, amount)
+    d.window(mut s, id, r)
+    let on = d.chosen == id
+    if on || (d.keyed && d.hot == "win${id}") { s.ring(inset(r, -4.0, -4.0), 17.0, 3u32, if on { 0x2E9BFFu32 } else { 0xDCEEFFu32 }) }
+    if label > 0.0 { d.caption(mut s, id, b.x + b.w * 0.5, y - 33.0, b) }
+    s.hit("win${id}", d.named(id), card, "button", Status { selected: on })
+}
+
+/// Tablets keep the lead window on a stage beside the other recent windows.
+fn Studio.tablet(d: Studio, mut s: Scene, mut next: Vec<Seat>, b: contextmenu.Box, amount: f32) {
+    let all = d.fan()
+    let n = std.num.min(all.len(), 5u64)
+    let side = if n > 1u64 { 158.0f32 } else { 0.0f32 }
+    let rest = box(b.x + side + (if side > 0.0 { 20.0 } else { 0.0 }), b.y, b.w - side - (if side > 0.0 { 20.0 } else { 0.0 }), b.h)
+    for i in 1u64..n {
+        let id = all[i]
+        let size = natural(d.panes[d.index(id)].app)
+        let slot = box(b.x, b.y + b.h * (i - 1u64).to_f32() / (n - 1u64).to_f32(), side, b.h / (n - 1u64).to_f32())
+        let scale = std.num.min((side - 12.0) / size.x, (slot.h - 14.0) / size.y)
+        let goal = box(slot.x + (side - size.x * scale) * 0.5, slot.y + (slot.h - size.y * scale) * 0.5, size.x * scale, size.y * scale)
+        let r = d.glide(mut next, id, goal, amount)
+        d.window(mut s, id, r)
+        if d.hot == "win${id}" { s.ring(inset(r, -5.0, -5.0), 12.0, 3u32, 0xDCEEFFu32) }
+        s.hit("win${id}", d.named(id), slot)
+    }
+    let id = all[0u64]
+    let size = natural(d.panes[d.index(id)].app)
+    let scale = std.num.min((rest.w - 12.0) / size.x, (rest.h - 50.0) / size.y)
+    let w = size.x * scale
+    let h = std.num.min(rest.h - 50.0, std.num.max(size.y * scale, w * 0.84))
+    let card = box(rest.x + (rest.w - w) * 0.5, rest.y + 38.0 + (rest.h - 50.0 - h) * 0.5, w, h)
+    let r = d.glide(mut next, id, card, amount)
+    d.window(mut s, id, r)
+    let on = d.chosen == id
+    if on || d.hot == "win${id}" { s.ring(inset(r, -5.0, -5.0), 19.0, 3u32, if on { 0x2E9BFFu32 } else { 0xDCEEFFu32 }) }
+    d.caption(mut s, id, rest.x + rest.w * 0.5, card.y - 36.0, rest)
+    s.hit("win${id}", d.named(id), card, "button", Status { selected: on })
+}
