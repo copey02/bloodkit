@@ -1,0 +1,101 @@
+namespace chordkit
+
+test "focus preserves hidden items when clearing" {
+    let c = Center {}
+    c.press("group0-0")
+    assert(c.rows().len() == 6u64)
+    c.press("focus")
+    assert(c.rows().len() == 1u64)
+    c.press("clear")
+    c.press("focus")
+    assert(c.rows().len() == 5u64)
+    c.press("close0")
+    assert(c.rows()[0u64] == 1u64)
+}
+
+test "reply and timed snooze" {
+    let c = Center {}
+    c.tick(100u64, 3600u64)
+    assert(c.time() == "01:00")
+    c.press("reply0")
+    c.press("send0")
+    c.press("later1")
+    c.tick(699u64, 4199u64)
+    assert(!c.visible(0u64) && !c.visible(1u64))
+    c.tick(700u64, 4200u64)
+    assert(c.visible(1u64))
+    c.press("check1")
+    assert(c.done == 2u64)
+}
+
+test "leap day" {
+    let c = Center {}
+    c.tick(0u64, 1709164800u64)
+    let (name, day, days) = c.date()
+    assert(name == "February" && day == 29u64 && days == 29u64)
+}
+
+fn Center.pass(mut c: Center, from: u64, n: u64) {
+    for i in from..from + n {
+        let _ = c.frame(contextmenu.View { width: 1200.0, height: 900.0 }, 1.0 + i.to_f64() * 0.0166, false)
+    }
+}
+
+fn Center.middle(c: Center, id: str) -> contextmenu.Point {
+    for t in c.targets.view_of() { if t.id == id { return contextmenu.Point { x: t.box.x + t.box.w * 0.5, y: t.box.y + 20.0 } } }
+    contextmenu.Point {}
+}
+
+test "messages spread out from the newest and turn around midway" {
+    let c = Center {}
+    c.pass(0u64, 2u64)
+    c.press("group0-0"); c.pass(2u64, 5u64)
+    let part = c.slots[1u64].y.at
+    assert(part > 0.0 && part < 152.0 && c.hand.busy)
+    c.press("group0-0"); c.pass(7u64, 1u64)
+    assert(c.slots[1u64].y.at > part * 0.6)
+    c.pass(8u64, 90u64)
+    assert(c.slots[1u64].seen.at == 0.0 && c.slots[4u64].y.at == 152.0 && !c.hand.busy)
+}
+
+test "dismissing closes the gap and leaves nothing to press twice" {
+    let c = Center {}
+    c.pass(0u64, 2u64)
+    c.press("read4"); c.pass(2u64, 3u64)
+    assert(c.slots[4u64].seen.at > 0.0)
+    for t in c.targets.view_of() { assert(t.id != "close4") }
+    c.pass(5u64, 90u64)
+    assert(c.slots[4u64].seen.at == 0.0 && c.slots[5u64].y.at == 152.0)
+}
+
+test "sliding off cancels" {
+    let c = Center {}
+    c.pass(0u64, 1u64)
+    let p = c.middle("close0")
+    let away = contextmenu.Point { x: 4.0, y: 4.0 }
+    c.handle(.Pointer(.Down, p)); c.handle(.Pointer(.Move, away)); assert(c.hand.hot == "")
+    c.handle(.Pointer(.Up, away)); assert(c.visible(0u64))
+    c.handle(.Pointer(.Down, p)); c.handle(.Pointer(.Up, p)); assert(!c.visible(0u64))
+}
+
+test "the keyboard keeps its place" {
+    let c = Center {}
+    c.pass(0u64, 1u64)
+    c.handle(.Focus("reply0")); c.handle(.Key("enter")); assert(c.hand.hot == "send0")
+    c.handle(.Key("escape")); assert(c.reply == "" && c.hand.hot == "reply0")
+    c.handle(.Key("home")); assert(c.hand.hot == "reply0")
+    c.pass(1u64, 1u64); assert(!c.hand.busy)
+    c.handle(.Key("right")); assert(c.hand.hot == "later0")
+    c.handle(.Key("enter")); assert(!c.visible(0u64) && c.hand.hot == "close1")
+    c.handle(.Focus("clear")); c.handle(.Key("space")); assert(c.hand.hot == "restore")
+}
+
+test "one wheel gesture turns one page" {
+    let c = Center {}
+    c.press("group0-0"); c.press("group1-4"); c.pass(0u64, 1u64)
+    assert(c.pages == 3u64)
+    for i in 1u64..9u64 { c.handle(.Scroll(true)); c.pass(i, 1u64) }
+    assert(c.page == 1u64)
+    c.pass(9u64, 30u64); c.handle(.Scroll(true)); c.pass(39u64, 1u64)
+    assert(c.page == 2u64)
+}

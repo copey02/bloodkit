@@ -1,0 +1,263 @@
+namespace chordkit
+
+/// Where a notification is drawn while it travels, and where it goes as it leaves.
+@derive(Copy)
+struct Slot { y: Spring = Spring {}, seen: Spring = Spring {}, home: f32 = 0.0, live: bool = false }
+
+pub struct Center {
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    now: u64 = 0u64
+    local: u64 = 0u64
+    until: u64 = 0u64
+    light: bool = false
+    clarity: u64 = 1u64
+    quiet: bool = false
+    widgets: bool = false
+    widget: u64 = 0u64
+    page: u64 = 0u64
+    pages: u64 = 1u64
+    open: u64 = 0u64
+    done: u64 = 0u64
+    removed: u64 = 0u64
+    snoozes: Vec<u64> = Vec.new()
+    reply: str = ""
+    pub hand: Hand = Hand {}
+    slots: Vec<Slot> = Vec.new()
+    /// Which way the last page turned. Zero when something else changed the list.
+    way: f32 = 0.0
+    unfold: Vec<Spring> = Vec.new()
+    ticks: Vec<Spring> = Vec.new()
+    /// The note whose buttons trade places with the canned reply.
+    talker: u64 = 0u64
+    talk: Spring = Spring {}
+    flip: Spring = Spring {}
+    spin: Spring = Spring {}
+    was: u64 = 0u64
+    blank: Spring = Spring {}
+    note: Spring = Spring {}
+    said: str = ""
+    width: f32 = 0.0
+    height: f32 = 0.0
+    start: f32 = 0.0
+    swiped: bool = false
+    scroll: f32 = 0.0
+    rolled: f64 = -1.0
+    turned: f64 = -1.0
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn Center.feedback(mut c: Center, msg: str) {
+    c.notice = msg.clone()
+    c.until = c.now + 4u64
+}
+
+pub fn Center.tick(mut c: Center, now: u64, local: u64) {
+    c.now = now; c.local = local
+    if now >= c.until { c.notice = "" }
+    if c.snoozes.len() == 0u64 { c.snoozes = Vec.filled(7u64, 0u64) }
+}
+
+fn bit(i: u64) -> u64 { 1u64 << i }
+
+fn Center.visible(c: Center, i: u64) -> bool {
+    (c.removed & bit(i)) == 0u64 && (!c.quiet || i >= 6u64)
+        && (c.snoozes.len() <= i || c.snoozes[i] <= c.now)
+}
+
+fn group(i: u64) -> u64 { if i < 4u64 { 0u64 } else if i < 6u64 { 1u64 } else { 2u64 } }
+
+fn Center.count(c: Center, g: u64) -> u64 {
+    let n = 0u64
+    for i in 0u64..7u64 { if group(i) == g && c.visible(i) { n += 1u64 } }
+    n
+}
+
+fn Center.rows(c: Center) -> Vec<u64> {
+    let rows: Vec<u64> = Vec.new()
+    let seen = 0u64
+    for i in 0u64..7u64 {
+        let mask = bit(group(i))
+        if c.visible(i) && ((seen & mask) == 0u64 || (c.open & mask) != 0u64) {
+            rows.push(i)
+            seen = seen | mask
+        }
+    }
+    rows
+}
+
+fn Center.press(mut c: Center, id: str) {
+    c.way = 0.0
+    match id {
+        "theme" => c.light = !c.light,
+        "clarity" => c.clarity = (c.clarity + 1u64) % 3u64,
+        "focus" => {
+            c.quiet = !c.quiet; c.page = 0u64; c.reply = ""
+            c.feedback(if c.quiet { "Time sensitive only" } else { "Focus off" })
+        },
+        "widgets" => c.widgets = !c.widgets,
+        "cycle" => { c.was = c.widget; c.widget = (c.widget + 1u64) % 4u64; c.spin = Spring {} },
+        "clear" => {
+            for i in 0u64..7u64 { if c.visible(i) { c.removed = c.removed | bit(i) } }
+            c.reply = ""; c.page = 0u64; c.feedback("Inbox cleared")
+        },
+        "restore" => {
+            c.removed = 0u64; c.snoozes = Vec.new(); c.open = 0u64
+            c.quiet = false; c.page = 0u64; c.feedback("Samples restored")
+        },
+        "prev" => { if c.page > 0u64 { c.page -= 1u64; c.way = -1.0 } },
+        "next" => { if c.page + 1u64 < c.pages { c.page += 1u64; c.way = 1.0 } },
+        // Put away one thing at a time.
+        "escape" => {
+            if c.reply != "" { c.reply = "" }
+            else if c.open != 0u64 { c.open = 0u64; c.page = 0u64 }
+            else if c.page > 0u64 { c.page = 0u64; c.way = -1.0 }
+            else { c.widgets = false }
+        },
+        _ => {
+            for i in 0u64..2u64 {
+                if id == "check${i}" { c.done = c.done ^ bit(i); return }
+                if id.starts_with("group${i}-") {
+                    c.open = c.open ^ bit(i)
+                    c.reply = ""
+                    return
+                }
+            }
+            for i in 0u64..7u64 {
+                if !c.visible(i) { continue }
+                if id == "reply${i}" { c.reply = id.clone(); return }
+                if id == "cancel${i}" { c.reply = ""; return }
+                if id == "later${i}" {
+                    c.tick(c.now, c.local)
+                    c.snoozes[i] = c.now + 600u64
+                    c.feedback("Snoozed for 10 min"); c.reply = ""; return
+                }
+                if id == "close${i}" || id == "read${i}" || (id == "send${i}" && c.reply == "reply${i}") {
+                    c.removed = c.removed | bit(i); c.reply = ""
+                    c.feedback(if id == "send${i}" { "Replied · Thanks!" } else if id == "read${i}" { "Marked read" } else { "Dismissed" })
+                    return
+                }
+            }
+        },
+    }
+}
+
+/// The pointer moved onto `id`.
+pub fn Center.point(mut c: Center, id: str) { c.hand.point(id) }
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Center.push(mut c: Center, id: str) { c.hand.push(id) }
+
+/// Keyboard changes land at once. When what was pressed goes away, the highlight moves to what takes its place.
+pub fn Center.strike(mut c: Center, id: str) {
+    let before = c.rows()
+    let talking = c.reply.clone()
+    c.press(id)
+    c.hand.instant = true
+    let after = c.rows()
+    if id == "clear" { c.hand.hot = "restore" }
+    if id == "restore" { c.hand.hot = "clear" }
+    if c.reply != talking {
+        if c.reply != "" { c.hand.hot = c.reply.replace("reply", "send") } else if !id.starts_with("group") { c.hand.hot = talking }
+    }
+    for k in 0u64..before.len() {
+        let i = before[k]
+        if !c.visible(i) && (id == "close${i}" || id == "read${i}" || id == "send${i}" || id == "later${i}") {
+            c.hand.hot = if after.is_empty() { "restore" } else { "close${after[std.num.min(k, after.len() - 1u64)]}" }
+        }
+    }
+}
+
+/// What the pointer or the keyboard is on.
+pub fn Center.focus(c: Center) -> str { c.hand.hot.clone() }
+
+fn Center.key(mut c: Center, k: str) {
+    match k {
+        "escape" => c.strike(k),
+        "enter" | "space" => { let id = c.hand.hot.clone(); if id != "" { c.strike(id) } },
+        "pageup" => c.strike("prev"),
+        "pagedown" => c.strike("next"),
+        _ => {
+            let hot = c.hand.hot.clone()
+            let page = if k == "up" { "prev" } else if k == "down" { "next" } else { "" }
+            if hot == "" && page != "" { c.strike(page); return }
+            let targets = c.targets.clone()
+            let _ = c.hand.walk(targets.view_of(), k)
+            // Going on past the last row turns the page.
+            if c.hand.hot == hot && page != "" { c.strike(page) }
+        },
+    }
+}
+
+pub fn Center.handle(mut c: Center, e: Event) {
+    match e {
+        .Activate(id) => c.press(id),
+        .Key(k) => c.key(k),
+        .Focus(id) => c.hand.hot = id.clone(),
+        .Scroll(next) => c.scroll = if next { 1.0 } else { -1.0 },
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in c.targets.view_of() { if t.box.contains(p) && !t.disabled { id = t.id.clone(); break } }
+            if phase is .Hold || phase is .Down { c.start = p.y; c.swiped = false }
+            // A finger that travels turns the page right away instead of pressing what it began on.
+            if phase is .Move && c.hand.touch && !c.swiped && std.f32.abs(p.y - c.start) > 38.0 {
+                c.swiped = true; c.hand.drop()
+                c.press(if p.y < c.start { "next" } else { "prev" })
+            }
+            if c.swiped { return }
+            if c.hand.pointer(phase, id) { c.press(id) }
+        },
+        .Suspend | .Cancel => { c.hand.drop(); c.hand.time = -1.0 },
+        _ => {},
+    }
+}
+
+/// Move everything that travels one frame on, for `cap` notifications `stride` apart.
+fn Center.settle(mut c: Center, rows: Vec<u64>, cap: u64, stride: f32, step: f32) {
+    let places = Vec.filled(7u64, 99u64)
+    for j in 0u64..cap {
+        if c.page * cap + j < rows.len() { places[rows[c.page * cap + j]] = j }
+    }
+    for i in 0u64..7u64 {
+        let lead = 99u64
+        for k in 0u64..7u64 { if group(k) == group(i) && places[k] != 99u64 { lead = k; break } }
+        let end = (cap - 1u64).to_f32() * stride
+        if places[i] != 99u64 {
+            let goal = places[i].to_f32() * stride
+            if !c.slots[i].live && c.slots[i].seen.at <= 0.0 {
+                // Others in a group spread out from the newest, never so close that they cross. A new page comes from the way it turned.
+                let from = if c.way == 0.0 { mix(places[lead].to_f32() * stride, goal, 0.78) } else { goal + c.way * 18.0 }
+                c.slots[i].y = Spring { at: std.num.clamp(from, 0.0f32, end) }
+            }
+            c.slots[i].live = true
+            c.hand.run(mut c.slots[i].y, goal, step)
+            c.hand.run(mut c.slots[i].seen, 1.0, step)
+        } else {
+            if c.slots[i].live {
+                let tucks = lead != 99u64 && lead != i && c.visible(i) && c.way == 0.0
+                c.slots[i].home = std.num.clamp(if tucks { mix(places[lead].to_f32() * stride, c.slots[i].y.at, 0.78) } else { c.slots[i].y.at }, 0.0f32, end)
+                c.slots[i].live = false
+            }
+            let home = c.slots[i].home
+            c.hand.run(mut c.slots[i].y, home, step)
+            c.hand.run(mut c.slots[i].seen, 0.0, step)
+        }
+    }
+}
+
+pub fn Center.style(c: Center) -> glasscontrols.Style {
+    glasscontrols.Style { light: c.light, blur: if c.clarity == 0u64 { 1.5 } else { 6.0 },
+        tint: match c.clarity { 0u64 => 0.16, 1u64 => 0.34, _ => 0.8 } }
+}
+
+/// Set up a named state for captures, such as `light-clear`, `expanded` or `reply-light`.
+pub fn Center.scene(mut c: Center, name: str) {
+    c.light = name.contains("light")
+    c.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    c.widgets = name.contains("widgets")
+    if name.contains("expanded") { c.press("group0-0") }
+    if name.contains("reply") { c.press("reply0") }
+    if name.contains("focus") { c.press("focus") }
+    if name.contains("empty") { c.press("clear") }
+    if name.contains("done") { c.press("check0") }
+}
