@@ -16,9 +16,8 @@ function mountChord(host,{images,renderer,fold}={}){
   });
   const floating=document.createElement("canvas");
   floating.className="glint-ink floating";root.append(floating);
-  const menuInk=sidebarInk(floating,{});
   const thumbnails=new Map();
-  const ink=sidebarInk(canvas,{
+  const symbols={
     clock:"M22 12A10 10 0 1 1 2 12A10 10 0 1 1 22 12M12 6V12L16 14",
     folder:"M2 6H9L11 8H22V20H2ZM2 11H22",
     desktopcomputer:"M2 4H22V17H2ZM12 17V21M7 21H17",
@@ -30,12 +29,15 @@ function mountChord(host,{images,renderer,fold}={}){
     "sidebar.left":"M2 4H22V20H2ZM9 4V20",
     "list.bullet":"M3 6H4M3 12H4M3 18H4M8 6H21M8 12H21M8 18H21",
     magnifyingglass:"M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0M15 15L21 21",
-    photo:"M3 5H21V19H3ZM3 16L9 10L14 15L17 12L21 16M17 8A1 1 0 1 1 15 8A1 1 0 1 1 17 8"
-  });
+    photo:"M3 5H21V19H3ZM3 16L9 10L14 15L17 12L21 16M17 8A1 1 0 1 1 15 8A1 1 0 1 1 17 8",
+    "chevron.up.chevron.down":"M6 9L12 3L18 9M6 15L12 21L18 15",
+    "arrow.left.arrow.right":"M7 3L3 7L7 11M3 7H21M17 13L21 17L17 21M21 17H3"
+  };
+  const ink=sidebarInk(canvas,symbols),menuInk=sidebarInk(floating,symbols);
   function place(node,b){
     Object.assign(node.style,{left:b.x+"px",top:b.y+"px",width:b.w+"px",height:b.h+"px"});
   }
-  let ready=false,closed=false,raf=0,frame;
+  let ready=false,closed=false,raf=0,frame,pitch=44,keyed="",places=[];
   const surface=controlSurface(root,schedule,name=>root.dataset.renderer=name,renderer!=="canvas");
   const contrast=matchMedia("(prefers-contrast:more), (prefers-reduced-transparency:reduce)");
   function schedule(){if(!closed&&!raf)raf=requestAnimationFrame(()=>{raf=0;paint()})}
@@ -46,9 +48,9 @@ function mountChord(host,{images,renderer,fold}={}){
       fold==="tabletop"?{x:0,y:height/2-12,w:width,h:24}:null;
     seam.hidden=!hinge;if(hinge)place(seam,hinge);
     const view={width,height,touch:!!hinge||matchMedia("(pointer: coarse)").matches,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:photo}};
-    const result=core.step(view,kind,text);
+    const result=core.step(view,kind,text,performance.now()/1000,matchMedia("(prefers-reduced-motion:reduce)").matches);
     const {frame:f,finish,notice,overlay}=result;
-    frame=f;if(f.moving)schedule();
+    frame=f;pitch=result.pitch;places=overlay.targets;if(f.moving)schedule();
     root.setAttribute("aria-label",result.description);
     const scale=Math.min(3,devicePixelRatio);
     root.dataset.light=finish.style.light;
@@ -71,7 +73,7 @@ function mountChord(host,{images,renderer,fold}={}){
       const field=targets.find(t=>t.id===id);
       input.hidden=!field;
       if(!field)continue;
-      place(input,field.box);
+      place(input,field.box);input.style.fontSize=field.number+"px";
       if(input.value!==field.value)input.value=field.value;
     }
     for(const t of targets){
@@ -80,10 +82,13 @@ function mountChord(host,{images,renderer,fold}={}){
       let node=buttons.get(t.id);
       if(!node){
         node=document.createElement("button");node.type="button";node.dataset.id=t.id;
-        node.onclick=()=>paint(2,t.id);
+        // Keyboard clicks carry no detail, and their changes land at once.
+        node.onclick=e=>paint(e.detail?2:8,t.id);
         node.onpointerenter=e=>{if(e.pointerType!=="touch")paint(1,t.id)};
-        node.onfocus=()=>{if(node.matches(":focus-visible"))paint(1,t.id)};
-        node.onpointerleave=node.onblur=()=>{if(node.isConnected)paint(1,"")};
+        node.onfocus=()=>{if(node.matches(":focus-visible")){keyed=t.id;paint(1,t.id)}};
+        node.onpointerleave=()=>{if(node.isConnected)paint(1,"")};
+        // A press blurs the last control; only a keyboard highlight leaves with it.
+        node.onblur=()=>{if(keyed===t.id){keyed="",places=[];if(node.isConnected)paint(1,"")}};
         controls.append(node);buttons.set(t.id,node);
       }
       node.setAttribute("aria-label",t.label);node.disabled=t.disabled;
@@ -91,7 +96,6 @@ function mountChord(host,{images,renderer,fold}={}){
       place(node,t.box);
     }
     for(const [id,node] of buttons)if(!seen.has(id)){buttons.delete(id);node.remove()}
-    live.classList.toggle("share",!!notice);
     if(live.textContent!==notice)live.textContent=notice;
   }
   root.onclick=e=>{if(e.target===root&&!frame?.targets.length)paint(2,"escape")};
@@ -100,14 +104,36 @@ function mountChord(host,{images,renderer,fold}={}){
     e.preventDefault();
     if(Math.abs(e.deltaY)>2&&e.timeStamp-last>85){paint(2,e.deltaY>0?"next":"prev");last=e.timeStamp}
   };
-  root.onpointerdown=e=>{if(e.pointerType==="touch")start=e.clientY};
+  root.onpointerdown=e=>{
+    if(e.pointerType==="touch")start=e.clientY;
+    if(e.target.dataset.id&&!e.button)paint(7,e.target.dataset.id);
+  };
   root.onpointermove=e=>{
-    if(start!==undefined&&Math.abs(e.clientY-start)>35){
-      root.setPointerCapture(e.pointerId);paint(2,e.clientY<start?"next":"prev");start=e.clientY;
+    // Each row of travel scrolls one row, so the list keeps up with the finger.
+    while(start!==undefined&&Math.abs(e.clientY-start)>=pitch){
+      const up=e.clientY<start;
+      root.setPointerCapture(e.pointerId);paint(7,"");paint(1,"");paint(2,up?"next":"prev");start+=up?-pitch:pitch;
     }
   };
-  root.onpointerup=root.onpointercancel=()=>{start=undefined};
-  root.onkeydown=e=>{if(e.key==="Escape")paint(2,"escape");if(e.key==="Enter"&&e.target.tagName==="INPUT"&&!e.isComposing)paint(2,"accept")};
+  root.onpointerup=root.onpointercancel=e=>{start=undefined;paint(7,"");if(e.pointerType==="touch")paint(1,"")};
+  root.onkeydown=e=>{
+    if(e.isComposing)return;
+    const typing=e.target.tagName==="INPUT",id=e.target.dataset.id||"";
+    if(e.key==="Escape")paint(8,"escape");
+    // Return opens or saves. Space still toggles the focused file.
+    if(e.key==="Enter"&&(typing||id.startsWith("row"))){e.preventDefault();paint(8,"accept")}
+    const arrow={ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right"}[e.key];
+    if(!arrow||(typing&&(arrow==="left"||arrow==="right")))return;
+    e.preventDefault();
+    if(places.length){
+      const at=places.findIndex(t=>t.id===id),back=arrow==="up"||arrow==="left",n=places.length;
+      buttons.get(places[at<0?(back?n-1:0):(at+(back?n-1:1))%n].id).focus({preventScroll:true});
+      return;
+    }
+    paint(5,arrow);
+    const row=frame.targets.find(t=>t.selected&&t.id.startsWith("row"));
+    if(!typing&&row)buttons.get(row.id).focus({preventScroll:true});
+  };
   const observer=new ResizeObserver(schedule);observer.observe(host);
   contrast.addEventListener("change",schedule);
   photo.onload=()=>{if(!closed)surface.image(photo,()=>{ready=true;paint()})};

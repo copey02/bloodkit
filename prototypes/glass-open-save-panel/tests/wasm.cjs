@@ -8,7 +8,7 @@ for(const [width,height,hinge] of [[1280,924],[1024,768],[768,1024],[390,844],[8
   [820,780,{x:398,y:0,w:24,h:780}],[780,820,{x:0,y:398,w:780,h:24}]]){
   const view={width,height,hinge,touch:width!==1280},core=create();
   for(const id of ["","mode","format","view","view","path","Pictures","new","back","mode","view"]){
-    const {frame:f,overlay:o,card}=core.step(view,2,id);
+    const {frame:f,overlay:o,card}=core.step(view,2,id,0,true);
     const targets=f.targets.concat(o.targets);
     if(id==="path")assert.equal(o.targets.length,5);
     for(const b of [...targets,...f.lenses,...f.ink,...o.lenses,...o.ink].map(t=>t.box).concat(card)){
@@ -30,7 +30,7 @@ for(const width of [199,240,283,307,320,370,390,430,568,617,618,650,768,820,1024
   for(const height of [320,350,375,390,448,480,540,556,570,574,600,690,740,800,844,900,1024]){
     const c=create();
     for(const id of ["","mode","format","view","view","path","Pictures","new","back","mode","view"]){
-      const {frame:f,overlay:o}=c.step({width,height},2,id);
+      const {frame:f,overlay:o}=c.step({width,height},2,id,0,true);
       const hits=f.targets.concat(o.targets);
       for(const t of [...f.lenses,...hits,...f.ink,...o.lenses,...o.ink]){
         const {x,y,w,h}=t.box;
@@ -45,3 +45,24 @@ for(const width of [199,240,283,307,320,370,390,430,568,617,618,650,768,820,1024
   }
 }
 console.log(frames,"additional frames checked including ink");
+
+// The menu stays in the window while it travels, and its hits are final from the start.
+let travel=0;
+for(const [width,height] of [[1280,924],[844,390],[390,844],[320,568]]){
+  const c=create();let now=1;c.step({width,height},0,"",now);
+  for(const id of ["path","path","path","Pictures","accept"]){
+    let hits;
+    for(let i=0;i<40;i++){
+      const {frame:f,overlay:o}=c.step({width,height},i?0:2,i?"":id,now+=1/60);
+      for(const t of [...f.ink,...o.lenses,...o.targets,...o.ink]){
+        const {x,y,w,h}=t.box;
+        assert(x>=-.01&&y>=-.01&&x+w<=width+.01&&y+h<=height+.01,JSON.stringify({width,height,id,i,t}));
+      }
+      const boxes=JSON.stringify(o.targets.map(t=>t.box));
+      assert.equal(hits??=boxes,boxes);travel++;
+      if(i===39&&id!=="accept")assert(!f.moving,id+" never settles");
+    }
+  }
+  c.close();
+}
+console.log(travel,"frames checked while the menu travels");

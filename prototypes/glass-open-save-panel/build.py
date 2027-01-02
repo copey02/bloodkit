@@ -55,6 +55,12 @@ def native():
     src = a.NATIVE / "vendor/bloodkit/src"
     replace(src / "panel_input.blood", "pub struct GlintPanel {",
             'pub struct GlintPanel {\n    pub media: str = ""')
+    # The fields follow the sheet, so Light gets dark text.
+    surface = src / "panel_surface.blood"
+    replace(surface, "wire: QuillWire, blocked: bool)", "wire: QuillWire, blocked: bool, light_sheet: bool)")
+    replace(surface, "field, wire, part.blocked)", "field, wire, part.blocked, part.style.light)")
+    replace(surface, "    ctx.is_light_mode = false\n    ctx.palette.text_primary = Color.white(1.0)\n    ctx.palette.text_tertiary = Color.white(0.76)\n    ctx.palette.accent = Color.white(1.0)",
+            "    let tone = if light_sheet { Color.hex(0x142130u32, 1.0) } else { Color.white(1.0) }\n    ctx.is_light_mode = light_sheet\n    ctx.palette.text_primary = tone\n    ctx.palette.text_tertiary = Color { r: tone.r, g: tone.g, b: tone.b, a: 0.76 }\n    ctx.palette.accent = tone")
     marker = "    chord_field(mut rt, mut ctx, win, cr, part)"
     replace(src / "panel_surface.blood", marker, (HERE / "apple/photos.blood").read_text() + marker)
     replace(a.NATIVE / "bk.json", '"Chord"', '"Scribe"')

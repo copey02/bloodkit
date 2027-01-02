@@ -43,6 +43,22 @@ async function verify(browser,renderer){
   }
   const click=id=>target(id).click();
   const field=label=>page.getByPlaceholder(label);
+  const still=()=>page.waitForFunction(()=>!app.frame.moving);
+  // A press shows before release, lets go when it slides off, and then does nothing.
+  const held=()=>page.evaluate(()=>app.frame.ink.filter(i=>i.kind==="fill"&&Math.abs(i.alpha-.27)<.001).length);
+  await target("theme").focus();
+  const button=await target("new").boundingBox();
+  await page.mouse.move(button.x+20,button.y+20);await page.mouse.down();
+  assert.equal(await held(),1);await shot("pressed");
+  await page.mouse.move(60,500);assert.equal(await held(),0);
+  await page.mouse.up();assert.equal(await target("new").count(),1);
+  // Arrow keys move the selection, and Return opens it.
+  await target("row0").focus();await page.keyboard.press("ArrowDown");await page.keyboard.press("ArrowDown");
+  assert.equal(await target("row2").getAttribute("aria-pressed"),"true");
+  await page.keyboard.press("Enter");
+  assert.equal(await page.locator("output").textContent(),"Opened 1 file");
+  await page.waitForTimeout(300);await shot("opened");
+  await page.keyboard.press("ArrowUp");await page.keyboard.press("ArrowUp");
   await click("row1");await click("accept");
   assert.equal(await page.locator("output").textContent(),"Opened 2 files");
   await field("Search files").fill("FIRST light");
@@ -50,7 +66,7 @@ async function verify(browser,renderer){
   await field("Search files").fill("");
   await click("row2");await click("view");await shot("grid");
   await click("view");await shot("columns");await click("view");
-  await click("path");await shot("menu");await click("Pictures");
+  await click("path");await still();await shot("menu");await click("Pictures");
   await click("back");await click("forward");await click("new");
   await click("mode");await field("Save As").fill("Sailing");
   await click("tag1");await click("tag0");await click("format");await click("preset");
@@ -80,6 +96,6 @@ async function verify(browser,renderer){
 }
 (async()=>{
   const browser=await chromium.launch({channel:"chrome",headless:true});
-  try{for(const name of ["WebGPU","Canvas"])await verify(browser,name)}
+  try{for(const name of process.argv[2]?[process.argv[2]]:["WebGPU","Canvas"])await verify(browser,name)}
   finally{await browser.close()}
 })().catch(e=>{console.error(e);process.exitCode=1});
