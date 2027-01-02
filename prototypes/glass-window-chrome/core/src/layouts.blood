@@ -1,0 +1,107 @@
+namespace chordkit
+
+fn destination(a: contextmenu.Box, id: str) -> contextmenu.Box {
+    let w = std.num.min(a.w, std.num.max(178.0f32, a.w * 0.5 - 4.0))
+    let h = std.num.min(a.h, std.num.max(154.0f32, a.h * 0.5 - 4.0))
+    if id == "Fill" { return a }
+    if id == "Left Half" || id == "Right Half" {
+        return box(if id == "Left Half" { a.x } else { a.right() - w }, a.y, w, a.h)
+    }
+    if id.starts_with("Top ") || id.starts_with("Bottom ") {
+        return box(if id.ends_with("Left") { a.x } else { a.right() - w },
+            if id.starts_with("Top") { a.y } else { a.bottom() - h }, w, h)
+    }
+    let small = id == "Center"
+    let width = std.num.min(a.w, if small { 660.0f32 } else { 918.0f32 })
+    let height = std.num.min(a.h, if small { 422.0f32 } else { 564.0f32 })
+    box(a.x + (a.w - width) * 0.5, a.y + (a.h - height) * 0.5, width, height)
+}
+
+/// Where the arrow keys go from one layout: two rows of two, a row of quarters and the last one.
+fn around(at: u64, k: str) -> u64 {
+    match k {
+        "left" => (at + 8u64) % 9u64,
+        "right" => (at + 1u64) % 9u64,
+        "up" => match at { 0u64 | 1u64 => 8u64, 2u64 => 0u64, 3u64 => 1u64, 4u64 | 5u64 => 2u64, 6u64 | 7u64 => 3u64, _ => 4u64 },
+        _ => match at { 0u64 => 2u64, 1u64 => 3u64, 2u64 => 4u64, 3u64 => 6u64, 8u64 => 0u64, _ => 8u64 },
+    }
+}
+
+fn Scene.layout_menu(mut s: Scene, d: Studio, a: contextmenu.Box, ink: u32) {
+    let w = std.num.min(a.w, 296.0f32)
+    let b = box(std.num.clamp(d.window.x + 5.0, a.x, a.right() - w),
+        std.num.clamp(d.window.y + 51.0, a.y, a.bottom() - 244.0), w, 244.0)
+    // It turns solid ahead of its slide, so its text never mixes with the sidebar for long.
+    s.plate("popover", b, 20.0, std.num.min(1.0f32, d.pop.at * 1.7))
+    s.fill(b, 20.0, if d.light { 0xF1F6FFu32 } else { 0x132035u32 }, if d.light { 0.80 } else { 0.62 })
+    // Plates sit 8 points in, so a 12 point corner follows the 20 point one.
+    let pad: f32 = if w >= 190.0 { 6.0 } else { 2.0 }
+    let area = box(b.x + pad, b.y, w - pad * 2.0, b.h)
+    s.label("Move & Resize", box(b.x + 16.0, b.y + 6.0, w - 32.0, 24.0), 15.0, 680u32, "left", ink)
+    let col = area.w * 0.5
+    for i in 0u64..4u64 {
+        let id = layout_name(i)
+        let r = box(area.x + (i % 2u64).to_f32() * col, b.y + 32.0 + (i / 2u64).to_f32() * 44.0, col, 44.0)
+        let on = d.hot == id
+        let fg = if on { 0xFFFFFFu32 } else { ink }
+        s.choice(id, r, ink, Status { selected: d.placement == id })
+        let wide = w > 230.0
+        if wide {
+            s.fill(box(r.x + 12.0, r.y + 14.0, 24.0, 16.0), 4.0, fg, 0.22)
+            let x = match i { 1u64 => 24.0f32, 3u64 => 18.0f32, _ => 13.0f32 }
+            s.fill(box(r.x + x, r.y + 15.0, if i == 2u64 { 22.0 } else { 11.0 }, 14.0), 3.0, fg, 0.90)
+        }
+        let lead = if wide { 45.0f32 } else { 0.0f32 }
+        s.label(id, box(r.x + lead, r.y, r.w - lead, r.h), 13.0, 580u32, if wide { "left" } else { "center" }, fg)
+    }
+    s.label("Quarters", box(b.x + 16.0, b.y + 122.0, w - 32.0, 24.0), 13.0, 660u32, "left", ink)
+    let qw = area.w * 0.25
+    for j in 0u64..4u64 {
+        let id = layout_name(j + 4u64)
+        let r = box(area.x + qw * j.to_f32(), b.y + 146.0, qw, 44.0)
+        let fg = if d.hot == id { 0xFFFFFFu32 } else { ink }
+        s.choice(id, r, ink, Status { selected: d.placement == id })
+        let p = box(r.x + qw * 0.5 - 16.0, r.y + 11.0, 32.0, 22.0)
+        s.fill(p, 5.0, fg, 0.20)
+        s.fill(box(p.x + 2.0 + (j % 2u64).to_f32() * 15.0, p.y + 2.0 + (j / 2u64).to_f32() * 10.0, 13.0, 8.0), 3.0, fg, 0.95)
+    }
+    let r = box(area.x, b.y + 194.0, area.w, 44.0)
+    let title = layout_name(8u64)
+    // There is nothing to return to until the window has moved.
+    let still = d.previous == d.placement
+    s.choice(title, r, ink, Status { disabled: still })
+    s.label(title, r, 13.0, 610u32, "center", if d.hot == title && !still { 0xFFFFFFu32 } else { ink }, if still { 0.4 } else { 1.0 })
+}
+
+/// The plate behind a layout: blue under the pointer, deeper while held, brighter when it is the current one.
+fn Scene.choice(mut s: Scene, id: str, r: contextmenu.Box, ink: u32, state: Status) {
+    let hot = s.hot == id && !state.disabled
+    s.fill(inset(r, 2.0, 2.0), 12.0, if !hot { ink } else if s.down == id { 0x044DA6u32 } else { 0x0861D9u32 },
+        if hot { 1.0 } else if state.disabled { 0.04 } else if state.selected { 0.24 } else { 0.08 })
+    s.hit(id, id, r, "button", state)
+}
+
+fn Scene.options(mut s: Scene, d: Studio, a: contextmenu.Box, ink: u32) {
+    let w = std.num.min(342.0f32, a.w)
+    let b = box(a.x + (a.w - w) * 0.5, a.y, w, 52.0)
+    s.plate("settings", b, 26.0)
+    d.wash(mut s, b, 26.0)
+    let unit = (w - 8.0) / 10.0
+    let x = b.x + 4.0
+    for i in 0u64..3u64 {
+        let id = match i { 0u64 => if d.hidden == "" { "active" } else { "restore" }, 1u64 => "theme", _ => "clarity" }
+        let title = match i {
+            0u64 => if d.hidden != "" { "Reopen" } else if d.active { "Active" } else { "Inactive" },
+            1u64 => if d.light { "Light" } else { "Dark" },
+            _ => match d.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" },
+        }
+        let r = box(x, b.y + 4.0, unit * (if i == 2u64 { 4.0f32 } else { 3.0f32 }), 44.0)
+        s.fill(inset(r, 2.0, 4.0), 18.0, ink, s.glow(id, 0.09))
+        s.label(title, r, 13.0, 610u32, "center", ink)
+        // The caption is only the current value. Say what it belongs to as well.
+        let name = match id { "active" => "Window state, ${title}", "theme" => "Appearance, ${title}", "clarity" => "Glass clarity, ${title}", _ => "Reopen window" }
+        s.hit(id, name, r)
+        x += r.w
+    }
+    d.message(mut s, b)
+}

@@ -1,0 +1,72 @@
+namespace chordkit
+
+/// Critically damped, so it settles without bounce and turns around from where it is.
+@derive(Copy)
+struct Spring { at: f32 = 0.0, speed: f32 = 0.0 }
+
+/// Returns whether it is still on its way. `snap` lands at once.
+fn Spring.run(mut s: Spring, goal: f32, step: f32, snap: bool) -> bool {
+    if snap { s.at = goal; s.speed = 0.0; return false }
+    let h = step * 0.25
+    for _ in 0u64..4u64 {
+        s.speed += (440.0 * (goal - s.at) - 42.0 * s.speed) * h
+        s.at += s.speed * h
+    }
+    if std.f32.abs(goal - s.at) < 0.004 && std.f32.abs(s.speed) < 0.08 { s.at = goal; s.speed = 0.0; return false }
+    true
+}
+
+/// A box whose edges each follow their own spring.
+@derive(Copy)
+struct Glide { left: Spring = Spring {}, top: Spring = Spring {}, right: Spring = Spring {}, bottom: Spring = Spring {} }
+
+fn Glide.run(mut g: Glide, b: contextmenu.Box, step: f32, snap: bool) -> bool {
+    let x = g.left.run(b.x, step, snap)
+    let y = g.top.run(b.y, step, snap)
+    let r = g.right.run(b.right(), step, snap)
+    let e = g.bottom.run(b.bottom(), step, snap)
+    x || y || r || e
+}
+
+fn Glide.area(g: Glide) -> contextmenu.Box { box(g.left.at, g.top.at, g.right.at - g.left.at, g.bottom.at - g.top.at) }
+
+/// How long a message stays up, in seconds.
+fn stay() -> f32 { 2.4 }
+
+/// Advance the clock, the hover timers and everything that fades. Returns the step for the boxes.
+fn Studio.animate(mut d: Studio, now: f64, reduced: bool) -> f32 {
+    let first = d.time < 0.0
+    let dt = if first { 0.0f32 } else { std.num.max(0.0f32, (now - d.time).to_f32()) }
+    d.time = now
+    // The first step after standing still is one frame, however long that was.
+    let step = std.num.min(dt, if d.busy { 0.08f32 } else { 0.0167f32 })
+    let snap = first || reduced || d.instant
+    d.reduced = reduced; d.snap = snap; d.instant = false; d.busy = false
+    // Passing over the green light does nothing. Resting on it opens the menu.
+    if d.hot == "zoom" && !d.shut && !d.menu && d.active && d.down == "" {
+        d.wait += step; d.busy = true
+        if d.wait >= 0.35 { d.menu = true; d.hovered = true }
+    } else { d.wait = 0.0 }
+    // A menu opened by hovering closes the same way, with time to cross a gap.
+    if d.menu && d.hovered && !d.inside() {
+        d.away += step; d.busy = true
+        if d.away >= 0.3 { d.menu = false }
+    } else { d.away = 0.0 }
+    if d.pop.run(if d.menu { 1.0 } else { 0.0 }, step, snap) { d.busy = true }
+    if d.veil.run(if d.menu && is_layout(d.hot) { 1.0 } else { 0.0 }, step, snap) { d.busy = true }
+    if d.seen.run(if d.hidden == "" { 1.0 } else { 0.0 }, step, snap) { d.busy = true }
+    if d.loud {
+        d.toast += step; d.busy = true
+        if d.toast >= stay() { d.loud = false; d.notice = "" }
+    }
+    step
+}
+
+/// Say what happened where the settings were, then give them back.
+fn Studio.message(d: Studio, mut s: Scene, b: contextmenu.Box) {
+    if !d.loud { return }
+    s.alpha = if d.reduced { 1.0 } else { std.num.clamp(std.num.min(d.toast / 0.12, (stay() - d.toast) / 0.2), 0.0f32, 1.0f32) }
+    s.fill(b, 26.0, 0x142333u32, 1.0)
+    s.label(d.notice, inset(b, 12.0, 0.0), 13.0, 610u32, "center")
+    s.alpha = 1.0
+}

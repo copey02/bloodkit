@@ -1,0 +1,108 @@
+namespace chordkit
+
+fn desk() -> contextmenu.View { contextmenu.View { width: 1100.0, height: 860.0 } }
+
+/// Let `n` frames pass from `from`.
+fn Studio.pass(mut d: Studio, from: u64, n: u64) {
+    for i in from..from + n { let _ = d.frame(desk(), i.to_f64() * 0.0166, false) }
+}
+
+test "Restore swaps the two most recent placements" {
+    let d = Studio {}
+    d.press("Left Half"); d.press("Bottom Right")
+    d.press(layout_name(8u64))
+    assert(d.placement == "Left Half")
+    d.press(layout_name(8u64))
+    assert(d.placement == "Bottom Right")
+}
+
+test "inactive window ignores green hover until activation" {
+    let d = Studio {}
+    d.press("active"); d.point("zoom")
+    for i in 0u64..60u64 { let _ = d.frame(desk(), i.to_f64() * 0.0166, false) }
+    assert(!d.menu)
+    d.press("zoom")
+    assert(d.active && d.menu)
+}
+
+test "passing over green does nothing, resting opens and leaving closes" {
+    let d = Studio {}
+    d.pass(0u64, 2u64)
+    d.point("zoom"); d.pass(2u64, 10u64); d.point("")
+    d.pass(12u64, 40u64)
+    assert(!d.menu)
+    d.point("zoom"); d.pass(52u64, 30u64)
+    assert(d.menu)
+    d.point("popover"); d.pass(82u64, 40u64)
+    assert(d.menu)
+    d.point(""); d.pass(122u64, 30u64)
+    assert(!d.menu)
+    d.press("zoom"); d.point(""); d.pass(152u64, 40u64)
+    assert(d.menu)
+}
+
+test "the window glides, turns around and settles on its placement" {
+    let d = Studio {}
+    d.pass(0u64, 2u64)
+    let start = d.window
+    d.press("Left Half"); d.pass(2u64, 5u64)
+    assert(d.window.x < start.x && d.window.x > d.room.x && d.busy)
+    d.press("Return to Previous Size"); d.pass(7u64, 90u64)
+    assert(d.window == start && !d.busy)
+    d.strike("Fill"); let _ = d.frame(desk(), 2.0, false)
+    assert(d.window == d.room)
+}
+
+test "history branches and a slide cancels a press" {
+    let d = Studio {}
+    d.press("Pictures"); d.press("Travel"); d.press("back"); d.press("back")
+    assert(d.folder == "Projects")
+    d.press("Recents"); d.press("forward")
+    assert(d.folder == "Recents" && d.trail.len() == 2u64)
+    let _ = d.frame(desk(), 0.0, true)
+    for t in d.targets.clone().view_of() {
+        if t.id != "theme" { continue }
+        let p = contextmenu.Point { x: t.box.x + 9.0, y: t.box.y + 9.0 }
+        d.handle(.Pointer(.Down, p)); assert(d.hot == "theme" && d.down == "theme")
+        d.handle(.Pointer(.Move, contextmenu.Point { x: 3.0, y: 400.0 })); assert(d.hot == "")
+        d.handle(.Pointer(.Move, p)); assert(d.hot == "theme")
+        d.handle(.Pointer(.Move, contextmenu.Point { x: 3.0, y: 400.0 }))
+        d.handle(.Pointer(.Up, contextmenu.Point { x: 3.0, y: 400.0 })); assert(!d.light)
+    }
+}
+
+test "arrow keys walk the layouts and other keys do nothing" {
+    let d = Studio {}
+    d.press("zoom"); d.handle(.Key("backtab")); d.handle(.Key("home"))
+    assert(d.menu && d.hot == "")
+    d.handle(.Key("down")); d.handle(.Key("down")); d.handle(.Key("down")); d.handle(.Key("right"))
+    assert(d.hot == "Top Right")
+    d.handle(.Key("enter"))
+    assert(!d.menu && d.placement == "Top Right")
+    d.press("search"); d.press("zoom"); d.handle(.Key("escape"))
+    assert(d.filter && !d.menu)
+    d.handle(.Key("escape"))
+    assert(!d.filter)
+}
+
+test "a finger scrolls the library by rows" {
+    let d = Studio {}
+    let v = contextmenu.View { width: 390.0, height: 740.0, touch: true }
+    let _ = d.frame(v, 0.0, true)
+    let p = contextmenu.Point { x: d.shelf.x + 30.0, y: d.shelf.y + 200.0 }
+    d.handle(.Pointer(.Hold, p)); p.y -= 60.0
+    d.handle(.Pointer(.Move, p)); d.handle(.Pointer(.Up, p))
+    assert(d.offset == 1u64 && !d.scrolls)
+}
+
+test "the description reads out the photos, an empty search and a hidden window" {
+    let d = Studio {}
+    assert(d.description().contains("10 photos, Summer in Kyoto") && d.description().contains("Along the Lake"))
+    d.filter = true
+    d.query = "sail"
+    assert(d.description().contains("1 photo, Evening Sail") && !d.description().contains("Kyoto"))
+    d.query = "zzz"
+    assert(d.description().contains("No photos found"))
+    d.hidden = "close"
+    assert(d.description() == "Cascade window closed")
+}

@@ -1,0 +1,233 @@
+namespace chordkit
+
+pub struct Studio {
+    pub overlay: glasscontrols.Frame = glasscontrols.Frame {}
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    pub window: contextmenu.Box = contextmenu.Box {}
+    active: bool = true
+    light: bool = false
+    clarity: u64 = 1u64
+    placement: str = "Default"
+    previous: str = "Default"
+    hidden: str = ""
+    hot: str = ""
+    down: str = ""
+    menu: bool = false
+    hovered: bool = false
+    shut: bool = false
+    grid: bool = false
+    pub filter: bool = false
+    pub query: str = ""
+    sidebar: bool = false
+    folder: str = "Projects"
+    trail: Vec<str> = Vec.new()
+    cursor: u64 = 0u64
+    offset: u64 = 0u64
+    pub pitch: f32 = 58.0
+    shelf: contextmenu.Box = contextmenu.Box {}
+    touch: bool = false
+    drag_y: f32 = 0.0
+    dragging: bool = false
+    scrolls: bool = false
+    room: contextmenu.Box = contextmenu.Box {}
+    pane: contextmenu.Box = contextmenu.Box {}
+    time: f64 = -1.0
+    busy: bool = false
+    snap: bool = false
+    instant: bool = false
+    reduced: bool = false
+    wait: f32 = 0.0
+    away: f32 = 0.0
+    loud: bool = false
+    toast: f32 = 0.0
+    sunk: bool = false
+    fresh: bool = true
+    pop: Spring = Spring {}
+    veil: Spring = Spring {}
+    seen: Spring = Spring { at: 1.0 }
+    lane: Spring = Spring {}
+    drawer: Spring = Spring {}
+    at: Glide = Glide {}
+    beside: Glide = Glide {}
+    zone: Glide = Glide {}
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn layout_name(i: u64) -> str {
+    match i {
+        0u64 => "Left Half", 1u64 => "Right Half", 2u64 => "Fill", 3u64 => "Center",
+        4u64 => "Top Left", 5u64 => "Top Right", 6u64 => "Bottom Left", 7u64 => "Bottom Right",
+        _ => "Return to Previous Size",
+    }
+}
+
+fn is_layout(id: str) -> bool {
+    for i in 0u64..9u64 { if layout_name(i) == id { return true } }
+    false
+}
+
+fn Studio.seed(mut d: Studio) { if d.trail.len() == 0u64 { d.trail.push(d.folder.clone()) } }
+
+/// Whether the pointer is somewhere that keeps a hovered menu open.
+fn Studio.inside(d: Studio) -> bool {
+    is_layout(d.hot) || d.hot == "popover" || d.hot == "zoom" || d.hot == "mini" || d.hot == "close"
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.seed()
+    d.notice = ""; d.loud = false; d.toast = 0.0
+    if id == "zoom" {
+        // A click keeps a hovered menu open, and the next one closes it.
+        d.active = true
+        d.menu = !d.menu || d.hovered
+        d.hovered = false; d.shut = !d.menu
+        return
+    }
+    if id == "escape" && !d.menu && d.filter { d.press("search"); return }
+    // A pointer still resting on green does not bring back a menu that was just put away.
+    d.shut = d.menu
+    d.menu = false; d.hovered = false; d.hot = ""
+    if id == layout_name(8u64) && d.previous == d.placement { return }
+    if is_layout(id) {
+        let next = if id == layout_name(8u64) { d.previous.clone() } else { id.clone() }
+        if next != d.placement {
+            d.previous = d.placement.clone()
+            d.placement = next.clone()
+        }
+        d.notice = d.placement.clone()
+        // The window is what moves now, so the menu leaves at once.
+        d.pop = Spring {}
+        return
+    }
+    match id {
+        "active" => d.active = !d.active,
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "close" | "mini" => { d.hidden = id.clone(); d.sunk = id == "mini" },
+        "restore" => { d.hidden = ""; d.active = true },
+        "view" => { d.grid = !d.grid; d.offset = 0u64; d.active = true },
+        "sidebar" => { d.sidebar = !d.sidebar; d.active = true },
+        "search" => { d.active = true; d.filter = !d.filter; d.query = ""; d.sidebar = false; d.offset = 0u64 },
+        "share" => { d.active = true; d.loud = true; d.notice = "Share preview · ${d.folder}" },
+        "next" | "down" => { if d.offset < 9u64 { d.offset += 1u64 } },
+        "prev" | "up" => { if d.offset > 0u64 { d.offset -= 1u64 } },
+        "back" | "forward" => {
+            if id == "back" && d.cursor > 0u64 { d.cursor -= 1u64 }
+            if id == "forward" && d.cursor + 1u64 < d.trail.len() { d.cursor += 1u64 }
+            d.folder = d.trail[d.cursor].clone()
+            d.offset = 0u64; d.active = true
+        },
+        "escape" | "" | ":search" => {},
+        _ => {
+            if d.folder != id {
+                while d.trail.len() > d.cursor + 1u64 { let _ = d.trail.pop() ?? "" }
+                d.trail.push(id.clone()); d.cursor += 1u64
+                d.folder = id.clone()
+            }
+            d.offset = 0u64; d.sidebar = false; d.active = true
+        },
+    }
+}
+
+/// The pointer moved onto `id`. Sliding off a held control lets go of it, and sliding back takes it again.
+pub fn Studio.point(mut d: Studio, id: str) {
+    if d.down != "" { d.hot = if id == d.down && !d.dragging { id.clone() } else { "" }; return }
+    if id != "zoom" { d.shut = false }
+    d.hot = id.clone()
+}
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Studio.push(mut d: Studio, id: str) {
+    d.down = id.clone()
+    if id != "" { d.hot = id.clone() }
+}
+
+/// Keyboard changes land at once.
+pub fn Studio.strike(mut d: Studio, id: str) { d.press(id); d.instant = true }
+
+/// What the arrow keys or the pointer are on.
+pub fn Studio.focus(d: Studio) -> str { d.hot.clone() }
+
+fn Studio.roam(mut d: Studio, k: str) {
+    if !d.menu { if k == "up" || k == "down" { d.strike(k) }; return }
+    let at = 9u64
+    for i in 0u64..9u64 { if layout_name(i) == d.hot { at = i } }
+    let next = if at == 9u64 { if k == "up" || k == "left" { 8u64 } else { 0u64 } } else { around(at, k) }
+    if next == 8u64 && d.previous == d.placement { next = if k == "up" { 6u64 } else if k == "left" { 7u64 } else { 0u64 } }
+    d.hovered = false; d.instant = true
+    d.hot = layout_name(next)
+}
+
+/// Set up a named state for captures, such as `light-clear`, `grid` or `search-light`.
+pub fn Studio.scene(mut d: Studio, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    d.grid = name.contains("grid"); d.active = !name.contains("inactive")
+    if name.contains("search") { d.press("search") }
+    if name.contains("left") { d.press("Left Half") }
+    if name.contains("menu") { d.press("zoom") }
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Key(k) => match k {
+            "escape" => d.strike(k),
+            "enter" | "space" => if d.menu && is_layout(d.hot) { let id = d.hot.clone(); d.strike(id) },
+            "up" | "down" | "left" | "right" => d.roam(k),
+            _ => {},
+        },
+        .Activate(id) => d.press(id),
+        .Filter(q) => { d.query = q.clone(); d.offset = 0u64 },
+        .Focus(id) => d.hot = id.clone(),
+        .Scroll(next) => { if !d.menu { d.press(if next { "next" } else { "prev" }) } },
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in d.targets.view_of() {
+                if !t.disabled && t.box.contains(p) {
+                    id = t.id.clone()
+                    if id == "zoom" {
+                        let dx = p.x - t.box.x
+                        if dx < 23.0 { id = "close" } else if dx < 46.0 { id = "mini" }
+                    }
+                    break
+                }
+            }
+            let over = id.clone()
+            if id == "" && d.menu { for l in d.overlay.lenses.view_of() { if l.box.contains(p) { over = "popover" } } }
+            match phase {
+                .Down | .Hold => { d.push(id); d.drag_y = p.y; d.dragging = false; d.scrolls = d.touch && !d.menu && !d.sidebar && d.shelf.contains(p) },
+                .Move => {
+                    // Each row of travel scrolls one row, so the list keeps up with the finger.
+                    while d.scrolls && std.f32.abs(p.y - d.drag_y) >= d.pitch {
+                        let up = p.y < d.drag_y
+                        d.press(if up { "next" } else { "prev" })
+                        d.drag_y += if up { -d.pitch } else { d.pitch }
+                        d.dragging = true
+                    }
+                    d.point(id)
+                },
+                .Hover => d.point(over),
+                .Up => {
+                    if d.down == id && !d.dragging && over != "popover" && (id != "" || d.menu) { d.press(id) }
+                    d.down = ""; d.scrolls = false
+                    if d.touch { d.hot = "" }
+                },
+                .Cancel => d.down = "",
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.hot = ""; d.menu = false; d.time = -1.0 },
+        _ => {},
+    }
+}
+
+pub fn Studio.description(d: Studio) -> str {
+    if d.hidden == "close" { return "Cascade window closed" }
+    if d.hidden == "mini" { return "Cascade window minimized" }
+    "Cascade window, ${d.folder}, ${d.placement}. ${d.contents()}"
+}
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.6 } else { 5.0 },
+        tint: match d.clarity { 0u64 => 0.16, 1u64 => 0.35, _ => 0.8 } }
+}
