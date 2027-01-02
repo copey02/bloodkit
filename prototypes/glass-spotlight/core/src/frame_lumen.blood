@@ -1,0 +1,152 @@
+namespace chordkit
+
+fn Scene.pill(mut s: Scene, b: contextmenu.Box, text: str, id: str, on: bool, ink: u32) {
+    s.fill(inset(b, 2.0, 5.0), 18.0, if on { 0x075BCBu32 } else { ink }, if on { 1.0 } else { 0.10 })
+    s.label(text, inset(b, 4.0, 0.0), 13.0, 610u32, "center", if on { 0xFFFFFFu32 } else { ink })
+    s.hit(id, text, b, "button", Status { selected: on })
+}
+
+fn Scene.modes(mut s: Scene, l: Launcher, b: contextmenu.Box, ink: u32) {
+    let narrow = b.w < 268.0
+    let w = if narrow { b.w * 0.5 } else { (b.w - 24.0) * 0.25 }
+    for i in 0u64..4u64 {
+        let text = match i { 0u64 => "Apps", 1u64 => "Files", 2u64 => "Actions", _ => "Clipboard" }
+        if narrow {
+            s.pill(box(b.x + (i % 2u64).to_f32() * w, b.y + (i / 2u64).to_f32() * 44.0, w, 44.0), text, text, l.mode == text, ink)
+            continue
+        }
+        s.pill(box(b.x + i.to_f32() * w, b.y, if i == 3u64 { w + 24.0 } else { w }, 44.0), text, text, l.mode == text, ink)
+    }
+}
+
+fn Scene.filters(mut s: Scene, l: Launcher, b: contextmenu.Box, ink: u32) {
+    let count = if l.mode == "" { 4u64 } else if l.mode == "Files" { 3u64 } else if l.mode == "Actions" { 1u64 } else { 0u64 }
+    if count == 0u64 { s.label("Browse ${l.mode}", b, 15.0, 640u32, "left", ink); return }
+    let w = std.num.min(98.0f32, (b.w - 14.0) / count.to_f32())
+    for i in 0u64..count {
+        let tag = if count == 1u64 { "Shortcuts" } else {
+            match i { 0u64 => "Photos", 1u64 => "Notes", 2u64 => "Folders", _ => "Shortcuts" }
+        }
+        if b.w < 268.0 {
+            let half = b.w * 0.5
+            s.pill(box(b.x + half * (i % 2u64).to_f32(), b.y + 44.0 * (i / 2u64).to_f32(), half, 44.0), tag, tag, tag == l.tag, ink)
+            continue
+        }
+        s.pill(box(b.x + w * i.to_f32(), b.y, if i + 1u64 == count { w + 14.0 } else { w }, 44.0), tag, tag, tag == l.tag, ink)
+    }
+}
+
+fn Launcher.list(mut l: Launcher, mut s: Scene, b: contextmenu.Box, items: Vec<Item>, ink: u32) {
+    if items.len() == 0u64 {
+        s.label("No results", b, 18.0, 620u32, "center", ink)
+        return
+    }
+    let row = if b.h >= 300.0 { 57.0f32 } else { 45.0f32 }
+    let cap = (b.h / row).to_u64()
+    if cap == 0u64 { return }
+    if l.active < l.first { l.first = l.active }
+    if l.active >= l.first + cap { l.first = l.active + 1u64 - cap }
+    for i in l.first..std.num.min(items.len(), l.first + cap) {
+        let a = items[i]
+        let r = box(b.x, b.y + (i - l.first).to_f32() * row, b.w, row)
+        let selected = i == l.active
+        let color = if selected { 0xFFFFFFu32 } else { ink }
+        if selected { s.fill(inset(r, 0.0, 1.0), 14.0, 0x075BCBu32, 1.0) }
+        s.icon(a.symbol, r.x + 24.0, r.y + row * 0.5, 21.0, color)
+        s.label(a.name, box(r.x + 46.0, r.y + row * 0.5 - 18.0, r.w - 56.0, 20.0), 15.0, 630u32, "left", color)
+        let category = if a.tag == "" { a.group.clone() } else { "${a.group}  /  ${a.tag}" }
+        s.label(category, box(r.x + 46.0, r.y + row * 0.5 + 2.0, r.w - 56.0, 16.0), 12.0, 510u32, "left", color, 0.84)
+        s.hit("row${i}", "${a.name}, ${category}", r, "button", Status { selected })
+    }
+    if cap < items.len() {
+        let step = b.h / items.len().to_f32()
+        s.fill(box(b.right() + 3.0, b.y + l.first.to_f32() * step, 3.0, cap.to_f32() * step), 1.5, ink, 0.32)
+    }
+}
+
+fn Launcher.preview(mut l: Launcher, mut s: Scene, b: contextmenu.Box, a: Item, ink: u32) {
+    let h = b.h - 112.0
+    if h >= 52.0 {
+        let photo = box(b.x + 8.0, b.y + 6.0, b.w - 16.0, h - 8.0)
+        s.fill(photo, 16.0, ink, 0.09)
+        if a.photo == "" { s.icon(a.symbol, photo.x + photo.w * 0.5, photo.y + photo.h * 0.5, std.num.min(58.0f32, h - 20.0), ink) }
+        if a.photo != "" { l.image = photo; l.photo = a.photo.clone() }
+    }
+    let bottom = b.bottom()
+    let feedback = if l.notice == "" { a.detail.clone() } else { l.notice.clone() }
+    if b.h >= 94.0 { s.label(a.name, box(b.x, bottom - 95.0, b.w, 24.0), 19.0, 680u32, "center", ink) }
+    s.label(feedback, box(b.x, bottom - 70.0, b.w, 21.0), 13.0, 520u32, "center", ink)
+    let action = if a.group == "Actions" { "Run shortcut" } else if a.group == "Clipboard" { "Select" } else { "Open" }
+    let w = std.num.min(184.0f32, if l.compact { b.w - 90.0 } else { b.w })
+    let x = if l.compact { b.right() - w } else { b.x + (b.w - w) * 0.5 }
+    if l.compact { s.pill(box(b.x, bottom - 44.0, 82.0, 44.0), "Back", "back", false, ink) }
+    s.pill(box(x, bottom - 44.0, w, 44.0), action, "run", true, ink)
+}
+
+pub fn Launcher.frame(mut l: Launcher, v: contextmenu.View) -> glasscontrols.Frame {
+    let s = Scene { style: Style {} }
+    let ink = if l.light { 0x081529u32 } else { 0xFFFFFFu32 }
+    let a = v.lane(contextmenu.Point {})
+    let z = v.lane(contextmenu.Point { x: v.width, y: v.height })
+    let book = z.x > a.x
+    let table = z.y > a.y
+    let w = std.num.min(828.0f32, a.w)
+    let x = a.x + (a.w - w) * 0.5
+    let wide = w >= 620.0
+    l.compact = !wide && !book
+    l.image = contextmenu.Box {}; l.card = contextmenu.Box {}; l.photo = ""
+    let narrow = w < 288.0
+    let toolbar = if wide { 60.0f32 } else if narrow { 148.0f32 } else { 104.0f32 }
+    let host = a.h > 620.0 || (table && a.h > toolbar + 148.0)
+    let pad = if host { 78.0f32 } else { 0.0f32 }
+    let height = std.num.min(486.0f32, if table { z.h } else { a.h - toolbar - 12.0 - pad })
+    let y = a.y + std.num.max(0.0f32, (a.h - toolbar - pad - (if table { 0.0f32 } else { height + 12.0 })) * 0.43)
+    let bar = box(x, y, w, toolbar)
+    s.plate("search", bar, 30.0)
+    s.icon("magnifyingglass", x + 29.0, y + 30.0, 24.0, ink)
+    let modes = if wide { 360.0f32 } else { w - 16.0 }
+    let field = box(x + 51.0, y + 8.0, w - 68.0 - (if wide { modes } else { 0.0f32 }), 44.0)
+    s.hit(":search", "Search or Ask", field, "textbox", Status {}, "", l.query, 18.0)
+    s.modes(l, box(bar.right() - modes - 8.0, if wide { y + 8.0 } else { y + 54.0 }, modes, 44.0), ink)
+    if host && w >= 270.0 {
+        l.card = box(x, a.bottom() - 60.0, std.num.min(274.0f32, w), 56.0)
+        s.fill(l.card, 18.0, 0x142333u32, 1.0)
+        s.icon("photo", x + 28.0, l.card.y + 28.0, 23.0)
+        s.label("Alpine Studio", box(x + 53.0, l.card.y + 6.0, 190.0, 23.0), 15.0, 650u32)
+        s.label(if l.focus { "Focus on" } else { "Photo library  /  3 originals" }, box(x + 53.0, l.card.y + 28.0, 202.0, 20.0), 12.0)
+    }
+    let panel = box(x, if table { z.y } else { bar.bottom() + 12.0 }, w, height)
+    if !l.collapsed && height >= 154.0 {
+        s.plate("results", panel, 26.0)
+        let inner = inset(panel, 10.0, 8.0)
+        let stacked = !wide && height >= (if narrow { 258.0f32 } else { 212.0f32 })
+        if wide || stacked {
+            s.filters(l, box(inner.x, inner.y, inner.w - (if wide { 196.0f32 } else { 0.0f32 }), 44.0), ink)
+        }
+        let top = inner.y + (if stacked && narrow { 90.0f32 } else if stacked { 46.0f32 } else { 0.0f32 })
+        let total = std.num.min(inner.w, 192.0f32)
+        s.pill(box(inner.right() - total, top, total * 0.375, 44.0), if l.light { "Light" } else { "Dark" }, "theme", false, ink)
+        let clarity = match l.clarity { 0u64 => "Ultra Clear", 1u64 => "Regular", _ => "Fully Tinted" }
+        s.pill(box(inner.right() - total * 0.625, top, total * 0.625, 44.0), clarity, "clarity", false, ink)
+        let b = box(inner.x, top + 50.0, inner.w, inner.bottom() - top - 50.0)
+        let items = l.matches()
+        let split = wide && !book && items.len() > 0u64
+        let left = if split { b.w * 0.43 } else { b.w }
+        if !l.compact || !l.detail || items.len() == 0u64 { l.list(mut s, box(b.x, b.y, left, b.h), items, ink) }
+        if items.len() > 0u64 && (!l.compact || l.detail) {
+            let p = b
+            if book {
+                let pane = box(z.x, panel.y, z.w, height)
+                s.plate("preview", pane, 26.0)
+                p = inset(pane, 12.0, 14.0)
+            } else if split {
+                s.fill(box(b.x + left + 10.0, b.y, 1.0, b.h), 0.5, ink, 0.18)
+                p = box(b.x + left + 20.0, b.y, b.w - left - 20.0, b.h)
+            }
+            l.preview(mut s, p, items[l.active], ink)
+        }
+    }
+    l.targets = s.frame.targets.clone()
+    s.frame.layout.body = panel
+    s.frame
+}
