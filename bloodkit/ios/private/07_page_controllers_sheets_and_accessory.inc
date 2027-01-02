@@ -419,6 +419,12 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     [self bkHideUnusedToolbarFromAX];
+    [self registerForTraitChanges:@[UITraitPreferredContentSizeCategory.class] withAction:@selector(bkTextSizeChanged)];
+}
+- (void)bkTextSizeChanged {
+    // The bar may get the new text size after this controller.
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf bkFitLargeTitle]; });
 }
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
@@ -427,6 +433,17 @@ static double bk_spring_left(CASpringAnimation *a, double t) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self bkHideUnusedToolbarFromAX];
+}
+/// When the text size changes, UIKit gives the large title another size. It makes the bar as high as that needs only through
+/// the page's scroll view: on a page without one, larger text lost its top under the old bar.
+- (void)bkFitLargeTitle {
+    UINavigationBar *bar = self.navigationBar;
+    if (self.navigationBarHidden || !bar.prefersLargeTitles || self.transitionCoordinator || !bar.window ||
+        [self.topViewController contentScrollViewForEdge:NSDirectionalRectEdgeTop]) return;
+    CGFloat height = [bar sizeThatFits:CGSizeMake(bar.bounds.size.width, 0.0)].height;
+    if (fabs(height - bar.bounds.size.height) <= 0.5) return;
+    [bar sizeToFit];
+    [self.view setNeedsLayout];
 }
 @end
 
