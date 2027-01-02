@@ -49,6 +49,14 @@ for(const [i,id] of ["raw","jpeg","heif"].entries()){
     }
   }));
 }
+// Arrows move along the filters. Tab reaches each one too.
+el("formats").onkeydown=e=>{
+  const all=[...el("formats").querySelectorAll("button")],i=all.indexOf(document.activeElement);
+  const step={ArrowLeft:-1,ArrowRight:1}[e.key]*(getComputedStyle(el("formats")).direction==="rtl"?-1:1);
+  const next=e.key==="Home"?0:e.key==="End"?all.length-1:(i+step+all.length)%all.length;
+  if(i<0||!all[next]||e.metaKey||e.ctrlKey||e.altKey)return;
+  e.preventDefault();all[next].focus();
+};
 function layout(){
   const r=work.getBoundingClientRect();
   const segments=window.viewport?.segments||window.visualViewport?.segments;

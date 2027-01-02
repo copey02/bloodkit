@@ -16,6 +16,35 @@ function mountPrism(root,options) {
   let rtl,scale,view,mask,buttons=[],frame,pointer,pressRect;
   let request=0,last=0,closed=false,preview,sequence=0;
   root.append(group);
+  // A filter fills like a drop from its center. The spring keeps its speed when it turns around.
+  const fill={at:+!!config.pressed,speed:0};
+  function flow(ms,snap) {
+    const goal=+!!config.pressed,w=28,dt=ms/1000;
+    if(snap) { fill.at=goal;fill.speed=0;return false }
+    const d=fill.at-goal,k=fill.speed+d*w,decay=Math.exp(-w*dt);
+    fill.at=goal+(d+k*dt)*decay;fill.speed=(fill.speed-k*w*dt)*decay;
+    if(Math.abs(fill.at-goal)<.002&&Math.abs(fill.speed)<.05) { fill.at=goal;fill.speed=0;return false }
+    return true;
+  }
+  // Symbols without a label get a name. The first waits, its neighbors follow at once.
+  const tip=document.createElement("div");
+  tip.className="prism-tip";tip.hidden=true;tip.setAttribute("aria-hidden","true");group.append(tip);
+  let waiting=0,warm=-1e9;
+  function unname() {
+    clearTimeout(waiting);
+    if(!tip.hidden) { tip.hidden=true;warm=performance.now() }
+  }
+  function name(i,now) {
+    unname();
+    if(closed||pointer!=null||config.onToggle||frame?.layout.rail.label) return;
+    const show=()=>{
+      const {hit,accessible}=mask.cells[i];
+      tip.textContent=accessible;
+      tip.toggleAttribute("data-instant",now||performance.now()-warm<300);
+      tip.style.insetInlineStart=hit.x+hit.w/2+"px";tip.hidden=false;
+    };
+    if(now||performance.now()-warm<300) show();else waiting=setTimeout(show,500);
+  }
 
   function readLayout() {
     if(closed) return;
@@ -43,7 +72,10 @@ function mountPrism(root,options) {
       for(const [i,b] of buttons.entries()) {
         const {hit,accessible}=mask.cells[i];
         b.setAttribute("aria-label",accessible);
-        b.title=next.layout.rail.label?"":accessible;
+        const {pad}=next.layout.rail;
+        b.style.padding=pad+"px 0";
+        if(!i) b.style.paddingInlineStart=pad+"px";
+        if(i===buttons.length-1) b.style.paddingInlineEnd=pad+"px";
         Object.assign(b.style,{insetInlineStart:hit.x+"px",width:hit.w+"px",height:hit.h+"px"});
       }
     }
@@ -56,7 +88,11 @@ function mountPrism(root,options) {
       const b=document.createElement("button");
       b.className="option";b.type="button";if(!config.onToggle)b.setAttribute("role","radio");
       b.setAttribute("aria-disabled",String(!!item.disabled));
-      b.onclick=config.onToggle|| (e=>{if(e.detail===0&&!item.disabled) navigate("select",i)});
+      b.onpointerenter=e=>{if(e.pointerType==="mouse")name(i,false)};
+      b.onpointerleave=unname;b.onblur=unname;
+      b.onfocus=()=>{if(b.matches(":focus-visible"))name(i,true)};
+      // Keyboard clicks carry no detail. Their changes land at once.
+      b.onclick=config.onToggle?e=>{config.onToggle(e);if(!e.detail){flow(0,true);draw()}}:(e=>{if(e.detail===0&&!item.disabled) navigate("select",i)});
       group.append(b);return b;
     });
     return focused;
@@ -66,13 +102,19 @@ function mountPrism(root,options) {
     const elapsed=last?Math.max(0,now-last):0;
     last=Math.max(last,now);
     frame=model.frame(elapsed*(config.speed?.()??1),reduced.matches);
-    if(config.onToggle)frame.active=!!config.pressed;
+    if(config.onToggle) {
+      const flowing=flow(elapsed*(config.speed?.()??1),reduced.matches);
+      frame.lens.moving||=flowing;frame.active=fill.at>.02;
+      const size=Math.min(1,fill.at);
+      frame.lens.width*=size;frame.lens.height*=.45+.55*size;
+      frame.lens.radius=Math.min(frame.lens.width,frame.lens.height)/2;
+    }
     const current=frame.active?frame.preview:null;
     if(current!==preview) { preview=current;config.onPreview?.(preview) }
     if(closed||group.hidden) { last=0;return }
     for(const [i,b] of buttons.entries()) {
       if(config.onToggle){
-        b.setAttribute("aria-pressed",String(frame.active));
+        b.setAttribute("aria-pressed",String(!!config.pressed));
         continue;
       }
       const checked=frame.active && i===frame.choice;
@@ -116,6 +158,7 @@ function mountPrism(root,options) {
       y:e.clientY-pressRect.top,touch:e.pointerType!=="mouse"};
   }
   listen(group,"pointerdown",e=>{
+    unname();
     if(config.onToggle||e.button!==0) return;
     e.preventDefault();
     if(pointer!=null || !e.isPrimary) {cancel();return}
@@ -178,7 +221,7 @@ function mountPrism(root,options) {
   }
   function close() {
     if(closed) return;
-    closed=true;clearTimeout(sequence);cancelAnimationFrame(request);
+    closed=true;clearTimeout(sequence);clearTimeout(waiting);cancelAnimationFrame(request);
     abort.abort();observer.disconnect();release();
     group.remove();surface.close();model.close();
   }
