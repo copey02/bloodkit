@@ -1,0 +1,304 @@
+namespace chordkit
+
+struct Entry {
+    parent: str
+    name: str
+    image: str
+    size: str
+    tags: u64
+    selected: bool = false
+    folder: bool = false
+    modified: str = "Yesterday"
+}
+
+pub struct Studio {
+    pub overlay: glasscontrols.Frame = glasscontrols.Frame {}
+    pub notice: str = ""
+    pub card: contextmenu.Box = contextmenu.Box {}
+    pub save: bool = false
+    pub query: str = ""
+    pub filename: str = "Coastal Study"
+    entries: Vec<Entry> = Vec.new()
+    path: str = "Projects"
+    history: Vec<str> = Vec.new()
+    cursor: u64 = 0u64
+    preview: u64 = 0u64
+    tags: u64 = 1u64
+    tag_filter: u64 = 0u64
+    format: u64 = 0u64
+    preset: u64 = 0u64
+    menu: bool = false
+    view: u64 = 0u64
+    offset: u64 = 0u64
+    light: bool = false
+    clarity: u64 = 1u64
+    hot: str = ""
+    down: str = ""
+    drag_y: f32 = 0.0
+    dragging: bool = false
+    touch: bool = false
+    cols: u64 = 1u64
+    room: u64 = 1u64
+    pub pitch: f32 = 44.0
+    time: f64 = -1.0
+    busy: bool = false
+    instant: bool = false
+    reduced: bool = false
+    toast: f32 = 0.0
+    pop: Spring = Spring {}
+    targets: Vec<glasscontrols.Target> = Vec.new()
+}
+
+fn location(i: u64) -> str {
+    match i { 0u64 => "Projects", 1u64 => "Pictures", 2u64 => "Downloads", 3u64 => "On My Mac", _ => "Cloud Drive" }
+}
+
+fn tag_name(i: u64) -> str { match i { 0u64 => "Travel", 1u64 => "Work", _ => "Ideas" } }
+
+fn Studio.seed(mut d: Studio) {
+    if d.history.len() > 0u64 { return }
+    d.history.push("Projects")
+    for i in 0u64..16u64 {
+        let (name, image) = match i {
+            0u64 => ("Pacific Drift.slide","Drift"), 1u64 => ("First Light.jpg","Summit"),
+            2u64 => ("Water Lilies.png","Pond"), 3u64 => ("Overlook.slide","Coast"),
+            4u64 => ("Last Lift.jpg","Lift"), 5u64 => ("Twilight Sail.png","BlueHour"),
+            6u64 => ("River Study.jpg","River"), 7u64 => ("Pelagic.slide","Nettle"),
+            8u64 => ("Forest Walk.png","Willow"), 9u64 => ("Contact Sheet.jpg","Trails"),
+            10u64 => ("Winter Field Notes.slide","Summit"), 11u64 => ("Into the Deep.png","Drift"),
+            12u64 => ("Sundown.jpg","Coast"), 13u64 => ("Trail map.jpg","Trails"),
+            14u64 => ("Willows.png","Willow"), _ => ("Portfolio.slide","BlueHour"),
+        }
+        let parent = if i < 12u64 { "Projects" } else { location(i - 11u64) }
+        d.entries.push(Entry { parent, name, image, tags: 1u64 << (i % 3u64), selected: i == 0u64,
+            size: "${1u64 + i % 7u64}.${(i + 3u64) % 10u64} MB", modified: if i < 3u64 { "Today" } else { "Yesterday" } })
+    }
+}
+
+fn Studio.matches(d: Studio) -> Vec<u64> {
+    let out: Vec<u64> = Vec.new()
+    let q = d.query.trim().lower()
+    for n in 0u64..d.entries.len() {
+        let i = d.entries.len() - 1u64 - n
+        if i < 16u64 { i = 15u64 - i }
+        let f = d.entries[i]
+        if f.parent == d.path && (d.tag_filter == 0u64 || (f.tags & d.tag_filter) != 0u64)
+            && f.name.lower().contains(q) { out.push(i) }
+    }
+    out
+}
+
+fn Studio.deselect(mut d: Studio) {
+    for i in 0u64..d.entries.len() { d.entries[i].selected = false }
+}
+
+fn Studio.clear(mut d: Studio) { d.deselect(); d.offset = 0u64 }
+
+/// Move the selection with the arrow keys and keep it in view.
+fn Studio.roam(mut d: Studio, k: str) {
+    d.seed()
+    let back = k == "up" || k == "left"
+    if d.menu {
+        let at = if back { 0u64 } else { 4u64 }
+        for i in 0u64..5u64 { if d.hot == location(i) { at = i } }
+        d.hot = location(if back { (at + 4u64) % 5u64 } else { (at + 1u64) % 5u64 })
+        return
+    }
+    let items = d.matches()
+    if items.len() == 0u64 { return }
+    let grid = d.view == 1u64
+    if !grid && (k == "left" || k == "right") { return }
+    let by = if grid && (k == "up" || k == "down") { d.cols } else { 1u64 }
+    let at = items.len()
+    for n in 0u64..items.len() { if d.entries[items[n]].selected && (at == items.len() || items[n] == d.preview) { at = n } }
+    let next = if at == items.len() { 0u64 } else if back { if at >= by { at - by } else { at } }
+        else { if at + by < items.len() { at + by } else { at } }
+    let i = items[next]
+    d.deselect()
+    d.entries[i].selected = true
+    d.preview = i
+    if d.save && !d.entries[i].folder { d.filename = d.entries[i].name.clone(); d.tags = d.entries[i].tags }
+    let row = next / d.cols
+    let top = d.offset / d.cols
+    if row < top { d.offset = row * d.cols }
+    if row >= top + d.room { d.offset = (row + 1u64 - d.room) * d.cols }
+}
+
+fn Studio.visit(mut d: Studio, path: str) {
+    d.path = path.clone(); d.query = ""; d.tag_filter = 0u64; d.clear()
+}
+
+fn Studio.go(mut d: Studio, path: str) {
+    if d.path != path {
+        while d.history.len() > d.cursor + 1u64 { let _ = d.history.pop() ?? "" }
+        d.history.push(path.clone()); d.cursor += 1u64
+    }
+    d.visit(path)
+}
+
+fn Studio.estimate(d: Studio) -> str {
+    let mb = match d.format { 0u64 => 12u64, 1u64 => 8u64, _ => 3u64 }
+    "${mb / (d.preset + 1u64)} MB"
+}
+
+fn Studio.commit(mut d: Studio) {
+    d.seed()
+    if !d.save {
+        let count = 0u64
+        for f in d.entries.view_of() { if f.selected { count += 1u64 } }
+        if count == 1u64 && d.entries[d.preview].selected && d.entries[d.preview].folder {
+            d.press("row${d.preview}")
+            return
+        }
+        d.notice = if count == 0u64 { "Select a file" } else if count == 1u64 { "Opened 1 file" } else { "Opened ${count} files" }
+        return
+    }
+    let stem = d.filename.trim().clone()
+    let lower = stem.lower()
+    if lower.ends_with(".slide") { stem = stem[0u64..stem.len() - 6u64].clone() }
+    else if lower.ends_with(".png") || lower.ends_with(".jpg") { stem = stem[0u64..stem.len() - 4u64].clone() }
+    if stem.trim() == "" || stem.contains("/") { d.notice = "Choose a valid filename"; return }
+    let ext = match d.format { 0u64 => ".slide", 1u64 => ".png", _ => ".jpg" }
+    let name = "${stem}${ext}"
+    for f in d.entries.view_of() {
+        if f.parent == d.path && f.name.lower() == name.lower() { d.notice = "Name already in use"; return }
+    }
+    d.clear(); d.query = ""; d.tag_filter = 0u64
+    let image = d.entries[d.preview].image.clone()
+    d.preview = d.entries.len()
+    d.entries.push(Entry { name: name.clone(), parent: d.path.clone(), image, size: d.estimate(),
+        selected: true, tags: d.tags, modified: "Now" })
+    d.notice = "Saved ${name} in memory"
+}
+
+fn Studio.press(mut d: Studio, id: str) {
+    d.seed()
+    d.notice = ""; d.toast = 0.0
+    if id == "escape" {
+        if d.menu { d.menu = false } else { d.press("cancel") }
+        return
+    }
+    if id == "path" { d.menu = !d.menu; return }
+    d.menu = false
+    match id {
+        "mode" => { d.save = !d.save; d.query = ""; d.offset = 0u64 },
+        "theme" => d.light = !d.light,
+        "clarity" => d.clarity = (d.clarity + 1u64) % 3u64,
+        "view" => { d.view = (d.view + 1u64) % 3u64; d.offset = 0u64 },
+        "format" => d.format = (d.format + 1u64) % 3u64,
+        "preset" => d.preset = (d.preset + 1u64) % 3u64,
+        "accept" => d.commit(),
+        "cancel" => {
+            d.clear(); d.query = ""; d.filename = "Coastal Study"; d.tags = 1u64
+            d.format = 0u64; d.preset = 0u64; d.tag_filter = 0u64; d.notice = "Cancelled"
+        },
+        "new" => {
+            let name = "New Folder ${d.entries.len() - 15u64}"
+            d.entries.push(Entry { parent: d.path.clone(), name: name.clone(), image: "", folder: true, size: "—", tags: 0u64, modified: "Now" })
+            d.go("${d.path}/${name}")
+            d.notice = "Created ${name}"
+        },
+        "back" | "forward" => {
+            if id == "back" && d.cursor > 0u64 { d.cursor -= 1u64 }
+            if id == "forward" && d.cursor + 1u64 < d.history.len() { d.cursor += 1u64 }
+            let dest = d.history[d.cursor].clone()
+            d.visit(dest)
+        },
+        "next" | "down" => d.offset += d.cols,
+        "prev" | "up" => d.offset -= std.num.min(d.offset,d.cols),
+        _ => {
+            for i in 0u64..5u64 {
+                if id == location(i) { d.go(id); return }
+                if id == "tag${i}" { d.tags = d.tags ^ (1u64 << i); return }
+                if id == "filter${i}" {
+                    let mask = 1u64 << i
+                    d.tag_filter = if d.tag_filter == mask { 0u64 } else { mask }
+                    d.clear(); return
+                }
+            }
+            for i in 0u64..d.entries.len() {
+                if id == "row${i}" {
+                    let f = d.entries[i]
+                    if f.folder { d.go("${d.path}/${f.name}"); return }
+                    d.preview = i
+                    if d.save {
+                        let filename = f.name.clone()
+                        let tags = f.tags
+                        d.clear(); d.filename = filename; d.tags = tags
+                    }
+                    d.entries[i].selected = !d.entries[i].selected
+                    if !d.entries[i].selected {
+                        for j in 0u64..d.entries.len() { if d.entries[j].selected { d.preview = j; break } }
+                    }
+                    return
+                }
+            }
+        },
+    }
+}
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Studio.push(mut d: Studio, id: str) {
+    d.down = id.clone()
+    if id != "" { d.hot = id.clone() }
+}
+
+/// Keyboard changes land at once.
+pub fn Studio.strike(mut d: Studio, id: str) { d.press(id); d.instant = true }
+
+/// Set up a named state for captures, such as `save-light` or `grid`.
+pub fn Studio.scene(mut d: Studio, name: str) {
+    d.save = name.contains("save")
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    d.view = if name.contains("grid") { 1u64 } else { 0u64 }
+    if name.contains("menu") { d.press("path") }
+}
+
+pub fn Studio.handle(mut d: Studio, e: Event) {
+    match e {
+        .Activate(id) => d.press(id),
+        .Focus(id) => d.hot = id.clone(),
+        .Filter(q) => { d.query = q.clone(); d.clear() },
+        .Type(text) => d.filename = text.clone(),
+        .Key(k) => match k {
+            "escape" => d.strike(k),
+            "enter" => if !d.menu { d.strike("accept") } else if d.hot != "" { let id = d.hot.clone(); d.strike(id) },
+            "up" | "down" | "left" | "right" => d.roam(k),
+            _ => {},
+        },
+        .Scroll(next) => d.press(if next { "next" } else { "prev" }),
+        .Pointer(phase, p) => {
+            let id = ""
+            for t in d.targets.view_of() { if !t.disabled && t.box.contains(p) { id = t.id.clone(); break } }
+            match phase {
+                .Down | .Hold => { d.push(id); d.drag_y = p.y; d.dragging = false },
+                .Move => {
+                    // Each row of travel scrolls one row, so the list keeps up with the finger.
+                    while d.down.starts_with("row") && std.f32.abs(p.y - d.drag_y) >= d.pitch {
+                        let up = p.y < d.drag_y
+                        d.press(if up { "next" } else { "prev" })
+                        d.drag_y += if up { -d.pitch } else { d.pitch }
+                        d.dragging = true
+                    }
+                    // Sliding off lets go of the press, and sliding back takes it again.
+                    if d.down != "" { d.hot = if id == d.down && !d.dragging { id.clone() } else { "" } }
+                },
+                .Hover => d.hot = id.clone(),
+                .Up => { if !d.dragging && d.down == id && (id != "" || d.menu) { d.press(id) }
+                    d.down = ""
+                    if d.touch { d.hot = "" }
+                },
+                .Cancel => d.down = "",
+                _ => {},
+            }
+        },
+        .Cancel | .Suspend => { d.down = ""; d.hot = ""; d.menu = false; d.time = -1.0 },
+    }
+}
+
+pub fn Studio.description(d: Studio) -> str { "Scribe file panel, ${d.path}" }
+pub fn Studio.style(d: Studio) -> glasscontrols.Style {
+    glasscontrols.Style { light: d.light, blur: if d.clarity == 0u64 { 1.6 } else { 5.0 },
+        tint: match d.clarity { 0u64 => 0.14, 1u64 => 0.32, _ => 0.8 } }
+}
