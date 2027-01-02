@@ -53,6 +53,10 @@ def native():
     for src in (BASE, HERE):
         shutil.copytree(src / "apple", a.SRC, dirs_exist_ok=True)
     a.stage(packages, "apple", c.ART)
+    # The shader draws the photograph without its material. Describe Summit as the
+    # dark picture it is, so the audit weighs white text over it in Light too.
+    replace(a.NATIVE / "vendor/bloodkit/src/panel_surface.blood",
+        "area, glass.plate, photo", "area, (glasscontrols.Style {}).finish(opaque).plate, photo")
     digits.native(a.NATIVE / "vendor/bloodkit/shaders/liquid_glass.metal", replace)
     subprocess.run(["./bin/bk", "shaders"], cwd=a.NATIVE, check=True)
     replace(a.NATIVE / "bk.json", '"Chord"', '"Horizon"')

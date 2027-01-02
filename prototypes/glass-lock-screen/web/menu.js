@@ -11,15 +11,16 @@ function mountChord(host,{images,renderer,fold}={}){
     envelope:"M2 5H22V19H2ZM2 6L12 14L22 6",
     lock:"M5 10H19V21H5ZM8 10V7A4 4 0 1 1 16 7V10",
     "lock.open":"M5 10H19V21H5ZM8 10V7A4 4 0 1 1 16 7",
-    "pause.fill":"M7 5H10V19H7ZM14 5H17V19H14Z",
-    "play.fill":"M6 4L20 12L6 20Z",
+    // Nested outlines, so stroked symbols read as solid.
+    "pause.fill":"M7 5H10V19H7ZM8.5 6V18M14 5H17V19H14ZM15.5 6V18",
+    "play.fill":"M6 4L20 12L6 20ZM7.5 7L16 12L7.5 17ZM9 10L12.5 12L9 14Z",
     "music.note":"M9 18V6L20 3V15M9 9L20 6M9 18A3 3 0 1 1 3 18A3 3 0 1 1 9 18M20 15A3 3 0 1 1 14 15A3 3 0 1 1 20 15",
     photo:"M3 5H21V19H3ZM3 16L9 10L14 15L17 12L21 16M17 8A1 1 0 1 1 15 8A1 1 0 1 1 17 8"
   });
   function place(node,b){
     Object.assign(node.style,{left:b.x+"px",top:b.y+"px",width:b.w+"px",height:b.h+"px"});
   }
-  let ready=false,closed=false,raf=0,frame;
+  let ready=false,closed=false,raf=0,frame,hot="",over="",keyed="",held=false;
   const surface=controlSurface(root,schedule,name=>root.dataset.renderer=name,renderer!=="canvas");
   const contrast=matchMedia("(prefers-contrast:more), (prefers-reduced-transparency:reduce)");
   function schedule(){if(!closed&&!raf)raf=requestAnimationFrame(()=>{raf=0;paint()})}
@@ -29,10 +30,10 @@ function mountChord(host,{images,renderer,fold}={}){
     const hinge=fold==="book"?{x:width/2-12,y:0,w:24,h:height}:
       fold==="tabletop"?{x:0,y:height/2-12,w:width,h:24}:null;
     seam.hidden=!hinge;if(hinge)place(seam,hinge);
-    const view={width,height,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:photo}};
+    const view={width,height,touch:!!hinge||matchMedia("(pointer: coarse)").matches,reduced:matchMedia("(prefers-reduced-motion:reduce)").matches,hinge:hinge||{},opaque:contrast.matches,crop:{x:0,y:0,width,height,image:photo}};
     const result=core.step(view,kind,text);
     const {frame:f,finish,notice}=result;
-    frame=f;if(f.moving)schedule();
+    frame=f;hot=result.hot;if(f.moving)schedule();
     root.setAttribute("aria-label",result.description);
     const scale=Math.min(3,devicePixelRatio);
     root.dataset.light=finish.style.light;
@@ -45,9 +46,11 @@ function mountChord(host,{images,renderer,fold}={}){
       let node=buttons.get(t.id);
       if(!node){
         node=document.createElement("button");node.type="button";node.dataset.id=t.id;
-        node.onclick=()=>paint(2,t.id);
-        node.onpointerenter=node.onfocus=()=>paint(1,t.id);
-        node.onpointerleave=node.onblur=()=>{if(node.isConnected)paint(1,"")};
+        // Keyboard clicks carry no detail, and their changes land at once.
+        node.onclick=e=>paint(e.detail?2:8,t.id);
+        node.onfocus=()=>{if(node.matches(":focus-visible")){keyed=t.id;if(hot!==t.id)paint(1,t.id)}};
+        // A press blurs the last control; only a keyboard highlight leaves with it.
+        node.onblur=()=>{if(keyed===t.id){keyed="";if(node.isConnected&&hot===t.id)paint(1,"")}};
         controls.append(node);buttons.set(t.id,node);
       }
       node.setAttribute("aria-label",t.label);node.disabled=t.disabled;
@@ -57,7 +60,27 @@ function mountChord(host,{images,renderer,fold}={}){
     if(previous&&!previous.isConnected)(buttons.get("key1")||buttons.get("unlock")||buttons.get("lock"))?.focus({preventScroll:true});
     if(live.textContent!==notice)live.textContent=notice;
   }
-  root.onkeydown=e=>{if(e.key==="Escape")paint(2,"escape")};
+  root.addEventListener("pointerdown",e=>{
+    held=!!e.target.dataset.id;
+    if(held&&!e.button)paint(7,e.target.dataset.id);
+  });
+  // Hover follows a mouse that moved, so a control gliding under a still pointer lights nothing.
+  root.addEventListener("pointermove",e=>{
+    if(e.pointerType==="touch")return;
+    const next=e.target.dataset.id||"";
+    if(next!==over||(next&&next!==hot&&!e.buttons)){over=next;paint(6,next)}
+  });
+  root.onpointerleave=e=>{if(e.pointerType!=="touch"){over="";paint(6,"")}};
+  for(const name of ["pointerup","pointercancel"])root.addEventListener(name,e=>{
+    paint(7,"");if(e.pointerType==="touch")paint(6,"");
+  });
+  root.onkeydown=e=>{
+    if(e.key==="Escape")paint(8,"escape");
+    if(!e.metaKey&&!e.ctrlKey&&buttons.has("key"+e.key)){paint(8,"key"+e.key);return}
+    const arrow={ArrowUp:"up",ArrowDown:"down",ArrowLeft:"left",ArrowRight:"right"}[e.key];
+    if(!arrow)return;
+    e.preventDefault();paint(5,arrow);buttons.get(hot)?.focus({preventScroll:true});
+  };
   const observer=new ResizeObserver(schedule);observer.observe(host);
   contrast.addEventListener("change",schedule);
   photo.onload=()=>{if(!closed)surface.image(photo,()=>{ready=true;paint()})};

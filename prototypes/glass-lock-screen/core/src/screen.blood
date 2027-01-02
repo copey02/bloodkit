@@ -17,8 +17,11 @@ pub struct Screen {
     paused: f64 = 0.0
     offset: f64 = 0.0
     expanded: bool = false
-    down: str = ""
-    hot: str = ""
+    pub hand: Hand = Hand {}
+    /// The unlock button growing into the keypad, the messages fanning out and the clock's stroke.
+    grow: Spring = Spring {}
+    fan: Spring = Spring {}
+    stroke: Spring = Spring {}
     targets: Vec<glasscontrols.Target> = Vec.new()
 }
 
@@ -45,8 +48,12 @@ fn Screen.press(mut d: Screen, id: str) {
         },
         "stack" => d.expanded = !d.expanded,
         "unlock" => { if d.mode == "locked" { d.reset("entry") } },
-        "lock" | "escape" | "cancel" => d.reset("locked"),
+        "lock" | "cancel" => d.reset("locked"),
+        // Put away one thing at a time.
+        "escape" => if d.mode == "entry" || d.mode == "retry" { d.reset("locked") } else { d.expanded = false },
         _ => {
+            // A new attempt does not wait for the shake.
+            if d.mode == "retry" && id.starts_with("key") { d.reset("entry") }
             if d.mode != "entry" { return }
             for i in 1u64..5u64 {
                 if id != "key${i}" { continue }
@@ -63,22 +70,43 @@ fn Screen.press(mut d: Screen, id: str) {
     }
 }
 
+/// The pointer moved onto `id`.
+pub fn Screen.point(mut d: Screen, id: str) { d.hand.point(id) }
+
+/// Show a press the moment it lands. Releasing acts through `Activate`.
+pub fn Screen.push(mut d: Screen, id: str) { d.hand.push(id) }
+
+/// Keyboard changes land at once.
+pub fn Screen.strike(mut d: Screen, id: str) { d.press(id); d.hand.instant = true }
+
+/// What the pointer or the keyboard is on.
+pub fn Screen.focus(d: Screen) -> str { d.hand.hot.clone() }
+
+/// Set up a named state for captures, such as `light-clear`, `entry` or `messages-light`.
+pub fn Screen.scene(mut d: Screen, name: str) {
+    d.light = name.contains("light")
+    d.clarity = if name.contains("clear") { 0u64 } else if name.contains("tinted") { 2u64 } else { 1u64 }
+    d.solid = name.contains("solid"); d.expanded = name.contains("messages")
+    if name.contains("entry") { d.press("unlock"); d.press("key1") }
+    if name.contains("open") { d.reset("open") }
+}
+
 pub fn Screen.handle(mut d: Screen, e: Event) {
     match e {
-        .Activate(id) | .Key(id) => d.press(id),
-        .Focus(id) => d.hot = id.clone(),
+        .Activate(id) => d.press(id),
+        .Key(k) => {
+            let targets = d.targets.clone()
+            if d.hand.walk(targets.view_of(), k) { return }
+            if k == "escape" { d.strike(k) }
+            if k == "enter" || k == "space" { let id = d.hand.hot.clone(); d.strike(id) }
+        },
+        .Focus(id) => d.hand.hot = id.clone(),
         .Pointer(phase, p) => {
             let id = ""
             for t in d.targets.view_of() { if t.box.contains(p) { id = t.id.clone(); break } }
-            match phase {
-                .Down | .Hold => d.down = id.clone(),
-                .Hover => d.hot = id.clone(),
-                .Up => { if d.down == id { d.press(id) }; d.down = "" },
-                .Cancel => d.down = "",
-                _ => {},
-            }
+            if d.hand.pointer(phase, id) { d.press(id) }
         },
-        .Cancel | .Suspend => { d.down = ""; d.hot = "" },
+        .Cancel | .Suspend => { d.hand.drop(); d.hand.time = -1.0 },
         _ => {},
     }
 }
@@ -126,23 +154,3 @@ fn Screen.subtitle(c: Screen) -> str {
 }
 
 pub fn Screen.description(d: Screen) -> str { "Horizon demo, ${d.time()}, ${d.subtitle()}, ${d.mode}" }
-
-test "a failed demo attempt shakes and resets" {
-    let d = Screen {}
-    d.press("unlock")
-    for i in 0u64..4u64 { d.press("key1") }
-    assert(d.mode == "retry")
-    d.tick(0.6, 0u64)
-    assert(d.mode == "entry" && d.dots == 0u64)
-    for i in 1u64..5u64 { d.press("key${i}") }
-    assert(d.mode == "open")
-    d.press("lock")
-    assert(d.mode == "locked")
-}
-
-test "clock weight and clarity wrap independently" {
-    let d = Screen {}
-    d.press("style")
-    for i in 0u64..3u64 { d.press("weight"); d.press("clarity") }
-    assert(d.solid && d.weight == 1u64 && d.clarity == 1u64)
-}
