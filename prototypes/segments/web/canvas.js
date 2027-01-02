@@ -31,12 +31,14 @@ function canvasGlass(canvas) {
         const u=Math.floor((2*margin+f.cx+x-(nx*bend+x*zoom)*f.style.refraction)*scale);
         const v=Math.floor((2*margin+f.cy+y-(ny*bend+y*zoom)*f.style.refraction)*scale);
         const src=(Math.max(0,Math.min(clear.height-1,v))*clear.width+Math.max(0,Math.min(clear.width-1,u)))*4;
-        const milk=opaque?1:.52+f.style.tint*.42-rim*.39-f.lift*.14;
+        const milk=opaque?1:.45+f.style.tint*.42-f.lift*.14;
         const spec=Math.abs(nx*.55+ny*.84);
-        const glint=opaque?0:rim*rim*(.07+.13*spec*spec*spec);
-        const bevel=1-Math.exp(-Math.abs(depth-1.55)*.9)*.105;
+        const edge=Math.max(0,Math.min(1,.5+(d+Math.max(.55,.9/scale))*scale));
+        const glint=opaque?0:edge*(.16+.48*spec*spec*spec);
+        const phase=(x*.06711056+y*.00583715)*scale,wave=52.9829189*(phase-Math.floor(phase));
+        const noise=opaque?0:wave-Math.floor(wave)-.5;
         for(let c=0;c<3;c++){
-          dst[at+c]=(pixels[src+c]*(1-milk)+face[c]*milk)*bevel*(1-glint)+255*glint;
+          dst[at+c]=(pixels[src+c]*(1-milk)+face[c]*milk)*(1-glint)+255*glint+noise;
         }
         dst[at+3]=alpha*255;
       }
@@ -93,6 +95,6 @@ function canvasGlass(canvas) {
     ctx.fillStyle="#172636";ctx.fill();
     ctx.restore();
     lens(f,scale,dark,opaque);
-    outline(x,y,w,h,r,scale,dark);
+    if(opaque)outline(x,y,w,h,r,scale,dark);
   };
 }

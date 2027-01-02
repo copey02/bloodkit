@@ -43,12 +43,11 @@ def b64(file):
 
 
 VANTAGE = HERE.parent / "sidebar-inspector"
-panel_optics = runpy.run_path(str(VANTAGE / "build.py"))["panel_optics"]
 
 
 def renderer():
     swap = CLEAR["swap"]
-    optics = panel_optics((RELAY / "glass/optics.wgsl").read_text())
+    optics = (RELAY / "glass/optics.wgsl").read_text()
     shader = (RELAY / "web/glass.wgsl").read_text()
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
@@ -61,7 +60,7 @@ def renderer():
 }
 
 """ + gpu[gpu.index("// Share a device"):]
-    cpu = panel_optics((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     return "const shader=" + json.dumps(optics + shader) + ";\n" + gpu + cpu
 
 
@@ -105,7 +104,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, panel_optics)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":

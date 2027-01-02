@@ -71,15 +71,8 @@ def spectrum(metal=False):
     return code.replace("f32", "float").replace("let ", "auto ").replace("var ", "auto ")
 
 
-def optics(metal=False):
-    # Use Beacon's shoulder so the photo remains legible under a tall panel.
-    return GLASS["swap"](GLASS["optics"](metal), "0.414/max(0.001,rms)",
-                         "0.445/sqrt(0.198025+rms*rms)")
-
-
 def renderer():
-    code = GLASS["swap"](GLASS["renderer"](), ".414/Math.max(.001,rms)",
-                         ".445/Math.sqrt(.198025+rms*rms)")
+    code = GLASS["renderer"]()
     return GLASS["swap"](code, "    async upload(image) {",
                          "    spectrum: await irisPipeline(device,format),\n    async upload(image) {")
 
@@ -94,7 +87,7 @@ def bundle():
     css = (src / "picker.css").read_text()
     code = renderer() + "\n".join(path.read_text() for path in scripts)
     wasm = b64encode((OUT / "iris.wasm").read_bytes()).decode("ascii")
-    shaders = f"const spectrumShader = `{spectrum()}`;\nconst shader = `{optics()}`;\n"
+    shaders = f"const spectrumShader = `{spectrum()}`;\nconst shader = `{GLASS['optics']()}`;\n"
     module = f'const bytes = Uint8Array.from(atob("{wasm}"),c=>c.charCodeAt(0));\n' + shaders + code
     (OUT / "Iris.mjs").write_text(module + "\nexport const createIris = irisEngine(bytes);\n"
                                  "export {mountIris, webGPU as createGlassRenderer};\n")
@@ -262,7 +255,7 @@ def apple():
 
     # Metal samples the native scene using the same edge profile as WebGPU.
     shader = kit / "shaders/liquid_glass.metal"
-    lens = optics(metal=True) + spectrum(metal=True) + (src / "spectrum.metal").read_text()
+    lens = GLASS["optics"](metal=True) + spectrum(metal=True) + (src / "spectrum.metal").read_text()
     replace(shader, "fragment float4 uiSurfaceFragment(", lens + "\nfragment float4 uiSurfaceFragment(")
     # Analytic ramps and chips don't sample the backdrop. Keep HSV uniforms
     # out of the glass tint path, including its estimated contrast calculation.

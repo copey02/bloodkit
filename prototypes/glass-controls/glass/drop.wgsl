@@ -44,7 +44,9 @@ fn glintOffset(p:vec2f, q:vec3f, body:vec4f, strength:f32) -> vec2f {
 
 fn glintDrop(p:vec2f, q:vec3f, shift:vec2f, backdrop:vec3f, rail:vec4f, drop:vec4f, accent:vec3f, lift:f32, px:f32, solid:f32) -> vec4f {
   let under = glintTrack(p,rail,drop,accent,px,solid);
-  let shadow = 0.36*exp(-max(0.0,q.x-q.z*(2.5+lift))*0.39)*(1.0-smoothstep(10.0,17.0,q.x));
+  let noise = lensNoise(p/px);
+  let shade = 0.36*exp(-max(0.0,q.x-q.z*(2.5+lift))*0.39)*(1.0-smoothstep(10.0,17.0,q.x));
+  let shadow = shade+noise*saturate(shade*255.0);
   let dim = vec4f(under.rgb*under.a*(1.0-shadow),under.a+shadow*(1.0-under.a));
   let coverage = saturate(0.5-q.x/px);
   if (coverage<=0.0) { return dim; }
@@ -56,14 +58,11 @@ fn glintDrop(p:vec2f, q:vec3f, shift:vec2f, backdrop:vec3f, rail:vec4f, drop:vec
   let light = dot(n,normalize(vec2f(-0.56+lift*0.30,-0.87)));
   let key = pow(max(0.0,light),4.0);
   let bounce = pow(max(0.0,-light),6.0);
-  let edge = saturate(0.5+(max(0.88,px)-d)/px);
-  let lip = exp(-abs(d-1.9)*1.72);
-  let arc = exp(-abs(d-3.4-lift)*1.03);
-  let glow = 0.072+0.08*drop.w+0.045*lift+0.11*max(0.0,-n.y)*exp(-d*0.25);
+  let edge = saturate(0.5+(max(0.70,0.8*px)-d)/px);
+  let glow = 0.072+0.08*drop.w+0.045*lift;
   base = mix(base,vec3f(0.92,0.98,1.0),glow);
-  base = base*(1.0-lip*0.29);
-  let shine = edge*(0.45+0.63*key+0.47*bounce)+arc*(0.07+0.51*key+0.52*bounce);
-  base = mix(base,vec3f(1.0),saturate(shine));
+  let shine = edge*(0.27+0.61*key+0.45*bounce);
+  base = saturate(mix(base,vec3f(1.0),shine)+noise);
   if (solid>0.5) { base = mix(vec3f(0.04),vec3f(1.0),saturate(0.5+(d-1.6)/px)); }
   return mix(dim,vec4f(base,1.0),coverage);
 }

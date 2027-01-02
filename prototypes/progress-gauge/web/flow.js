@@ -11,8 +11,8 @@ function softwareFlow(surface,p,view,sample,scale,solid){
   const bevel=Math.max(.2,Math.min(13,width*.49));
   const step=kind===2?hw-width-16:0;
   function readout(at,radius){
-    const peak=Math.max(114.75,out[at],out[at+1],out[at+2]);
-    const gain=1-(1-114.75/peak)*(1-ease((radius-.50)/.41));
+    const v=Math.max(out[at],out[at+1],out[at+2])/114.75;
+    const gain=1-(1-1/Math.sqrt(Math.sqrt(1+v*v*v*v)))*(1-ease((radius-.50)/.41));
     for(let n=0;n<3;n++)out[at+n]*=gain;
   }
   out.fill(0);
@@ -68,7 +68,9 @@ function softwareFlow(surface,p,view,sample,scale,solid){
         out[offset+3]=a*255;continue;
       }
       const fall=(1-ease((sd-10)/6))*(1-a),haloA=glow*fill*.19*Math.exp(-Math.max(0,sd)*.33);
-      const shadow=.32*Math.exp(-Math.max(0,sd-2.3*ny)*.42);
+      const noise=lensNoise(x*scale,y*scale);
+      const shade=.32*Math.exp(-Math.max(0,sd-2.3*ny)*.42);
+      const shadow=shade+noise*unit(shade*255);
       const alpha=a+(haloA+shadow)*fall;
       if(alpha<.001)continue;
       out[offset+3]=alpha*255;
@@ -85,12 +87,10 @@ function softwareFlow(surface,p,view,sample,scale,solid){
       const u=left+(p.x+flip*(x-p.strength*(nx*wall+tx*cap+x*zoom)))*dx;
       const v=top+(p.y+y-p.strength*(ny*wall+ty*cap+y*zoom))*dy;
       const key=unit(.5-nx*.30-ny*.40),light=key**5+.79*(1-key)**7;
-      const depth=Math.max(0,-sd),edge=unit(.5+(sd+Math.min(1.15,.15*width))*scale);
-      const lip=Math.exp(-Math.abs(depth-Math.min(2.25,width*.23))*1.35);
-      const spec=Math.exp(-Math.abs(depth-Math.min(3.6,width*.32))*1.1);
+      const edge=unit(.5+(sd+Math.min(1.15,.15*width))*scale);
       const seam=Math.exp(-Math.abs(level)*1.2),halo=Math.exp(-Math.abs(level)*.24);
       const w=unit(Math.abs(cross)),inner=1-w*w;
-      const shine=unit(edge*(.28+.80*light)+spec*light*.63+seam*.59+.11*fill*inner*key);
+      const shine=unit(edge*(.24+.62*light)+seam*.59+.11*fill*inner*key);
       const crescent=kind===3?Math.exp(-Math.abs(w-.935)*45)*key**14*.39:0;
       const swell=kind===3?Math.exp(-Math.abs(level+hw*.039)*.54):0;
       for(let ch=0;ch<3;ch++){
@@ -102,9 +102,9 @@ function softwareFlow(surface,p,view,sample,scale,solid){
           const cold=raw*.49+(ch===0?.04:ch===1?.075:.12);
           color=cold+(beam*(.48+.28*w)+raw*.21-cold)*fill+t*(.16*swell+.24*halo);
         }
-        color=color*(1-.33*lip)+t*(glow*(.35*halo+.18*inner*fill)+.17*pulse);
+        color+=t*(glow*(.35*halo+.18*inner*fill)+.17*pulse);
         color+=((ch===0?.97:ch===1?.995:1)-color)*shine;
-        out[offset+ch]=(unit(color+crescent)*a+t*haloA*fall)/alpha*255;
+        out[offset+ch]=(unit(color+crescent+noise)*a+t*haloA*fall)/alpha*255;
       }
       if(kind===3&&w<.91)readout(offset,w);
     }

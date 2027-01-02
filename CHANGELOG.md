@@ -120,6 +120,7 @@ List only what is merged on main. Take the entry from the pull request's title.
 
 ### Fixed
 
+- 2027-01-01: Remove cloudy stripes and doubled edges from Liquid Glass on Mac, iOS and the web previews.
 - 2026-12-29: Keep an app alive when its Mac window gets narrow with a sidebar and an inspector open. The two kept moving each
   other until AppKit ended the app.
 - 2026-12-29: Show one title in a Mac sheet, and let a popover follow the view it points at.

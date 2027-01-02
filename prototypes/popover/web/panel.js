@@ -37,7 +37,8 @@ function mountPanel(stage,card,model,host) {
       ink=!!glass[3];
       card.toggleAttribute("data-dark-ink",ink);
       card.toggleAttribute("data-opaque",opaque);
-      Object.assign(card.style,{width:r.w+"px",height:r.h+"px",borderRadius:f.radius+"px",
+      // Both layers use physical coordinates. An auto inset starts at the right in RTL.
+      Object.assign(card.style,{left:"0",top:"0",width:r.w+"px",height:r.h+"px",borderRadius:f.radius+"px",
         transform:"translate3d("+r.x+"px,"+r.y+"px,0)",opacity:f.opacity});
       const gpu=host.renderer();
       const canvas=layers[+!!gpu];

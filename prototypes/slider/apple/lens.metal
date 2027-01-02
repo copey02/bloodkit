@@ -46,6 +46,8 @@ static float4 sliderLens(UIVertexOut in, texture2d<float> pyramid, float2 p, flo
     float sd = sliderSurface(xy - float2(0.0, 1.5 + 1.9 * lift), lens.yz).x;
     float shadow = exp(-max(0.0, sd) * 0.36) * (0.25 + 0.11 * lift);
     shadow *= 1.0 - smoothstep(26.0, 31.0, abs(p.y));
+    float noise = (interleavedGradientNoise(xy * scale) - 0.5) / 255.0;
+    shadow += noise * saturate(shadow * 255.0);
     float4 base = mix(below, float4(0.02, 0.05, 0.12, 1.0), shadow);
     float alpha = saturate(0.5 - q.x * scale);
     if (alpha <= 0.0) return base;
@@ -58,19 +60,18 @@ static float4 sliderLens(UIVertexOut in, texture2d<float> pyramid, float2 p, flo
         float rim = 1.0 - smoothstep(0.0, min(lens.y, lens.z) * 0.35, depth);
         float2 bend = (q.yz * rim * (4.8 + 2.7 * lift) + xy * (0.15 + 0.09 * lift)) * in.params4.y;
         float2 uv = in.sampleUV - bend * float2(in.params1.y, 1.0) * scale * in.invRes;
-        float sigma = max(0.45, in.params2.y * (0.49 - 0.27 * rim));
+        float sigma = max(0.45, in.params2.y * 0.37);
         float3 glass = frostedBackdrop(pyramid, uv, float2(0.0005), max(in.uvScale - 0.0005, float2(0.002)),
                                       in.invRes, sigma * scale, 1.0, in.borderColor.rgb);
         float4 detail = sliderTrack(in, p - bend);
         glass = mix(glass, glass * (1.0 - detail.a) + detail.rgb, 0.72);
-        float milk = clamp(0.50 + 0.48 * in.fillColor.a - 0.31 * rim - 0.29 * lift, 0.06, 0.99);
+        float milk = clamp(0.43 + 0.48 * in.fillColor.a - 0.25 * lift, 0.06, 0.99);
         float lights = powr(abs(dot(q.yz, normalize(float2(0.48, 0.88)))), 3.0);
         float edge = saturate(0.5 + (q.x + max(0.65, 1.0 / scale)) * scale);
-        float shine = edge * (0.32 + 0.66 * lights) + rim * rim * 0.23 * lights;
-        float bevel = exp(-abs(depth - 1.45) * 1.15) * 0.14;
+        float shine = edge * (0.22 + 0.55 * lights);
         float3 face = mix(float3(1.0), float3(0.61, 0.68, 0.75), dark);
-        color = mix(glass, face, milk) * (1.0 - bevel) + 0.05 * (1.0 - rim);
-        color = mix(color, float3(1.0), saturate(shine));
+        color = mix(glass, face, milk);
+        color = mix(color, float3(1.0), saturate(shine)) + noise;
     }
     if (in.params2.w > 0.0) {
         float needle = saturate(0.5 - max(abs(xy.x) - 1.0, abs(xy.y) - lens.z * 0.27) * scale);

@@ -1,31 +1,38 @@
-// The scene and its prefiltered pyramid are already bound by BloodKit.
-// Level zero of the pyramid has a ~1.7 px footprint, so fade back to the
-// original scene at the bevel and whenever the requested blur is smaller.
+// The pyramid starts at quarter resolution. Crossfade from the actual
+// scene below its first footprint. Between the first two scales, four
+// offset taps soften the block edges that survive trilinear filtering.
+static float3 lensSample(UIVertexOut in, texture2d<float> scene, texture2d<float> pyramid,
+                         float2 uv, float sigma, float lod, float2 delta) {
+    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
+    float2 lo = in.invRes * 0.5, hi = max(lo, in.uvScale - lo);
+    float4 value;
+    if (delta.x > 0.0) {
+        float2 other = float2(delta.x, -delta.y);
+        value = 0.25 * (pyramid.sample(s, clamp(uv + delta, lo, hi), level(lod))
+                      + pyramid.sample(s, clamp(uv - delta, lo, hi), level(lod))
+                      + pyramid.sample(s, clamp(uv + other, lo, hi), level(lod))
+                      + pyramid.sample(s, clamp(uv - other, lo, hi), level(lod)));
+    } else {
+        uv = clamp(uv, lo, hi);
+        value = pyramid.sample(s, uv, level(lod));
+        if (sigma < 1.7) value = mix(scene.sample(s, uv, level(0.0)), value, sigma / 1.7);
+    }
+    return value.rgb + in.borderColor.rgb * saturate(1.0 - value.a);
+}
+
 static float3 lensBackdrop(UIVertexOut in, texture2d<float> scene, texture2d<float> pyramid,
                            float2 n, float4 ray) {
-    constexpr sampler s(address::clamp_to_edge, filter::linear, mip_filter::linear);
     float2 stepUV = n * in.params1.w * in.invRes;
-    float2 lo = in.invRes * 0.5, hi = max(lo, in.uvScale - lo);
-    float2 uv = clamp(in.sampleUV - stepUV * ray.x, lo, hi);
-    float sigma = in.params4.z * in.params1.w * (1.0 - ray.w);
-    float4 value;
-    if (sigma < 1.7) {
-        value = scene.sample(s, uv, level(0.0));
-        if (sigma > 0.001) value = mix(value, pyramid.sample(s, uv, level(0.0)), sigma / 1.7);
-    } else {
-        float lod = sigma < 7.8 ? (sigma - 1.7) / 6.1 :
-            sigma < 17.1 ? 1.0 + (sigma - 7.8) / 9.3 :
-            sigma < 35.0 ? 2.0 + (sigma - 17.1) / 17.9 : 3.0 + saturate((sigma - 35.0) / 35.0);
-        value = pyramid.sample(s, uv, level(lod));
-    }
-    float3 rgb = value.rgb + in.borderColor.rgb * saturate(1.0 - value.a);
+    float2 uv = in.sampleUV - stepUV * ray.x;
+    float sigma = in.params4.z * in.params1.w;
+    float lod = min(4.0, glassMipLevel(sigma));
+    float hop = 0.75 * sqrt(max(0.0, sigma * sigma - 2.89)) * (1.0 - smoothstep(3.0, 9.0, sigma));
+    float2 delta = in.invRes * hop;
+    float3 rgb = lensSample(in, scene, pyramid, uv, sigma, lod, delta);
     if (ray.y > 0.005) {
         float2 split = stepUV * ray.y;
-        float4 red = scene.sample(s, clamp(uv + split, lo, hi), level(0.0));
-        float4 blue = scene.sample(s, clamp(uv - split, lo, hi), level(0.0));
-        float sharp = saturate(1.0 - sigma / 4.0);
-        rgb.r = mix(rgb.r, red.r + in.borderColor.r * (1.0 - red.a), sharp);
-        rgb.b = mix(rgb.b, blue.b + in.borderColor.b * (1.0 - blue.a), sharp);
+        rgb.r = lensSample(in, scene, pyramid, uv + split, sigma, lod, delta).r;
+        rgb.b = lensSample(in, scene, pyramid, uv - split, sigma, lod, delta).b;
     }
     return rgb;
 }
@@ -36,7 +43,7 @@ static float4 toastPixel(UIVertexOut in, texture2d<float> scene, texture2d<float
     float2 p = in.localPos * flip * pixel;
     float3 q = lensSurface(p, in.params2, in.params3);
     float alpha = saturate(0.5 - q.x / pixel);
-    float4 result = lensShadow(q, in.params2.w);
+    float4 result = lensShadow(q, in.params2.w, p / pixel);
     if (alpha > 0.0) {
         float3 rgb = in.fillColor.rgb;
         if (in.params1.z > 0.5) {

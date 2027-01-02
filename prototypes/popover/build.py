@@ -31,8 +31,6 @@ def swap(text, old, new):
 def optics(metal=False):
     """Reuse the physical glass model. Text can occupy the entire panel."""
     source = SHARED["metal_optics"]() if metal else (RELAY / "glass/optics.wgsl").read_text()
-    source = swap(source, "smoothstep(4.0,12.0,d)*(1.0-smoothstep(0.44,0.84,abs(p.y)/max(body.y,0.1)))",
-                  "smoothstep(4.0,12.0,d)")
     pointer = (HERE / "glass/pointer.wgsl").read_text()
     if metal:
         pointer = swap(pointer, "fn panelSurface(p:vec2f, body:vec4f, tip:vec4f) -> vec3f {",
@@ -51,19 +49,7 @@ def renderer():
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "(p.w + 84) / 64)*64, h = 176", "(p.w + 112) / 64)*64, h = Math.ceil((p.h + 112) / 64)*64")
     gpu = swap(gpu, "p.bx-p.x, p.by-p.y, p.br", "p.offset, p.side, p.arrow")
-    # Both paths need identical reconstruction filters for high-frequency
-    # images. Browser bitmap resizing can differ from the 2D canvas kernel.
     gpu = swap(gpu, "4096/Math.max", "2048/Math.max")
-    start = gpu.index("          const bitmap=await createImageBitmap(")
-    end = gpu.index("        }\n      } catch(error)", start)
-    gpu = gpu[:start] + """          const bitmap=document.createElement("canvas");
-          bitmap.width=size[0]; bitmap.height=size[1];
-          const ctx=bitmap.getContext("2d",{willReadFrequently:true});
-          ctx.imageSmoothingQuality="high";
-          ctx.drawImage(image,0,0,...size);
-          if (token!==generation) { next.destroy(); return false }
-          device.queue.copyExternalImageToTexture({source:bitmap},{texture:next,mipLevel},size);
-""" + gpu[end:]
     cpu = (RELAY / "web/canvas.js").read_text()
     cpu = swap(cpu, "p.bx,p.by,p.br", "p.offset,p.side,p.arrow")
     cpu = swap(cpu, "bx=p.bx-p.x,by=p.by-p.y,", "")
@@ -78,7 +64,6 @@ def renderer():
             if (bent) [sd,nx,ny]=bent;
           }
 """ + cpu[end:]
-    cpu = swap(cpu, "const band=guard*ease", "const band=ease")
     return gpu + (HERE / "glass/pointer.js").read_text() + cpu
 
 

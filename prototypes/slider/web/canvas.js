@@ -77,18 +77,19 @@ function canvasGlass(canvas) {
             if(k<0||k>ticks||Math.abs(py+2)>(major?10:6))stripe=0;
             stripeColor=ink;
           } else if(px<Math.min(start,end)||px>Math.max(start,end))stripe=0;
-          const milk=cap(.50+.48*s.tint-.31*rim-.29*lift);
+          const milk=cap(.43+.48*s.tint-.25*lift);
           const light=Math.abs(nx*.48+ny*.88)**3;
           const edge=cap(.5+(d+wall)*scale);
-          const shine=cap(edge*(.32+.66*light)+rim*rim*.23*light);
-          const bevel=1-Math.exp(-Math.abs(depth-1.45)*1.15)*.14;
+          const shine=cap(edge*(.22+.55*light));
+          const phase=(x*.06711056+y*.00583715)*scale,wave=52.9829189*(phase-Math.floor(phase));
+          const noise=wave-Math.floor(wave)-.5;
           const needle=ticks&&Math.abs(x)<1&&Math.abs(y)<heightPt*.27;
           for(let c=0;c<3;c++) {
             const n=c*4;
             const raw=cap((pixels[offset]*grade[n]+pixels[offset+1]*grade[n+1]+pixels[offset+2]*grade[n+2])/255+grade[n+3])*255;
             const base=raw+(stripeColor[c]-raw)*stripe*.72;
-            const body=(base+(face[c]-base)*milk)*bevel+12.75*(1-rim);
-            let color=body+(255-body)*shine;
+            const body=base+(face[c]-base)*milk;
+            let color=body+(255-body)*shine+noise;
             if(opaque)color=(depth>1.5)!==dark?255:30;
             dst[at+c]=needle?ink[c]:color;
           }

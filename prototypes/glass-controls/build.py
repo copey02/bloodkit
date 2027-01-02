@@ -45,14 +45,13 @@ def b64(file):
 
 
 VANTAGE = HERE.parent / "sidebar-inspector"
-panel_optics = runpy.run_path(str(VANTAGE / "build.py"))["panel_optics"]
 
 
 def renderer(web):
-    # Reuse Relay's mip upload and Vantage's contrast band. Keep the extra
+    # Reuse Relay's mip upload and color transfer. Keep the extra
     # uniforms in one block, identical to the generated Metal instance.
     swap = CLEAR["swap"]
-    shader = panel_optics((RELAY / "glass/optics.wgsl").read_text())
+    shader = (RELAY / "glass/optics.wgsl").read_text()
     shader += (HERE / "glass/drop.wgsl").read_text()
     fragment = (RELAY / "web/glass.wgsl").read_text()
     fragment = swap(fragment, "struct Material {", """struct Material {
@@ -68,7 +67,7 @@ def renderer(web):
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
     gpu = swap(gpu, "Float32Array(24)", "Float32Array(40)")
     gpu = swap(gpu, "uniforms.set([p.w/2", "uniforms.set([...p.rail,...p.drop,...p.accent,...p.grade,p.w/2")
-    cpu = panel_optics((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     cpu = swap(cpu, "scale,opaque,...glass]", "scale,opaque,...glass,...p.rail,...p.drop,...p.accent,...p.grade]")
     cpu = swap(cpu, "const {im,g}=surface", """if(p.drop[0]>0)return softwareDrop(surface,p,view,sample,scale,opaque);
       const palette=p.palette;
@@ -111,7 +110,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, panel_optics)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":

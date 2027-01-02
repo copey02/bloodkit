@@ -82,10 +82,10 @@ def flow_optics():
     return re.sub(r"\b(let|var)\b", "auto", source.replace("f32", "float"))
 
 
-def metal(kit, panel_optics):
+def metal(kit):
     (kit / "src/panel_surface.blood").write_text("namespace bloodkit\n\n" + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    optics = panel_optics(SHARED["metal_optics"]()) + flow_optics()
+    optics = SHARED["metal_optics"]() + flow_optics()
     sample = (HERE.parent / "toast/apple/lens.metal").read_text().split("static float4 toastPixel")[0]
     glass = optics + sample + (SRC / "halo.metal").read_text()
     pad = "    float padPx = isGlass * 1.5 * max(inst.params1.w, 1.0);"
@@ -100,7 +100,7 @@ def metal(kit, panel_optics):
         return haloPixel(in, sceneTex, glassMipTex);""")
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -128,7 +128,7 @@ def stage(packages, target, panel_optics):
     replace(NATIVE / "scripts/bundle-app.sh", marker, marker + '\ncp -R ' + shlex.quote(str(media)) + ' "$RES_DIR/"')
     GLINT["SHEET"]["hardware"](kit)
     controls(kit)
-    metal(kit, panel_optics)
+    metal(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)
     if target != "apple":

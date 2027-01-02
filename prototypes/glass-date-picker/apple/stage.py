@@ -29,7 +29,7 @@ def keyboard(kit):
     replace(src, marker, numbers + marker)
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -58,7 +58,7 @@ def stage(packages, target, panel_optics):
     PANELS["geometry"](kit)
     PANELS["controls"](kit)
     keyboard(kit)
-    PANELS["metal"](kit, panel_optics)
+    PANELS["metal"](kit)
     # Neighboring dates can sit closer than one glyph height at large
     # type sizes. Give every label its own horizontal drawing bounds.
     ink = kit / "src/panel_surface.blood"

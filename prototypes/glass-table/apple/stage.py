@@ -128,7 +128,7 @@ def controls(kit):
 """ + marker)
 
 
-def metal(kit, panel_optics):
+def metal(kit):
     # Borrow Vantage's lens and ink, adding a layer argument so rows land
     # *inside* the capture sampled by the header and floating actions.
     source = (HERE.parent / "sidebar-inspector/apple/surface.blood").read_text().split("priv fn ui_draw_panel")[0]
@@ -140,7 +140,7 @@ def metal(kit, panel_optics):
     } else if mark.kind == "focus" {""")
     (kit / "src/panel_surface.blood").write_text("namespace bloodkit\n\n" + source + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    glass = panel_optics(SHARED["metal_optics"]()) + (HERE.parent / "toast/apple/lens.metal").read_text()
+    glass = SHARED["metal_optics"]() + (HERE.parent / "toast/apple/lens.metal").read_text()
     marker = "fragment float4 uiSurfaceFragment("
     replace(shader, marker, glass + "\n" + marker)
     replace(shader, "    float mode = in.params0.z;", """    float mode = in.params0.z;
@@ -168,7 +168,7 @@ def metal(kit, panel_optics):
     replace(graph, marker, "        } // rebuild after the card pass\n" + marker)
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -196,7 +196,7 @@ def stage(packages, target, panel_optics):
     replace(NATIVE / "scripts/bundle-app.sh", marker, marker + '\ncp -R ' + shlex.quote(str(media)) + ' "$RES_DIR/"')
     GLINT["SHEET"]["hardware"](kit)
     controls(kit)
-    metal(kit, panel_optics)
+    metal(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)
     if target != "apple":

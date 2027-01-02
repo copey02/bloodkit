@@ -181,13 +181,13 @@ def focus_optics():
     return re.sub(r"\b(let|var)\b", "auto", source.replace("f32", "float"))
 
 
-def metal(kit, panel_optics):
+def metal(kit):
     source = (HERE.parent / "sidebar-inspector/apple/surface.blood").read_text().split("priv fn ui_draw_panel")[0]
     source = source.replace("sidebar.Ink", "quillkit.Ink").replace("lift: f32)", "lift: f32, focus: Color)")
     source = source.replace("fill_color_bottom: no_grad()", "fill_color_bottom: color_to_vec4(focus)")
     (kit / "src/panel_surface.blood").write_text("namespace bloodkit\n\n" + source + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    glass = panel_optics(SHARED["metal_optics"]()) + focus_optics() + (HERE.parent / "toast/apple/lens.metal").read_text()
+    glass = SHARED["metal_optics"]() + focus_optics() + (HERE.parent / "toast/apple/lens.metal").read_text()
     glass = GLINT["CLEAR"]["swap"](glass, "        result = mix(result,", """
         rgb = quillRim(rgb, max(0.0, -q.x), in.fillColorBottom, pixel);
         result = mix(result,""")
@@ -204,7 +204,7 @@ def metal(kit, panel_optics):
     }""")
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -232,7 +232,7 @@ def stage(packages, target, panel_optics):
     replace(NATIVE / "scripts/bundle-app.sh", marker, marker + '\ncp -R ' + shlex.quote(str(media)) + ' "$RES_DIR/"')
     GLINT["SHEET"]["hardware"](kit)
     controls(kit)
-    metal(kit, panel_optics)
+    metal(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)
     if target != "apple":

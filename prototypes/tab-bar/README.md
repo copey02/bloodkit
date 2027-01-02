@@ -20,10 +20,7 @@ local picture. Dropping an image works too. The demo keeps it on the device.
 From the repository root, use Blood 0.0.25, Python 3 and `wasm-ld`. Apple
 builds also require Xcode and the Metal toolchain.
 
-The builder reads the shared renderer in `prototypes/toast`. For parallel
-review before Relay lands, it can also read those seven files from local
-Git commit [72eabc7](https://github.com/copey02/bloodkit/tree/72eabc7e4c0165120e4bd45d4b083a088dde0143/prototypes/toast).
-A shallow checkout without either source needs `git fetch origin feat/glass-toast` once.
+The builder reads the [shared renderer](../toast) in the same checkout.
 
 ```sh
 export PATH="$HOME/.blood/bin:/opt/homebrew/bin:$PATH"
@@ -91,9 +88,9 @@ in that case. The bar never silently removes just one destination.
   BloodKit or web host.
 
 The plate and selected lens independently sample the original photograph.
-They share [Relay's optics](https://github.com/copey02/bloodkit/blob/72eabc7e4c0165120e4bd45d4b083a088dde0143/prototypes/toast/GLASS.md) for refraction, subtle channel
-separation, highlights and a soft shadow. The two-row layout extends the
-contrast correction behind both the icon and caption. A host displaying live
+They share [Relay's optics](../toast/GLASS.md) for refraction, subtle channel
+separation, highlights and a soft shadow. A single tone curve covers both
+the icon and caption. A host displaying live
 content must also refresh the backdrop and brightness sample.
 
 Clear starts at 5% tint and 1.5 pt blur. Regular uses 20% and 9 pt. Tinted

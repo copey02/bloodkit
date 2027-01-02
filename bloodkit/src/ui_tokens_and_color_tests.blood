@@ -168,6 +168,44 @@ priv fn pixel_gap(a: u32, b: u32) -> u32 {
 }
 
 @tag("metal")
+test "liquid glass keeps a uniform face and preserves the order of neutral tones" {
+    provide { BkHost, GlassTestHost, std.sys.Host } {
+        let win = window_create(WindowConfig.headless("Glass response", 640.0, 208.0))
+        let ctx = RenderContext.new(win.handle)
+        let prefs = win.prefs
+        prefs.reduce_transparency = 0u32
+        prefs.increase_contrast = 0u32
+        for light in [true, false] {
+            ctx_begin_frame(mut ctx, win.handle, 640.0, 208.0, 2.0, light, 0.0, prefs)
+            ctx.draw_backdrop = false
+            for i in 0..5u64 {
+                let gray = i.to_f32() * 0.25
+                ctx_add_rect(mut ctx, LAYER_BASE_CHROME, Rect.new(i.to_f32() * 128.0, 0.0, 128.0, 208.0),
+                    Color.rgb(gray, gray, gray), 0.0, 0.0, Color.clear())
+            }
+            ctx_add_liquid_glass(mut ctx, LAYER_GLASS_CHROME, Rect.new(12.0, 30.0, 616.0, 148.0), 30.0, Color.clear(), 1.0, false)
+            let path = "/tmp/bloodkit_glass_${GlassTestHost.unique_id()}.png"
+            assert(ctx_present(mut ctx, .Some(path.clone())) != 0u32)
+            let pixels: Vec<u32> = Vec.new()
+            for x in [128u32, 384u32, 640u32, 896u32, 1152u32] {
+                pixels.push(GlassTestHost.png_pixel(std.bytes.of_str(path).view_of(), x, 208u32))
+            }
+            // Nine points below the top is where the old inset shadow crossed every panel.
+            let top = GlassTestHost.png_pixel(std.bytes.of_str(path).view_of(), 640u32, 78u32)
+            std.sys.Fs.remove(path)?
+            assert(pixel_gap(top, pixels[2]) <= 2u32)
+            let expected = audit_regular_glass(Color.rgb(0.5, 0.5, 0.5), light, 1.0)
+            assert(((pixels[2] >> 24u32).to_f32() - expected.r * 255.0).abs() <= 3.0)
+            for i in 1..pixels.len() {
+                assert((pixels[i] & 255u32) == 255u32)
+                assert((pixels[i] >> 24u32) > (pixels[i - 1u64] >> 24u32))
+            }
+        }
+        window_destroy(win)
+    }
+}
+
+@tag("metal")
 test "frosted glass looks the same on a clear page as on one that is painted" {
     provide { BkHost, GlassTestHost, std.sys.Host } {
         let win = window_create(WindowConfig.headless("Frosted glass", 400.0, 200.0))

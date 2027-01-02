@@ -108,10 +108,10 @@ def controls(kit):
             "EdgeInsets.new(if titled || (picture && ctx.is_ios_platform) { room.top }")
 
 
-def metal(kit, panel_optics):
+def metal(kit):
     (kit / "src/panel_surface.blood").write_text("namespace bloodkit\n\n" + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    glass = panel_optics(SHARED["metal_optics"]()) + (HERE.parent / "toast/apple/lens.metal").read_text()
+    glass = SHARED["metal_optics"]() + (HERE.parent / "toast/apple/lens.metal").read_text()
     marker = "fragment float4 uiSurfaceFragment("
     replace(shader, marker, glass + "\n" + marker)
     replace(shader, "    float mode = in.params0.z;", """    float mode = in.params0.z;
@@ -125,7 +125,7 @@ def metal(kit, panel_optics):
     }""")
 
 
-def stage(packages, target, panel_optics):
+def stage(packages, target):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -154,7 +154,7 @@ def stage(packages, target, panel_optics):
     hardware(kit)
     geometry(kit)
     controls(kit)
-    metal(kit, panel_optics)
+    metal(kit)
     subprocess.run(["./bin/bk", "shaders"], cwd=NATIVE, check=True)
     print(NATIVE, flush=True)
     if target != "apple":

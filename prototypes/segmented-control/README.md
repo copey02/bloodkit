@@ -109,7 +109,6 @@ if the backdrop moves independently of its host.
 ## Rendering and limits
 
 - [Relay](../toast) supplies the optical profile and filtered photo sampling.
-  [Cove](../tab-bar) supplies the two-line contrast band.
   [Folio](../context-menu) provides the glass palette and hinge-safe lane.
 - [ink.wgsl](glass/ink.wgsl) describes the inverse lens in the subset shared
   by WebGPU and Metal. Canvas uses the same equation with bilinear sampling.

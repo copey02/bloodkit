@@ -134,7 +134,7 @@ def metal(kit):
     common = common.replace("w: opacity", "w: 1.0").replace("z: radius, w: 0.0", "z: radius, w: lift")
     (kit / "src/deck_surface.blood").write_text("namespace bloodkit\n\n" + common + (SRC / "surface.blood").read_text())
     shader = kit / "shaders/liquid_glass.metal"
-    glass = CLEAR["label_band"](SHARED["metal_optics"]()) + (HERE.parent / "toast/apple/lens.metal").read_text()
+    glass = SHARED["metal_optics"]() + (HERE.parent / "toast/apple/lens.metal").read_text()
     marker = "fragment float4 uiSurfaceFragment("
     replace(shader, marker, glass + (SRC / "play.metal").read_text() + "\n" + marker)
     replace(shader, "    float mode = in.params0.z;", """    float mode = in.params0.z;

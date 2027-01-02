@@ -104,6 +104,6 @@ blood test relay
 ./bin/bk build ios --device --resource "$PWD/Headlands.jpg"
 ```
 
-The test target runs the portable tests, compiles both offline previews, exercises the Wasm interface, compares the stock and glass callbacks in headless scenes and compiles a style copied from Wasm. The Chrome suite also reads pixels from the sky, sea, bright, dark and striped backgrounds in both renderers. It checks foreground contrast and verifies that refraction affects the rim while leaving the label band still.
+The test target runs the portable tests, compiles both offline previews, exercises the Wasm interface, compares the stock and glass callbacks in headless scenes and compiles a style copied from Wasm. The Chrome suite also reads pixels from the sky, sea, bright, dark and striped backgrounds in both renderers. It checks foreground contrast and verifies that refraction affects the rim while leaving the face still. It also reads a gray ramp and an even background to catch clipping and stripes.
 
 Native capture scenes include `top`, `dark`, `regular`, `tinted`, `rounded`, `stack`, `fan`, `loading`, `sent`, `error` and `settings`.

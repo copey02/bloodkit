@@ -98,7 +98,7 @@ def surfaces(kit, spectrum):
     replace(ink, marker, marker + "\n    opal_field(mut rt, mut ctx, win, cr, part)")
 
 
-def stage(packages, target, panel_optics, spectrum):
+def stage(packages, target, spectrum):
     packages(NATIVE)
     with tempfile.TemporaryDirectory(dir=NATIVE.parent) as folder:
         fresh = Path(folder) / "native"
@@ -127,7 +127,7 @@ def stage(packages, target, panel_optics, spectrum):
     PANELS["geometry"](kit)
     PANELS["controls"](kit)
     editors(kit)
-    PANELS["metal"](kit, panel_optics)
+    PANELS["metal"](kit)
     surfaces(kit, spectrum)
     # Keep neighboring labels separate under increased text size.
     ink = kit / "src/panel_surface.blood"

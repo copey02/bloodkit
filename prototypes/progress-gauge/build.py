@@ -43,12 +43,11 @@ def b64(file):
 
 
 VANTAGE = HERE.parent / "sidebar-inspector"
-panel_optics = runpy.run_path(str(VANTAGE / "build.py"))["panel_optics"]
 
 
 def renderer(web):
     swap = CLEAR["swap"]
-    optics = panel_optics((RELAY / "glass/optics.wgsl").read_text())
+    optics = (RELAY / "glass/optics.wgsl").read_text()
     shared = (HERE / "glass/flow.wgsl").read_text()
     shader = (RELAY / "web/glass.wgsl").read_text()
     shader = swap(shader, "struct Material {", """struct Material {
@@ -62,7 +61,7 @@ def renderer(web):
     gpu = swap(gpu, "h = 176", "h = Math.ceil((p.h+66)/32)*32")
     gpu = swap(gpu, "Float32Array(24)", "Float32Array(36)")
     gpu = swap(gpu, "uniforms.set([p.w/2", "uniforms.set([...p.flow,...p.accent,...p.motion,p.w/2")
-    cpu = panel_optics((RELAY / "web/canvas.js").read_text(), True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     cpu = swap(cpu, "scale,opaque,...glass]", "scale,opaque,...glass,...p.flow,...p.accent,...p.motion]")
     cpu = swap(cpu, "const {im,g}=surface", """if(p.flow[0]>0)return softwareFlow(surface,p,view,sample,scale,opaque);
       const {im,g}=surface""")
@@ -100,7 +99,7 @@ def main():
     parser.add_argument("target", choices=["test", "stage", "wasm", "web", "apple", "mac", "ios"])
     target = parser.parse_args().target
     if target in ("apple", "mac", "ios"):
-        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target, panel_optics)
+        runpy.run_path(str(HERE / "apple/stage.py"))["stage"](packages, target)
         return
     packages(SOURCE)
     if target == "stage":

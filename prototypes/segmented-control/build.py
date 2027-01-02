@@ -62,24 +62,13 @@ def swap(text, old, new):
     return text.replace(old, new)
 
 
-def label_band(text, software=False):
-    # Keep detail in shadow and highlight regions instead of clamping them
-    # to a single grey. Use Cove's broader band for the two-line layout.
-    code = runpy.run_path(str(COVE / "build.py"))["label_band"](text, software)
-    if software:
-        code = swap(code, "(.515-l)/Math.max(.001,1-l)", "1-.54/Math.sqrt(.2916+(1-l)*(1-l))")
-        return swap(code, ".414/Math.max(.001,rms)", ".445/Math.sqrt(.198025+rms*rms)")
-    code = swap(code, "(0.515-y)/max(0.001,1.0-y)", "1.0-0.54/sqrt(0.2916+(1.0-y)*(1.0-y))")
-    return swap(code, "0.414/max(0.001,rms)", "0.445/sqrt(0.198025+rms*rms)")
-
-
 def renderer():
     # A segment has no trailing bead. Carry the photograph's grade in
     # the unused x slot so scrubbing never uploads a new photograph.
     gpu = (RELAY / "web/glass.js").read_text()
     gpu = swap(gpu, "    async upload(image) {", "    ink: await inkPipeline(device,format),\n    async upload(image) {")
     gpu = swap(gpu, "p.bx-p.x, p.by-p.y", "p.grade, 0")
-    cpu = label_band((RELAY / "web/canvas.js").read_text(), software=True)
+    cpu = (RELAY / "web/canvas.js").read_text()
     cpu = swap(cpu, "p.br,p.opacity,scale", "p.br,p.grade,p.opacity,scale")
     for channel in "rgb":
         cpu = swap(cpu, f"const c{channel}=sample(", f"let c{channel}=sample(")
@@ -103,7 +92,7 @@ def optics():
   if (u.bead.x>1.5) { return saturate((gray-0.5)*1.13+0.5); }
   if (u.bead.x>0.5) { return saturate((mix(gray,rgb,1.86)-0.5)*1.12+0.5); }
   return rgb;""")
-    return label_band((RELAY / "glass/optics.wgsl").read_text()) + code
+    return (RELAY / "glass/optics.wgsl").read_text() + code
 
 
 def bundle():
@@ -337,7 +326,7 @@ def keyboard(kit):
 
 
 def metal(shader, src):
-    lens = label_band(SHARED["metal_optics"]()) + (RELAY / "apple/lens.metal").read_text()
+    lens = SHARED["metal_optics"]() + (RELAY / "apple/lens.metal").read_text()
     helpers = ink(metal=True) + (src / "ink.metal").read_text()
     marker = "fragment float4 uiSurfaceFragment("
     replace(shader, marker, lens + helpers + "\n" + marker)
