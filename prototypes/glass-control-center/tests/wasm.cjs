@@ -25,7 +25,13 @@ for(const view of layouts)for(const scale of [1,1.35,1.8]){
     assert.equal(f.targets.length,15,JSON.stringify(view));
     const b=f.layout.body;
     assert(!view.hinge||!overlap(b,view.hinge));
-    for(const {box:r} of [...f.targets,...f.ink,...f.lenses]){
+    // A name may leave the panel, but not its pane.
+    const tip=f.ink.findIndex(i=>i.color===0x0B1526),drawn=tip<0?f.ink:f.ink.slice(0,tip);
+    if(tip>=0)for(const {box:r} of f.ink.slice(tip)){
+      const l=f.layout.lane;
+      assert(r.x>=l.x&&r.y>=l.y&&r.x+r.w<=l.x+l.w&&r.y+r.h<=l.y+l.h,JSON.stringify({view,l,r}));
+    }
+    for(const {box:r} of [...f.targets,...drawn,...f.lenses]){
       assert(r.w>0&&r.h>0&&r.x>=b.x-.01&&r.y>=b.y-.01&&r.x+r.w<=b.x+b.w+.01&&r.y+r.h<=b.y+b.h+.01,JSON.stringify({view,b,r}));
     }
     for(const t of f.targets){
@@ -50,4 +56,22 @@ for(const t of frame().targets){
 assert.equal(other.frame().frame.targets[0].selected,true);
 assert.equal(frame().targets[0].selected,false);
 app.close();other.close();
+// Faces trade places inside the panel, and every change settles.
+let travel=0;
+for(const view of [{width:390,height:844},{width:320,height:300},{width:900,height:700},{width:820,height:720,hinge:{x:404,y:0,w:12,h:720}}]){
+  const c=make();c.view(view);c.frame(16);
+  const tap=id=>{const b=c.frame(0).frame.targets.find(t=>t.id===id).box,x=b.x+b.w/2,y=b.y+b.h/2;c.send("down","",x,y);c.send("up","",x,y)};
+  for(const [id,frames] of [["choose",4],["close",6],["choose",90],["work",5],["next",3],["next",3],["previous",90],["wifi",4],["wifi",90],["focus",90],["clarity",90],["play",90]]){
+    tap(id);
+    for(let i=0;i<frames;i++){
+      const f=c.frame(16).frame,b=f.layout.body;
+      for(const {box:r,alpha=1,opacity=1} of [...f.ink,...f.lenses])
+        assert(alpha>=0&&alpha<=1&&opacity>0&&opacity<=1&&r.w>0&&r.x>=b.x-.01&&r.y>=b.y-.01&&r.x+r.w<=b.x+b.w+.01&&r.y+r.h<=b.y+b.h+.01,JSON.stringify({view,id,i,r,alpha,opacity}));
+      if(i===89)assert(!f.moving,id+" never settles");
+      travel++;
+    }
+  }
+  c.close();
+}
+console.log(travel,"frames checked while things travel");
 console.log(frames,"frames",hits,"targets, pointer dispatch, isolation and import checks passed");

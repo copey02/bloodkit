@@ -34,7 +34,18 @@ def packages(dest):
     picker: bool = false
     track_index: u32 = 0u32
     focus_mode: u32 = 0u32
-    clarity: u32 = 1u32""")
+    clarity: u32 = 1u32
+    keyed: bool = false
+    instant: bool = false
+    turn: Spring = Spring {}
+    disc: i32 = 0i32
+    spin: Spring = Spring {}
+    aim: str = ""
+    hush: str = ""
+    tip: str = ""
+    wait: f32 = 0.0
+    warm: f32 = 0.0
+    veil: Spring = Spring {}""")
     replace(core / "model.blood", "struct Control {", "struct Control {\n    meter: bool = false")
     replace(core / "layout.blood", "fn Kit.arrange(mut k: Kit) {",
             "fn Kit.arrange(mut k: Kit) {\n    if k.center_panel { k.grid(); return }")
@@ -77,7 +88,10 @@ def main():
             run("blood", "test", name)
     run("blood", "build", "glint_web.open", "--target", "wasm32-unknown-unknown",
         "--emit", "cdylib", "--opt", "z", "-o", OUT / "glint.wasm")
-    overlay("web")
+    web = overlay("web")
+    # Only a visible keyboard focus gets a ring, not a window coming back.
+    replace(web / "controls.js", "if(!settingFocus&&!blocked())send(",
+            'if(!settingFocus&&!blocked()&&e.target.matches(":focus-visible"))send(')
     shutil.copytree(BASE / "glass", OUT / "overlay/glass", dirs_exist_ok=True)
     glint.HERE = OUT / "overlay"
     glint.bundle()

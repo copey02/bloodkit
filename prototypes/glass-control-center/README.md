@@ -21,6 +21,22 @@ Controls fills the window. Inline provides a 556 px host. Each embeds its own im
 - Drag brightness or volume to lift the glass thumb. The glyph reflects the preview value. Try the arrow keys, Home and End with a slider focused.
 - The bottom row toggles Light and Dark and cycles Regular, Fully Tinted and Ultra Clear. The browser host shows an opaque marine collection card when space permits.
 
+Controls light up as the pointer goes down and act on release. Slide off to
+cancel. Symbols without a caption show a name after half a second under the
+pointer, then at once for their neighbors. Toggles, the Focus picker and track
+changes ride critically damped springs that can turn around midway.
+
+| Key | Action |
+|---|---|
+| Tab, Shift-Tab | Next or previous control, with a ring |
+| Arrows | The nearest control on that side. On a slider, change its value |
+| Return, Space | Press |
+| Home, End, Page Up, Page Down | Slider limits and larger steps |
+| Escape | Close the Focus picker |
+
+Keyboard changes land at once. Reduce Motion removes all travel and keeps the
+press highlight.
+
 Everything is simulated locally. The demo does not change system settings, discover devices, start audio playback or connect to a network.
 
 ## Layout and rendering
@@ -36,11 +52,12 @@ python3 -B build.py test
 npm install --prefix ../../build/glass-control-center/tools playwright pngjs
 export NODE_PATH="$PWD/../../build/glass-control-center/tools/node_modules"
 node tests/browser.cjs
+# Add WebGPU or Canvas to run one renderer.
 ```
 
 The test builder runs Blood checks, lint and unit tests. The Wasm sweep checks every target size and overlap, drawn bounds, both fold axes, input dispatch, independent instances and zero imports.
 
-The Chrome suite runs offline on WebGPU and Canvas in Light and Dark. It checks activation, keyboard input, drag previews, RTL, increased contrast, compact viewports and simulated folds. It compares the visible card interior and the full photo and card with glass hidden across all three clarity settings. It checks for changes in the visible glass separately. The [52 captures](captures/) include both sliders during scrubbing, the picker, playback and device layouts.
+The Chrome suite runs offline on WebGPU and Canvas in Light and Dark. It checks activation, keyboard input, drag previews, RTL, increased contrast, compact viewports and simulated folds. It compares the visible card interior and the full photo and card with glass hidden across all three clarity settings. It checks for changes in the visible glass separately. The [60 captures](captures/) include a pressed tile, a name, both sliders during scrubbing, the picker, playback and device layouts.
 
 With Xcode and Metal installed, use the following commands for the generated app.
 
@@ -49,8 +66,11 @@ python3 -B build.py apple
 cd ../../build/glass-control-center/native
 ./bin/bk check
 ./bin/bk lint
-./bin/bk audit --engine native --no-cache --notes
-./bin/bk audit --engine native --no-cache --stress --notes
+for scene in default clear tinted focus focus-clear focus-tinted \
+    sleep sleep-clear name name-clear music; do
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --notes
+  BK_LOOK_SCENE=$scene ./bin/bk audit --engine native --no-cache --stress --notes
+done
 ./bin/bk build mac
 ./bin/bk build ios --resource "$PWD/media"
 ```

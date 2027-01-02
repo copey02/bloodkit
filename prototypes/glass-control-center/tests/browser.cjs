@@ -8,6 +8,17 @@ const out=resolve(__dirname,"../../../build/glass-control-center");
 const folder=resolve(__dirname,"../captures");
 mkdirSync(folder,{recursive:true});
 
+const channel=v=>(v/=255)<=.03928?v/12.92:((v+.055)/1.055)**2.4;
+// The lowest contrast of the theme's ink over any pixel of an empty area.
+function contrast(png,x,y,w,h,light){
+  let low=21;
+  for(let j=Math.ceil(y);j<y+h;j++)for(let i=Math.ceil(x);i<x+w;i++){
+    const k=(j*png.width+i)*4,d=png.data;
+    const l=.05+.2126*channel(d[k])+.7152*channel(d[k+1])+.0722*channel(d[k+2]);
+    low=Math.min(low,light?l/.0584:1.05/l);
+  }
+  return low;
+}
 async function check(browser,backend,scheme){
   const p=await browser.newPage({offline:true,colorScheme:scheme,viewport:{width:920,height:640}});
   p.setDefaultTimeout(15000);
@@ -15,6 +26,8 @@ async function check(browser,backend,scheme){
   p.on("pageerror",e=>errors.push(e.message));
   const page=name=>p.goto(pathToFileURL(resolve(out,name+".html")).href+"?renderer="+backend.toLowerCase());
   const idle=async()=>{
+    // Let the last input reach a frame before asking whether it has settled.
+    await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
     await p.waitForFunction(name=>app.state&&!app.state.frame.moving&&app.root.dataset.renderer===name&&
       !app.state.finish.plate.opaque&&document.getElementById("cover").naturalWidth>0,backend);
     await p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
@@ -41,6 +54,11 @@ async function check(browser,backend,scheme){
     const opaque=crop(png,host.x+26,host.y+2,host.width-52,host.height-4);
     if(card)assert(card.equals(opaque),"opaque content changed");
     card=opaque;
+    // Empty parts of the player, a slider and the Light and Dark tile.
+    for(const [id,x,y,w,h] of [["previous",78,-100,90,18],["light",6,6,24,8],["dark",96,10,50,30]]){
+      const b=(await value(id)).box,low=contrast(png,b.x+x,b.y+y,w,h,scheme==="light");
+      assert(low>=4.5,[scheme,preset,id,"contrast",low].join(" "));
+    }
     const patch=crop(png,panel.x+20,panel.y+20,140,120);
     if(prior)assert(!patch.equals(prior),"clarity did not affect the connectivity tile");
     prior=patch;
@@ -56,7 +74,33 @@ async function check(browser,backend,scheme){
     const before=(await value(id)).selected;await hit(id);
     assert.equal((await value(id)).selected,!before);
   }
-  await hit("dark");await hit("play");await hit("next");
+  await hit("dark");
+  // A press shows before release, lets go when it slides off and then does nothing. No ring for the mouse.
+  const lit=a=>p.evaluate(a=>app.state.frame.ink.filter(i=>i.kind==="fill"&&Math.abs(i.alpha-a)<.001).length,a);
+  const drawn=()=>p.evaluate(()=>new Promise(r=>requestAnimationFrame(()=>requestAnimationFrame(r))));
+  const ring=()=>p.evaluate(()=>app.state.frame.ink.filter(i=>i.kind==="focus").length);
+  const mirror=await button("mirror").boundingBox(),was=(await value("mirror")).selected;
+  await p.mouse.move(5,5);await drawn();assert.equal(await lit(.08),0);
+  await p.mouse.move(mirror.x+30,mirror.y+30);await drawn();assert.equal(await lit(.08),1);
+  await p.mouse.down();await drawn();assert.equal(await lit(.18),1);assert.equal(await ring(),0);await shot("pressed");
+  await p.mouse.move(5,5);await drawn();assert.equal(await lit(.18),0);await p.mouse.up();await idle();
+  assert.equal((await value("mirror")).selected,was);
+  // The first name waits. Its neighbor's does not.
+  const named=()=>p.evaluate(()=>app.state.frame.ink.findLast(i=>i.kind==="text").text);
+  await p.mouse.move(mirror.x+30,mirror.y+30);await drawn();assert.notEqual(await named(),"Screen Mirroring");
+  await p.waitForFunction(()=>app.state.frame.ink.findLast(i=>i.kind==="text").text==="Screen Mirroring");
+  await idle();await shot("name");
+  const stage=await button("stage").boundingBox();
+  await p.mouse.move(stage.x+30,stage.y+30);await drawn();assert.equal(await named(),"Stage Manager");
+  await p.mouse.move(5,5);await idle();
+  // Keys move through the grid with a ring, and change things at once.
+  await p.keyboard.press("Tab");await button("wifi").press("ArrowRight");await drawn();
+  assert.equal(await p.evaluate(()=>document.activeElement.dataset.id),"bluetooth");assert.equal(await ring(),1);
+  await button("bluetooth").press("ArrowDown");await button("hotspot").press("Enter");await drawn();
+  assert.equal(await p.evaluate(()=>app.state.frame.moving),false);await button("hotspot").press("Enter");
+  await button("choose").press("Enter");await drawn();assert.equal(await p.evaluate(()=>app.state.frame.moving),false);
+  await p.keyboard.press("Escape");await drawn();assert.equal(await p.evaluate(()=>document.activeElement.dataset.id),"choose");
+  await hit("play");await hit("next");
   assert.equal((await value("play")).label,"Pause");
   assert(await p.evaluate(()=>app.state.frame.ink.some(m=>m.text==="Lagoon")));
   await shot("playing");await hit("previous");await hit("play");
@@ -117,7 +161,7 @@ async function check(browser,backend,scheme){
 (async()=>{
   const browser=await chromium.launch({headless:true,channel:"chrome"});
   try{
-    for(const backend of ["WebGPU","Canvas"]){
+    for(const backend of process.argv[2]?[process.argv[2]]:["WebGPU","Canvas"]){
       const light=await check(browser,backend,"light"),dark=await check(browser,backend,"dark");
       assert(!light.equals(dark));
     }

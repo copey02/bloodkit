@@ -17,9 +17,9 @@ pub fn Kit.trellis() -> Kit {
     m.fields.push(Field { id: "sound", label: "Sound volume", symbol: "speaker.wave.2", kind: "slider", value: 42.0, max: 100.0, unit: "%" })
     m.fields.push(Field { id: "dark", label: "Dark appearance", symbol: "circle.lefthalf.filled", kind: "toggle", value: 1.0 })
     m.fields.push(Field { id: "clarity", label: "Glass clarity, Regular", symbol: "square.2.layers.3d", kind: "button" })
-    m.fields.push(Field { id: "quiet", label: "Do Not Disturb", symbol: "moon", kind: "button" })
-    m.fields.push(Field { id: "work", label: "Work", symbol: "briefcase", kind: "button" })
-    m.fields.push(Field { id: "sleep", label: "Sleep", symbol: "bed.double", kind: "button" })
+    m.fields.push(Field { id: "quiet", label: "Do Not Disturb", symbol: "moon", kind: "toggle" })
+    m.fields.push(Field { id: "work", label: "Work", symbol: "briefcase", kind: "toggle" })
+    m.fields.push(Field { id: "sleep", label: "Sleep", symbol: "bed.double", kind: "toggle" })
     m.fields.push(Field { id: "close", label: "Close Focus options", symbol: "xmark", kind: "button" })
     let k = Kit.new(move m)
     k.center_panel = true
@@ -31,20 +31,47 @@ fn Kit.clarity_name(k: Kit) -> str {
     match k.clarity { 0u32 => "Ultra Clear", 1u32 => "Regular", _ => "Fully Tinted" }
 }
 
-pub fn Kit.perform(mut k: Kit, e: Event) -> str {
-    let id = k.handle(e)
-    if !k.center_panel { return id }
-    let escape = e is .Key(code) && code == "escape"
-    if id == "" && !(escape && k.picker) { return id }
+/// Arrows move to the nearest control on that side. A focused slider keeps them for its value.
+fn Kit.walk(mut k: Kit, from: Target, key: str) {
+    let a = from.box
+    let level = key == "left" || key == "right"
+    let best = 100000.0f32
+    for t in k.targets.view_of() {
+        let b = t.box
+        let ahead = match key {
+            "left" => a.x - b.right(), "right" => b.x - a.right(),
+            "up" => a.y - b.bottom(), _ => b.y - a.bottom(),
+        }
+        if ahead < -0.5 { continue }
+        let aside = if level { std.num.max(a.y, b.y) - std.num.min(a.bottom(), b.bottom()) }
+            else { std.num.max(a.x, b.x) - std.num.min(a.right(), b.right()) }
+        let shift = if level { center(a).y - center(b).y } else { center(a).x - center(b).x }
+        // A level move never changes rows.
+        if level && aside >= 0.0 { continue }
+        let cost = ahead + std.num.max(0.0f32, aside) * 3.0 + shift.abs() * 0.1
+        if cost < best { best = cost; k.focus = t.id.clone() }
+    }
+}
+
+/// The picker marks a mode only while Focus is on.
+fn Kit.modes(mut k: Kit) {
+    for i in 0u64..3u64 {
+        k.controls[15u64 + i].field.value = if k.get("focus") > 0.0 && i == k.focus_mode.to_u64() { 1.0 } else { 0.0 }
+    }
+}
+
+fn Kit.command(mut k: Kit, id: str, escape: bool) {
+    let chosen = id == "quiet" || id == "work" || id == "sleep"
     if id == "previous" || id == "next" {
         k.track_index = (k.track_index + if id == "next" { 1u32 } else { 2u32 }) % 3u32
+        k.disc += if id == "next" { 1i32 } else { -1i32 }
     } else if id == "choose" {
         k.picker = true
-        k.focus = "quiet"
-    } else if id == "close" || escape || id == "quiet" || id == "work" || id == "sleep" {
+        k.focus = match k.focus_mode { 1u32 => "work", 2u32 => "sleep", _ => "quiet" }
+    } else if id == "close" || escape || chosen {
         k.picker = false
         k.focus = "choose"
-        if id != "close" && !escape {
+        if chosen {
             k.focus_mode = match id { "work" => 1u32, "sleep" => 2u32, _ => 0u32 }
             k.set("focus", 1.0)
             k.controls[7].field.label = k.controls[15u64 + k.focus_mode.to_u64()].field.label.clone()
@@ -59,8 +86,35 @@ pub fn Kit.perform(mut k: Kit, e: Event) -> str {
         k.style.blur = match k.clarity { 0u32 => 0.5, 1u32 => 7.0, _ => 18.0 }
         k.controls[14].field.label = "Glass clarity, ${k.clarity_name()}"
     }
-    if id == "choose" || id == "close" || escape || id == "quiet" || id == "work" || id == "sleep" { k.grid() }
+    if id == "choose" || id == "close" || escape || chosen { k.grid() }
+    k.modes()
     k.refresh()
+}
+
+pub fn Kit.perform(mut k: Kit, e: Event) -> str {
+    if !k.center_panel { return k.handle(e) }
+    match e {
+        // Keys and assistive actions land at once.
+        .Key(_) => { k.keyed = true; k.instant = true },
+        .Focus(_) => k.keyed = true,
+        .Activate(_) | .Set(_, _) | .Adjust(_, _) => k.instant = true,
+        .Pointer(phase, _, _) => if phase is .Down { k.keyed = false },
+        _ => {},
+    }
+    if e is .Key(code) && (code == "left" || code == "right" || code == "up" || code == "down") {
+        if k.target(k.focus) is .Some(t) && t.role != "slider" { k.cancel(); k.walk(t, code); return "" }
+    }
+    let back = e is .Key(code) && code == "escape" && k.picker
+    let id = k.handle(e)
+    if id != "" || back { k.command(id, back) }
+    if e is .Pointer(phase, p, _) && !(phase is .Hover) {
+        // Apply a new look now, so the resting pointer keeps its highlight.
+        let v = k.view
+        k.viewport(v)
+        k.hush = k.held.clone()
+        k.hover = if k.view.touch { "" } else { k.hit(p) }
+        if phase is .Up { k.hush = k.hover.clone() }
+    }
     id
 }
 
@@ -138,4 +192,96 @@ test "transport wraps and clarity cycles independently of audio" {
     assert(k.track_index == 0u32)
     for _ in 0u32..3u32 { let _ = k.perform(.Activate("clarity")) }
     assert(k.clarity == 1u32 && k.style.tint == 0.34 && k.get("sound").round() == 42.0)
+}
+
+fn Kit.point(mut k: Kit, phase: Phase, id: str) -> str {
+    let p = contextmenu.Point { x: -20.0, y: -20.0 }
+    if k.target(id) is .Some(t) { p = center(t.box) }
+    k.perform(.Pointer(phase, p, 0.0))
+}
+
+fn Kit.pass(mut k: Kit, n: u32) -> Frame {
+    let v = k.view
+    let f = k.frame(v, 16.0)
+    for _ in 1u32..n { f = k.frame(v, 16.0) }
+    f
+}
+
+test "a press lights at once and sliding off cancels" {
+    let k = Kit.trellis()
+    let _ = k.frame(contextmenu.View { width: 400.0, height: 620.0 })
+    let _ = k.point(.Down, "airdrop")
+    assert(k.glow(2u64) > 0.17 && !k.keyed)
+    let _ = k.point(.Move, "stage")
+    assert(k.glow(2u64) == 0.0 && k.glow(9u64) == 0.0)
+    assert(k.point(.Up, "stage") == "" && k.get("airdrop") == 0.0 && k.get("stage") == 0.0)
+    let _ = k.point(.Down, "airdrop")
+    let _ = k.point(.Move, "")
+    let _ = k.point(.Move, "airdrop")
+    assert(k.point(.Up, "airdrop") == "airdrop" && k.get("airdrop") == 1.0)
+}
+
+test "the picker turns back midway and lands at once from the keyboard" {
+    let k = Kit.trellis()
+    let _ = k.frame(contextmenu.View { width: 400.0, height: 620.0 })
+    let _ = k.point(.Down, "choose")
+    let _ = k.point(.Up, "choose")
+    let _ = k.pass(4u32)
+    let part = k.turn.value
+    assert(part > 0.1 && part < 0.95)
+    let _ = k.point(.Down, "close")
+    let _ = k.point(.Up, "close")
+    let _ = k.pass(1u32)
+    assert((k.turn.value - part).abs() < 0.25)
+    assert(!k.pass(90u32).moving && k.turn.value == 0.0)
+    let _ = k.perform(.Activate("choose"))
+    assert(!k.pass(1u32).moving && k.turn.value == 1.0)
+}
+
+test "arrows follow the grid and leave slider values alone" {
+    let k = Kit.trellis()
+    let _ = k.frame(contextmenu.View { width: 400.0, height: 620.0 })
+    let _ = k.perform(.Focus("wifi"))
+    for (key, id) in [("right", "bluetooth"), ("down", "hotspot"), ("right", "previous"), ("right", "play"),
+        ("down", "stage"), ("right", "mirror"), ("left", "stage"), ("left", "choose"), ("left", "focus"), ("up", "airdrop")] {
+        let _ = k.perform(.Key(key.clone()))
+        assert(k.focus == id)
+    }
+    let _ = k.perform(.Focus("light"))
+    let _ = k.perform(.Key("right"))
+    assert(k.focus == "light" && k.get("light") > 72.0)
+}
+
+test "names wait once and then follow the pointer" {
+    let k = Kit.trellis()
+    let _ = k.frame(contextmenu.View { width: 400.0, height: 620.0 })
+    let _ = k.point(.Hover, "stage")
+    let _ = k.pass(20u32)
+    assert(k.tip == "")
+    let _ = k.pass(20u32)
+    assert(k.tip == "stage")
+    let _ = k.point(.Hover, "mirror")
+    let _ = k.pass(2u32)
+    assert(k.tip == "mirror")
+    // A press puts the name away until the pointer leaves.
+    let _ = k.point(.Down, "mirror")
+    let _ = k.point(.Up, "mirror")
+    let _ = k.pass(60u32)
+    assert(k.tip == "")
+    let _ = k.point(.Hover, "")
+    assert(!k.pass(60u32).moving)
+    let _ = k.point(.Hover, "stage")
+    let _ = k.pass(5u32)
+    assert(k.tip == "")
+}
+
+test "the picker marks a mode only while Focus is on" {
+    let k = Kit.trellis()
+    let _ = k.frame(contextmenu.View { width: 400.0, height: 620.0 })
+    let _ = k.perform(.Activate("choose"))
+    assert(k.current("quiet") is .Some(t) && !t.selected)
+    let _ = k.perform(.Activate("work"))
+    let _ = k.perform(.Activate("choose"))
+    let _ = k.perform(.Activate("work"))
+    assert(k.get("focus") == 1.0 && k.get("work") == 1.0 && k.focus_mode == 1u32)
 }
