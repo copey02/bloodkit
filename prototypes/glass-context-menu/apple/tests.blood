@@ -1,0 +1,146 @@
+namespace loom
+
+priv fn frame(mut w: Win, touch: bool, width: f32, height: f32, now: f64) -> bloodkit.App<Msg> {
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.platform = if touch { bloodkit.PLATFORM_IOS } else { bloodkit.PLATFORM_MACOS }
+    inputs.is_compact = touch && width < 600.0
+    inputs.viewport_w = width
+    inputs.viewport_h = height
+    inputs.clock = bloodkit.UiClock.fixed(now, 0i64)
+    let app = bloodkit.App.new<Msg>(move inputs)
+    let data = Data {}
+    draw(mut data, mut w, mut app)
+    app
+}
+
+test "the photo menu exposes only the actions and quick shortcuts" {
+    let w = Win {}
+    let app = frame(mut w, true, 402.0, 724.0, 0.0)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.panels.len() == 1u64 && c.regions.len() == 13u64)
+    for r in c.regions.view_of() {
+        if !r.panel_backdrop { assert(r.label != "" && r.h >= 44.0) }
+    }
+}
+
+test "native keyboard input and VoiceOver reach the same album and selected state" {
+    let w = Win {}
+    let _ = frame(mut w, false, 1024.0, 760.0, 0.0)
+    let _ = w.event(.Key(125u32, 0u32))
+    let _ = w.event(.Key(125u32, 0u32))
+    let _ = w.event(.Key(124u32, 0u32))
+    assert(w.menu.current() == "albums" && w.menu.active() == 0i32)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Menu(.Pick(true, 1i32)), mut fx)
+    assert(w.photo.album == "Postcards" && !w.menu.opened)
+    let _ = w.key("2")
+    let app = frame(mut w, false, 1024.0, 760.0, 1.0)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    let selected = false
+    for r in c.regions.view_of() {
+        if r.label == "Postcards, selected" { selected = true }
+    }
+    assert(selected && w.menu.current() == "albums")
+    let _ = w.event(.Key(53u32, 0u32))
+    assert(w.menu.current() == "photo" && w.menu.active() == 1i32)
+    let _ = w.event(.Key(48u32, 0u32))
+    assert(!w.menu.opened)
+}
+
+test "the trigger undoes trash without losing edits or touching the photo" {
+    let w = Win { path: "Test.jpg" }
+    let _ = frame(mut w, true, 402.0, 724.0, 0.0)
+    w.photo.favorite = true
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Menu(.Pick(false, 7i32)), mut fx)
+    assert(w.photo.trashed && !w.menu.opened && w.path == "Test.jpg")
+    let app = frame(mut w, true, 402.0, 724.0, 1.0)
+    let c = app.plan.destinations[0].root_page.form_sections[0].controls[0]
+    assert(c.regions.len() == 1u64 && c.regions[0].label == "Undo move to Trash")
+    on(mut data, mut w, .Menu(.Trigger), mut fx)
+    assert(!w.photo.trashed && w.photo.favorite && w.path == "Test.jpg")
+}
+
+test "an interrupted long press cancels and a full hold opens once" {
+    let w = Win { scene: "closed" }
+    let _ = frame(mut w, true, 402.0, 724.0, 0.0)
+    let pt = loomkit.Point { x: 380.0, y: 50.0 }
+    let _ = w.event(.Pointer(.Hold, pt))
+    let _ = frame(mut w, true, 402.0, 724.0, 0.3)
+    assert(w.menu.held() && !w.menu.opened)
+    let _ = frame(mut w, true, 724.0, 402.0, 0.6)
+    assert(!w.menu.held() && !w.menu.opened)
+    let _ = w.event(.Pointer(.Hold, pt))
+    let _ = frame(mut w, true, 724.0, 402.0, 1.11)
+    assert(w.menu.opened && w.menu.held())
+    assert(w.event(.Pointer(.Up, pt)) == "" && w.menu.opened)
+    let _ = w.event(.Blur)
+    assert(!w.menu.opened && !w.menu.held())
+}
+
+test "fold clearance uses display space before applying safe area and RTL" {
+    let env = bloodkit.MenuEnvironment { touch: true, reduced: true, rtl: false, hidden: false, scale: 1.0,
+        screen: bloodkit.Point.new(669.0, 951.0), origin: bloodkit.Point.new(0.0, 96.0), unfolded: true }
+    let w = Win { scene: "submenu" }
+    let tall = w.present(env, 669.0, 823.0, 1.0).frame.layout.main
+    assert(tall.page == "albums" && tall.body.bottom() < 373.5)
+    env.screen = bloodkit.Point.new(951.0, 669.0)
+    env.origin = bloodkit.Point.new(40.0, 60.0)
+    env.rtl = true
+    let wide = w.present(env, 896.0, 575.0, 1.5).frame.layout.main
+    let hinge = 896.0f32 - (475.5 - 40.0)
+    assert(wide.page == "albums" && wide.body.right() < hinge - 6.0)
+    let _ = w.key("right")
+    assert(w.menu.current() == "photo")
+    let _ = w.key("left")
+    assert(w.menu.current() == "albums")
+    env.unfolded = false
+    assert(env.view(466.0, 580.0).hinge == loomkit.Box {})
+}
+
+test "repeat layouts, native edits, settings and reset keep the selected photo" {
+    let w = Win { scene: "checked", finish: 1u64 }
+    let a = frame(mut w, false, 920.0, 640.0, 1.0)
+    let b = frame(mut w, false, 920.0, 640.0, 1.0)
+    assert(a.plan.destinations[0].root_page.form_sections[0].controls[0].panels ==
+        b.plan.destinations[0].root_page.form_sections[0].controls[0].panels)
+    assert(w.style.tint == 0.2)
+    w.style.blur = 0.0
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Settings, mut fx)
+    on(mut data, mut w, .Menu(.Pick(true, 0i32)), mut fx)
+    let app = frame(mut w, false, 920.0, 640.0, 2.0)
+    assert(app.plan.destinations[0].root_page.form_sections[0].controls[0].regions.len() == 0u64)
+    assert(w.style.blur == 0.0 && w.menu.opened)
+    on(mut data, mut w, .Reset, mut fx)
+    assert(w.material() == loomkit.Style {}.resolved() && w.photo.album == "Postcards")
+}
+
+test "a shell event is consumed once even during a second measurement" {
+    let inputs = bloodkit.UiFrameInputs.empty()
+    inputs.menu_events.push(.Trigger)
+    inputs.menu_events.push(.Key(125u32, 0u32))
+    let app = bloodkit.App.new<Msg>(move inputs)
+    let events = app.take_menu_events()
+    assert(events.len() == 2u64 && events[0] is .Trigger)
+    assert(app.take_menu_events().len() == 0u64)
+}
+
+test "the displayed F shortcut toggles a favorite once without stealing a prefix" {
+    let w = Win {}
+    let _ = frame(mut w, false, 800.0, 640.0, 1.0)
+    let data = Data {}
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut w, .Menu(.Key(3u32, 0u32)), mut fx)
+    assert(w.photo.favorite && !w.menu.opened)
+    let _ = w.key("1")
+    let _ = w.key("u")
+    let _ = w.key("n")
+    assert(w.key("f") == "" && w.menu.opened && w.menu.active() == 0i32)
+    let _ = w.key("dismiss")
+    on(mut data, mut w, .Key("f"), mut fx)
+    assert(!w.photo.favorite)
+}

@@ -1,0 +1,269 @@
+namespace loomkit
+
+fn sample() -> Menu {
+    let pages: Vec<Page> = Vec.new()
+    let p = Page { id: "root" }
+    p.items.push(Item { id: "lock", label: "Locked", disabled: true })
+    p.items.push(Item { id: "cut", label: "Cut" })
+    p.items.push(Item { id: "share", label: "Share", child: "people" })
+    p.items.push(Item { id: "copy", label: "Copy", separate: true })
+    p.items.push(Item { id: "trash", label: "Trash", destructive: true })
+    pages.push(move p)
+    let sub = Page { id: "people", title: "Share" }
+    sub.items.push(Item { id: "alice", label: "Alice" })
+    sub.items.push(Item { id: "bill", label: "Bill" })
+    sub.items.push(Item { id: "carol", label: "Carol" })
+    pages.push(move sub)
+    let m = Menu {}
+    let _ = m.set(move pages)
+    m
+}
+
+fn desktop() -> View { View { width: 820.0, height: 600.0 } }
+fn phone() -> View { View { width: 390.0, height: 500.0, touch: true } }
+fn point(p: Panel, i: u64) -> Point {
+    Point { x: p.body.x + p.body.w * 0.5, y: p.body.y + p.rows[i].y + p.rows[i].h * 0.5 }
+}
+
+test "skip disabled actions and restore the branch when unwinding" {
+    let m = sample()
+    assert(m.center(true) && m.active() == 1i32)
+    assert(m.key("up") == "" && m.active() == 4i32)
+    assert(m.key("home") == "" && m.active() == 1i32)
+    assert(m.key("forward") == "" && m.depth() == 1u64)
+    let _ = m.key("down")
+    assert(m.key("forward") == "" && m.current() == "people" && m.active() == 0i32)
+    let _ = m.key("escape")
+    assert(m.active() == 2i32 && m.current() == "root")
+    let _ = m.key("enter")
+    let _ = m.key("end")
+    assert(m.key("enter") == "carol" && !m.opened && m.key("enter") == "")
+}
+
+test "typeahead extends at the current row, cycles on repeats and resets at a second" {
+    let m = sample()
+    let _ = m.center()
+    m.typeahead("C")
+    assert(m.active() == 1i32)
+    m.typeahead("c")
+    m.typeahead("o")
+    assert(m.active() == 3i32)
+    let _ = m.frame(desktop(), 999.0, true)
+    assert(m.typing())
+    let _ = m.frame(desktop(), 1.0, true)
+    m.typeahead("s")
+    assert(m.active() == 2i32 && !m.measure(desktop()).sub.body.contains(Point {}))
+    let _ = m.key("escape")
+    assert(!m.opened)
+}
+
+test "holding for half a second and lifting never dispatches a command" {
+    let m = sample()
+    let v = phone()
+    let at = Point { x: 210.0, y: 305.0 }
+    let _ = m.point(v, .Hold, at)
+    assert(!m.frame(v, 499.0, true, 0.25).opened)
+    assert(m.frame(v, 1.0, true, 0.25).opened)
+    assert(m.point(v, .Up, at) == "" && m.opened && !m.held())
+    let p = m.measure(v).main
+    let target = point(p, 4u64)
+    let _ = m.point(v, .Down, target)
+    let _ = m.point(v, .Cancel, target)
+    assert(m.point(v, .Up, target) == "" && m.opened)
+    let _ = m.point(v, .Down, target)
+    assert(m.point(v, .Up, target) == "trash" && !m.opened)
+}
+
+test "a scroll or cancelled hold never opens and a captured slide may select" {
+    let m = sample()
+    let v = phone()
+    let pt = Point { x: 50.0, y: 30.0 }
+    let _ = m.point(v, .Hold, pt)
+    let _ = m.point(v, .Move, Point { x: 61.0, y: 30.0 })
+    assert(!m.frame(v, 600.0).opened && !m.held())
+    let _ = m.point(v, .Hold, pt)
+    let _ = m.point(v, .Cancel, pt)
+    assert(!m.frame(v, 600.0).opened)
+    let _ = m.point(v, .Hold, pt)
+    let _ = m.point(v, .Move, Point { x: 60.0, y: 30.0 })
+    let f = m.frame(v, 500.0)
+    let end = point(f.layout.main, 1u64)
+    let _ = m.point(v, .Move, end)
+    assert(m.point(v, .Up, end) == "cut" && !m.opened)
+}
+
+test "hover intent and the directional corridor let a diagonal cross adjacent rows" {
+    let m = sample()
+    let v = desktop()
+    let _ = m.center()
+    let p = m.measure(v).main
+    let here = point(p, 2u64)
+    let _ = m.point(v, .Hover, here)
+    assert(m.frame(v, 99.0).layout.sub.rows.len() == 0u64)
+    let s = m.frame(v, 1.0).layout.sub
+    assert(s.rows.len() == 3u64 && s.body.x > p.body.right())
+    let next = Point { x: p.body.right() - 18.0, y: here.y + 48.0 }
+    let _ = m.point(v, .Hover, next)
+    assert(m.depth() == 2u64)
+    let _ = m.point(v, .Hover, point(s, 1u64))
+    assert(m.active() == 1i32)
+    let _ = m.point(v, .Hover, next)
+    assert(m.depth() == 1u64 && m.active() == 3i32)
+}
+
+test "hover crossing and compact navigation never open the wrong child" {
+    let m = sample()
+    let v = desktop()
+    let _ = m.center()
+    let p = m.measure(v).main
+    let _ = m.point(v, .Hover, point(p, 2u64))
+    let _ = m.point(v, .Hover, point(p, 3u64))
+    assert(m.frame(v, 300.0).layout.sub.rows.len() == 0u64)
+    let _ = m.pick(p, 2i32)
+    let mobile = m.measure(phone())
+    assert(mobile.main.rows[0].index == BACK && mobile.sub.rows.len() == 0u64)
+    let _ = m.pick(mobile.main, BACK)
+    assert(m.active() == 2i32 && m.current() == "root")
+    assert(m.pick(mobile.main, 0i32) == "" && m.opened)
+}
+
+test "context click opens at an edge, release is guarded, drag out cancels" {
+    let v = desktop()
+    let m = sample()
+    let a = Point { x: 819.0, y: 599.0 }
+    let _ = m.point(v, .Context, a)
+    let p = m.measure(v).main
+    assert(p.body.right() < a.x && p.body.bottom() < a.y && p.flipped)
+    assert(m.point(v, .Up, a) == "" && m.active() == -1i32 && m.opened)
+    let _ = m.point(v, .Context, a)
+    assert(m.point(v, .Up, Point {}) == "" && !m.opened)
+    let _ = m.point(v, .Context, a)
+    let _ = m.point(v, .Move, point(p, 3u64))
+    assert(m.point(v, .Up, point(p, 3u64)) == "copy")
+}
+
+test "layout avoids a fold on either axis and keeps the active branch after rotation" {
+    let m = sample()
+    let _ = m.show(Point { x: 700.0, y: 800.0 }, true)
+    let _ = m.key("down")
+    let _ = m.key("forward")
+    let tall = View { width: 669.0, height: 951.0, hinge: Box { y: 470.0, w: 669.0, h: 12.0 }, touch: true }
+    let wide = View { width: 951.0, height: 669.0, hinge: Box { x: 470.0, w: 12.0, h: 669.0 }, touch: true }
+    assert(m.measure(tall).main.body.y > 482.0)
+    assert(m.measure(wide).main.body.x > 482.0)
+    assert(m.measure(phone()).main.page == "people")
+    assert(m.key("enter") == "alice")
+}
+
+test "paging keeps every action accessible and the keyboard can jump to the last" {
+    let m = Menu {}
+    let q = Page { id: "list" }
+    for i in 0..41u32 { q.items.push(Item { id: "id-${i}", label: "Row ${i}", separate: i % 3u32 == 0u32 }) }
+    let pages: Vec<Page> = Vec.new()
+    pages.push(move q)
+    assert(m.set(move pages) && m.center())
+    let v = View { width: 320.0, height: 250.0, touch: true }
+    let page = m.measure(v).main
+    assert(page.rows[0].h >= 44.0)
+    let _ = m.pick(page, MORE)
+    assert(m.measure(v).main.start > 0u32)
+    let _ = m.key("end")
+    assert(m.measure(v).main.active_y() > 0.0 && m.key("enter") == "id-40")
+}
+
+test "keyboard focus is immediate while the pointer pill can change course without jumping" {
+    let m = sample()
+    let v = desktop()
+    let _ = m.center(true)
+    let first = m.frame(v).layout.main
+    assert(first.highlight == 1.0 && first.pill == first.active_y())
+    let _ = m.key("end")
+    let last = m.frame(v).layout.main
+    assert(last.pill == last.active_y() && last.pill > first.pill)
+    let _ = m.point(v, .Hover, point(first, 1u64))
+    let partial = m.frame(v, 16.0)
+    let y = partial.layout.main.pill
+    assert(partial.moving && first.pill < y && y < last.pill)
+    let _ = m.point(v, .Hover, point(first, 4u64))
+    assert(m.frame(v).layout.main.pill == y)
+    let settled = m.frame(v, 1000.0)
+    assert(!settled.moving && settled.layout.main.pill == last.pill)
+    let _ = m.point(v, .Hover, point(first, 1u64))
+    let reduced = m.frame(v, 0.0, true)
+    assert(!reduced.moving && reduced.layout.main.pill == first.pill)
+}
+
+test "a dismissal cannot dispatch twice and interrupted openings settle" {
+    let m = sample()
+    let v = desktop()
+    let _ = m.center()
+    let open = m.frame(v, 32.0)
+    assert(open.progress > 0.0 && open.progress < 1.0 && open.moving)
+    m.dismiss()
+    let closing = m.frame(v, 48.0)
+    assert(!closing.opened && closing.moving && closing.layout.main.rows.len() > 0u64)
+    assert(m.pick(closing.layout.main, 1i32) == "")
+    let _ = m.center()
+    assert(m.frame(v).progress == closing.progress)
+    let _ = m.frame(v, 400.0)
+    let settled = m.frame(v, 400.0)
+    assert(settled.opened && !settled.moving && settled.progress == 1.0)
+    m.dismiss()
+    let gone = m.frame(v, 400.0)
+    assert(!gone.moving && gone.progress == 0.0 && gone.layout.main.rows.len() == 0u64)
+}
+
+test "invalid updates leave an open menu intact and circular branches cannot recurse" {
+    let m = sample()
+    let _ = m.center(true)
+    let pages: Vec<Page> = Vec.new()
+    let invalid = Page { id: "source" }
+    invalid.items.push(Item { id: "missing", label: "Unavailable", child: "unknown" })
+    pages.push(move invalid)
+    assert(!m.set(move pages) && m.current() == "root" && m.opened)
+    let cyclic: Vec<Page> = Vec.new()
+    let page = Page { id: "self" }
+    page.items.push(Item { id: "self", label: "Go to page", child: "self" })
+    cyclic.push(move page)
+    assert(m.set(move cyclic) && m.center(true))
+    assert(m.key("enter") == "" && m.depth() == 1u64)
+}
+
+test "a diagonal pause on the parent ends pointer forgiveness without another event" {
+    let m = sample()
+    let v = desktop()
+    let _ = m.center()
+    let p = m.measure(v).main
+    let here = point(p, 2u64)
+    let _ = m.point(v, .Hover, here)
+    let _ = m.frame(v, 100.0, true)
+    let next = Point { x: p.body.right() - 18.0, y: here.y + 48.0 }
+    let _ = m.point(v, .Hover, next)
+    assert(m.frame(v, 219.0, true).moving && m.depth() == 2u64)
+    let after = m.frame(v, 1.0, true)
+    assert(!after.moving && m.depth() == 1u64 && m.active() == 3i32)
+}
+
+test "an outside click closes all levels without leaking an action or losing scroll cancellation" {
+    for v in [desktop(), phone()] {
+        let m = sample()
+        let _ = m.center(true)
+        let _ = m.key("down")
+        let _ = m.key("forward")
+        assert(m.depth() == 2u64)
+        let at = Point { x: 3.0, y: 3.0 }
+        if v.touch {
+            let _ = m.point(v, .Hold, at)
+            let _ = m.point(v, .Move, Point { x: 4.0, y: 111.0 })
+            assert(m.point(v, .Up, at) == "" && m.opened)
+        }
+        let _ = m.point(v, .Down, at)
+        assert(m.point(v, .Up, at) == "" && !m.opened)
+    }
+}
+
+test "regular glass follows appearance even over a bright photo" {
+    let style = Style { material: .Regular }
+    assert(!style.glass(Backdrop { dark: true, luma: 0.9 }).dark_ink)
+    assert(style.glass(Backdrop { dark: false, luma: 0.1 }).dark_ink)
+}
