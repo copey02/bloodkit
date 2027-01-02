@@ -483,7 +483,9 @@ static BOOL bk_is_tab(NSEvent *event) { return event.type == NSEventTypeKeyDown 
 - (id)supplementalTargetForAction:(SEL)action sender:(id)sender {
     if (action == @selector(toggleSidebar:) || action == @selector(toggleInspector:)) {
         NSViewController *split = self.contentViewController.childViewControllers.firstObject;
-        if ([split isKindOfClass:NSSplitViewController.class]) return split;
+        // A split view controller without an inspector says that it doesn't respond to toggleInspector:, and AppKit throws for a
+        // target that doesn't, as when a sheet closes onto a page without one.
+        if ([split isKindOfClass:NSSplitViewController.class] && [split respondsToSelector:action]) return split;
     }
     return [super supplementalTargetForAction:action sender:sender];
 }

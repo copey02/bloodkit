@@ -142,6 +142,8 @@ List only what is merged on main. Take the entry from the pull request's title.
   keyboard. A selection in the text area itself still comes first (#85).
 - 2026-12-29: Keep what tests copy off the system's clipboard. A process without a window, such as `blood test` and `bk audit`,
   has a clipboard of its own, and `BK_TEST_CLIPBOARD=1` gives one to an app with windows (#85).
+- 2027-01-02: Keep the Mac app running when a sheet closes on a page with an inspector. AppKit threw for the split view, which said that
+  it doesn't answer `toggleInspector:`.
 
 ### Removed
 
