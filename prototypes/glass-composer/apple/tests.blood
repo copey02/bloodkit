@@ -1,0 +1,51 @@
+namespace quill
+
+test "a native multi-file drop is consumed once, preserved when queued and sent without text" {
+    for platform in [bloodkit.PLATFORM_MACOS, bloodkit.PLATFORM_IOS] {
+        let data = Data {}
+        let win = new_window()
+        let events = bloodkit.UiFrameInputs.empty()
+        events.platform = platform
+        events.dropped_files.push("/tmp/東京 notes.txt")
+        events.dropped_files.push("/tmp/Headlands.JPG")
+        let app = bloodkit.App.new<Msg>(move events)
+        draw(mut data, mut win, mut app)
+        let fx = bloodkit.Effects.new<Msg>()
+        assert(app.emitted.len() == 2u64)
+        for msg in move app.emitted { on(mut data, mut win, move msg, mut fx) }
+        assert(win.state.draft.files[0].name == "東京 notes.txt" && win.state.draft.files[1].image)
+        on(mut data, mut win, .Action(.Enqueue), mut fx)
+        assert(win.state.waiting.len() == 1u64 && !win.state.ready())
+        on(mut data, mut win, .Action(.Edit), mut fx)
+        let preview = bloodkit.App.for_test<Msg>()
+        preview.inputs.clicked_id = "file1"
+        draw(mut data, mut win, mut preview)
+        assert(preview.emitted.len() == 1u64 && preview.emitted[0] is .Preview(p) && p == "/tmp/Headlands.JPG")
+        on(mut data, mut win, .Action(.Send), mut fx)
+        assert(win.sent.len() == 1u64 && win.sent[0].files.len() == 2u64 && !win.state.ready())
+    }
+}
+
+test "a late reply cannot overwrite the next draft" {
+    let data = Data {}
+    let win = new_window()
+    let fx = bloodkit.Effects.new<Msg>()
+    win.state.draft.text = "First"
+    on(mut data, mut win, .Action(.Send), mut fx)
+    on(mut data, mut win, .Tick(1u64, 0u64), mut fx)
+    assert(win.replies[0] == "The lighthouse")
+    win.state.draft.text = "Next"
+    on(mut data, mut win, .Action(.Send), mut fx)
+    on(mut data, mut win, .Tick(1u64, 1u64), mut fx)
+    assert(!win.state.streaming && win.state.draft.text == "Next" && win.replies[0] == "The lighthouse")
+}
+
+test "a layout shortcut lands at once and the menu glides" {
+    let data = Data {}
+    let win = new_window()
+    let fx = bloodkit.Effects.new<Msg>()
+    on(mut data, mut win, .Change(.Desk), mut fx)
+    assert(win.layout is .Desk && win.turn == 0u64)
+    on(mut data, mut win, .Jump(.Adaptive), mut fx)
+    assert(win.layout is .Adaptive && win.turn == 1u64)
+}

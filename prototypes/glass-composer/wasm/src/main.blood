@@ -1,0 +1,107 @@
+namespace compose_web
+
+/// A handle belongs to one mounted composer. The editor keeps the IME's live buffer until a command.
+struct Host {
+    state: quillkit.State = quillkit.State {}
+    motion: quillkit.Motion = quillkit.Motion.new()
+    input: quillkit.Input = quillkit.Input { width: 360.0, room: 480.0 }
+    result: str = ""
+}
+
+@derive(std.Json)
+struct Update {
+    text: str
+    agent: str
+    effort: str
+    action: str
+    added: Vec<quillkit.Attachment>
+    removed: str
+}
+
+@derive(std.Json)
+struct Result {
+    assist: quillkit.Assist
+    draft: quillkit.Message
+    summary: str
+    count: u64
+    sent: Option<quillkit.Message>
+    ready: bool
+    retained: Vec<str>
+}
+
+@export("cp_open")
+pub fn open() -> u64 { std.hot.box_new<Host>(Host { result: std.json.encode(quillkit.Style.standard()) }) }
+
+@export("cp_close")
+pub fn close(handle: u64) { let _ = std.hot.try_box_drop<Host>(handle) }
+
+/// Read the last result without replaying an event if the client needs a larger buffer.
+@export("cp_read")
+pub fn read(handle: u64, mut dst: [u8]) -> u32 {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0u32 }
+    let n = h.result.len()
+    if n <= dst.len() { let _ = std.slice.copy_from(mut dst, h.result) }
+    let _ = std.hot.try_box_put(handle, move h)
+    n.to_u32()
+}
+
+priv fn command(mut state: quillkit.State, action: str) -> Option<quillkit.Message> {
+    match action {
+        "send" => state.act(.Send),
+        "enqueue" => state.act(.Enqueue),
+        "edit" => state.act(.Edit),
+        "next" => state.act(.Next),
+        "now" => state.act(.SendNow),
+        "remove" => state.act(.Remove),
+        _ => .None,
+    }
+}
+
+@export("cp_action")
+pub fn action(handle: u64, bytes: [u8]) -> bool {
+    let update = try { std.json.decode<Update>(std.text.from_utf8_lossy(bytes))? } catch { std.json.Bad { .. } => return false }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    h.state.draft.text = move update.text
+    h.state.draft.agent = move update.agent
+    h.state.draft.effort = move update.effort
+    for f in move update.added { h.state.attach(move f) }
+    if update.removed != "" { h.state.detach(update.removed) }
+    h.state.control(update.action)
+    let sent = command(mut h.state, update.action)
+    let count = h.state.waiting.len()
+    let summary = if count > 0u64 { h.state.waiting[0].summary() } else { "" }
+    let retained: Vec<str> = Vec.new()
+    for message in h.state.waiting { for file in message.files { retained.push(file.key.clone()) } }
+    h.result = std.json.encode(Result { assist: h.state.assist(), retained, draft: h.state.draft.clone(), summary, count, sent, ready: h.state.ready() })
+    let _ = std.hot.try_box_put(handle, move h)
+    true
+}
+
+/// Two passes. First ask the shared component how wide its text is. The host can then measure
+/// with its real font, shaping engine, trailing newlines and line-break opportunities.
+@export("cp_measure")
+pub fn measure(handle: u64, width: f32, room: f32, touch: bool, line: f32, mode: u32,
+               writing_flag: u32, agent: f32, effort: f32, queue_flag: u32, style: [u8]) -> f32 {
+    let s = try { std.json.decode<quillkit.Style>(std.text.from_utf8_lossy(style))? } catch { std.json.Bad { .. } => return 0.0 }
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return 0.0 }
+    h.input = quillkit.Input {
+        width, room, touch, line, layout: if mode == 1u32 { .Pill } else if mode == 2u32 { .Adaptive } else { .Desk },
+        style: s.resolved(), writing: writing_flag != 0u32, queued: h.state.waiting.len() > 0u64,
+        files: h.state.draft.files.len().to_u32(), agent_width: agent, effort_width: effort, queue_button: queue_flag != 0u32,
+    }
+    let w = quillkit.text_width(h.input)
+    let _ = std.hot.try_box_put(handle, move h)
+    w
+}
+
+@export("cp_density")
+pub fn density(tint: f32, light: bool) -> f32 { quillkit.Style { tint }.density(light) }
+
+@export("cp_frame")
+pub fn frame(handle: u64, lines: u32, dt: f32, reduced: bool) -> bool {
+    let .Some(h) = std.hot.try_box_take<Host>(handle) else { return false }
+    let plan = quillkit.frame(mut h.motion, h.input, lines, dt, reduced)
+    h.result = std.json.encode(plan)
+    let _ = std.hot.try_box_put(handle, move h)
+    plan.moving
+}

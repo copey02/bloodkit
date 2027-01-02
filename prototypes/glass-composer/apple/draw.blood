@@ -1,0 +1,169 @@
+namespace quill
+
+pub fn draw(mut data: Data, mut win: Win, mut app: bloodkit.App<Msg>) {
+    let touch = app.is_ios()
+    app.title("Quill")
+    app.on_file_drop { path => .Attach(path.clone()) }
+    if app.files_opened("attach") is .Some(paths) {
+        for path in paths { app.emit(.Attach(path.clone())) }
+    }
+    if app.photo_picked("photo") is .Some(path) { app.emit(.Attach(path.clone())) }
+    app.shortcut("o", bloodkit.MOD_CMD, "Attach files…", .Choose)
+    app.shortcut_when_not_typing("1", 0u32, "Pi Desk", .Jump(.Desk))
+    app.shortcut_when_not_typing("2", 0u32, "Pill", .Jump(.Pill))
+    app.shortcut_when_not_typing("3", 0u32, "Adaptive", .Jump(.Adaptive))
+    // bk-lint: allow internal-inputs-in-draw (the staged host reports the fold, which has no public binding yet)
+    let unfolded = app.inputs.unfolded
+    let assist = win.state.assist()
+    if assist.choices.len() > 0u64 {
+        app.shortcut("up", 0u32, "Previous suggestion", .Assist("up"))
+        app.shortcut("down", 0u32, "Next suggestion", .Assist("down"))
+        app.shortcut("escape", 0u32, "Dismiss suggestions", .Assist("escape"))
+    }
+    let label = if win.layout is .Desk { "Pi Desk" } else if win.layout is .Pill { "Pill" } else { "Adaptive" }
+    app.page("demo", label) { p =>
+        p.toolbar_button("scene", if win.chat { "Show print" } else { "Show conversation" }, if win.chat { "photo" } else { "bubble.left" }, .Plain, .Scene)
+        p.toolbar_menu("layout", "Composer layout", "rectangle.3.group") { m =>
+            m.option("Pi Desk", win.layout is .Desk, .Change(.Desk))
+            m.option("Pill", win.layout is .Pill, .Change(.Pill))
+            m.option("Adaptive", win.layout is .Adaptive, .Change(.Adaptive))
+        }
+        p.toolbar_button("settings", "Appearance & Physics", "slider.horizontal.3", .Plain, .Settings)
+        p.chat("thread") { c =>
+            // bk-lint: allow draw-scan (the local sample conversation renders one item per sent draft)
+            if win.chat { conversation(data, win.sent, win.replies, mut c) }
+            if win.state.waiting.len() > 0u64 {
+                c.queued("waiting", win.state.waiting[0].summary()) { q =>
+                    q.edit(.Action(.Edit))
+                    q.send_now(.Action(.SendNow))
+                    q.remove(.Action(.Remove))
+                }
+            }
+            c.composer("draft", .Action(.Send)) { b =>
+                b.surface(bloodkit.ComposerSurface {
+                    layout: win.layout, style: win.style, artwork: if win.chat { "" } else { data.print.clone() },
+                    unfolded, streaming: win.state.streaming,
+                    queue_count: win.state.waiting.len(), turn: win.turn,
+                })
+                b.text(mut win.state.draft.text, "Ask anything…")
+                b.can_send(win.state.ready() || win.state.streaming)
+                b.return_sends(true)
+                b.accepts_files(true)
+                b.button("voice", if assist.listening { "waveform.circle.fill" } else { "waveform" },
+                    if assist.listening { "Stop voice preview" } else { "Start voice preview" }, .Assist("voice"))
+                if assist.choices.len() > 0u64 {
+                    b.button("suggest", "return", assist.choices[assist.index], .Assist("accept"))
+                }
+                b.button("focus", "", "Message", .Focus)
+                b.alternate("Queue", .Action(.Enqueue))
+                let agents = ["Opus 5.6", "Sonnet 5.6", "GPT-6.3", "Auto"]
+                let levels = ["Low", "Medium", "High", "Extra high"]
+                let draft = win.state.draft
+                let count = draft.files.len()
+                let waiting = win.state.waiting.len()
+                let ready = win.state.ready()
+                for i in 0..count {
+                    let file = draft.files[i]
+                    b.file("file${i}", file, .Preview(file.key.clone()), .Detach(file.key.clone()))
+                }
+                b.menu("add", "plus", "Add files or queue a message") { m =>
+                    m.option_ex("Attach files…", "paperclip", false, false, false, .Choose)
+                    m.option("Voice preview", assist.listening, .Assist("voice"))
+                    if touch { m.option_ex("Photo library…", "photo.on.rectangle", false, false, false, .Photo) }
+                    m.option_ex("Attach this print", "photo", false, false, false, .Attach(data.print.clone()))
+                    if count > 0u64 { m.option("View attachments (${count})", false, .Files) }
+                    m.separator()
+                    if ready { m.option_ex("Queue draft", "clock", false, false, false, .Action(.Enqueue)) }
+                    else { m.option_ex("Queue an example", "clock", false, false, false, .Example) }
+                    if waiting > 0u64 {
+                        m.option("Edit queued message", false, .Action(.Edit))
+                        m.option("Send queued message", false, .Action(.SendNow))
+                        if waiting > 1u64 { m.option("Next queued message", false, .Action(.Next)) }
+                        m.option("Remove queued message", false, .Action(.Remove))
+                    }
+                    m.separator()
+                    for name in agents { m.submenu_option("Model", name, name == draft.agent, .Agent(name.clone())) }
+                    if win.effort {
+                        for level in levels { m.submenu_option("Effort", level, level == draft.effort, .Effort(level.clone())) }
+                    }
+                }
+                b.menu("agent", "", draft.agent) { m =>
+                    for name in agents { m.option(name, name == draft.agent, .Agent(name.clone())) }
+                }
+                if win.effort {
+                    b.menu("effort", "", draft.effort) { m =>
+                        for level in levels { m.option(level, level == draft.effort, .Effort(level.clone())) }
+                    }
+                }
+                if win.queue {
+                    if ready { b.button("queue", "clock", "Queue message", .Action(.Enqueue)) }
+                    else { b.button("queue", "clock", "Queue an example", .Example) }
+                }
+                if waiting > 0u64 { b.button("next", "clock", "Next queued message (${waiting})", .Action(.Next)) }
+                if count > 0u64 { b.button("more", "", "All attachments", .Files) }
+            }
+        }
+    }
+    if win.settings {
+        app.sheet("glass", "Appearance & Physics") { sh =>
+            sh.confirm("checkmark", true, .Close)
+            sh.cancel(.Close)
+            sh.form { f =>
+                f.section("") { s =>
+                    s.slider("blur", "Blur", mut win.style.blur, 0.1, 24.0)
+                    s.slider("tint", "Tint", mut win.style.tint, 0.0, 1.0)
+                    s.slider("saturation", "Saturation", mut win.style.saturation, 0.0, 3.0)
+                    s.slider("radius", "Corner radius", mut win.style.radius, 6.0, 32.0)
+                    s.slider("duration", "Motion", mut win.style.duration, 0.0, 600.0)
+                    s.picker_value_changed("color", "Send button", win.style.accent, ["Ink", "Ocean", "Clay", "Iris"],
+                        [0u32, 551126u32, 11158055u32, 5428915u32]) { color => .Accent(color) }
+                    s.picker_value_changed("limit", "Line limit", win.style.max_lines, ["3", "6", "9", "12"],
+                        [3u32, 6u32, 9u32, 12u32]) { n => .Limit(n) }
+                }
+                f.section("") { s =>
+                    s.switch("effort-slot", "Effort picker", mut win.effort)
+                    s.switch("queue-slot", "Queue button", mut win.queue)
+                    s.button("copy", "Copy Blood initializer", .Copy)
+                    s.button("reset", "Reset appearance", .Reset)
+                }
+            }
+        }
+    }
+    if win.files {
+        app.sheet("attachments", "Attachments") { sh =>
+            sh.cancel(.Close)
+            sh.form { f =>
+                // bk-lint: allow draw-loop (the attachment sheet lists every item with its own actions)
+                for i in 0..win.state.draft.files.len() {
+                    let file = win.state.draft.files[i]
+                    f.section("") { s =>
+                        s.text(file.name)
+                        s.button("preview${i}", "Preview", .Preview(file.key.clone()))
+                        s.button("remove${i}", "Remove", .Detach(file.key.clone()))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn conversation(data: Data, sent: Vec<quillkit.Message>, replies: Vec<str>, mut c: bloodkit.Chat<Msg>) {
+    c.user("coast", "Can we make the coast feel quieter?")
+    c.assistant("edit", "I moved the lighthouse to the left and kept the little sails in the bay. The sky has more room now.")
+    c.picture("print", data.print, "Headlands.jpg", 240.0, .Preview(data.print.clone()))
+    c.user("proof", "What would you change for a print?")
+    c.assistant("reply", "I’d give the birds a bit more space above the sun and keep the lighthouse bright against the hill.\n\nFor the first proof, I’d start with these three colors.\n\n- Vermilion `#E85D36`\n- Warm paper `#FCE4BD`\n- Deep tide `#15364B`\n\nThe ripples are the first detail I’d check at postcard size. If they disappear, I’d widen the highlights instead of turning up the contrast across the whole image.")
+    for i in 0..sent.len() {
+        let item = sent[i]
+        // Document actions belong to this message even when the draft contained only files.
+        if item.text.trim() != "" { c.user("sent${i}", item.text) }
+        else if item.files.len() > 0u64 && !item.files[0].image { c.user("sent${i}", "Shared files") }
+        for j in 0..item.files.len() {
+            let file = item.files[j]
+            if file.image { c.picture("sent${i}photo${j}", file.key, file.name, 168.0, .Preview(file.key.clone())) }
+            else { c.action("sent${i}file${j}", file.name, "doc", .Preview(file.key.clone())) }
+        }
+        c.note("label${i}", "${item.agent} · ${item.effort} · Local preview")
+        if i < replies.len() && replies[i] != "" { c.assistant("response${i}", replies[i]) }
+    }
+}
